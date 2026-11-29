@@ -654,6 +654,7 @@ fn loopbacks_are_numbered_after_the_bindings() {
         len_u32(&bindings.subrequest),
         len_u32(&bindings.actors),
         len_u32(&bindings.actor_classes),
+        &[],
     )
     .unwrap();
     assert_eq!(

@@ -1632,6 +1632,11 @@ impl Server {
         for entrypoint in &pending.loopback.subrequest_entrypoints {
             subrequest.push(worker.loopback_entrypoint(entrypoint.as_deref())?);
         }
+        // The per-entrypoint cache services, in the same order the globals
+        // numbered them (right after the loopback entrypoints).
+        for designator in &pending.loopback.entrypoint_caches {
+            subrequest.push(lookup(designator));
+        }
         // The access binding's entrypoint is a template: its props are each request's identity.
         let mut access_binding_channel = None;
         if let Some(designator) = &pending.access_binding
