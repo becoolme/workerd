@@ -595,6 +595,11 @@ static v8::Local<v8::Value> createBindingValue(JsgWorkerdIsolate::Lock& lock,
               /*isInHouse=*/false, api::RpcCompatGateBypassed(isInternal.toBool())));
 
     case Global::LOOPBACK_SERVICE_STUB:
+      // A3 is staged: the server resolves and numbers the cache service, but
+      // the cache-aware loopback client lands in the next change. Refuse the
+      // config rather than silently serving uncached.
+      KJ_REQUIRE(!global.hasCache(),
+          "Worker.entrypointCaches is not implemented in this release");
       return lock.wrap(
           context, lock.alloc<api::LoopbackServiceStub>(global.getLoopbackServiceStub()));
 

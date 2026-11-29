@@ -180,6 +180,9 @@ pub struct LoopbackGlobals {
     pub actor_classes: Vec<String>,
     /// The actor channels after the bindings': the exported classes that have a namespace.
     pub actor_namespaces: Vec<String>,
+    /// The per-entrypoint cache service designators, in config order. Their
+    /// subrequest channels come right after the loopback entrypoints.
+    pub entrypoint_caches: Vec<Designator>,
 }
 
 /// Compiles `worker`'s bindings. `local_actor_configs` are `worker_name`'s own.
@@ -244,9 +247,18 @@ pub fn loopback_globals(
     subrequest_channels: u32,
     actor_channels: u32,
     actor_class_channels: u32,
+    entrypoint_caches: &[(String, Designator)],
 ) -> capnp::Result<LoopbackGlobals> {
     let mut out = LoopbackGlobals::default();
     let mut globals = Vec::new();
+
+    let loopback_count = (if exports.has_default_entrypoint { 1 } else { 0 })
+        + exports
+            .named_entrypoints
+            .iter()
+            .filter(|name| !exports.workflow_classes.contains(name))
+            .count() as u32;
+    let cache_base = subrequest_channels + SPECIAL_SUBREQUEST_CHANNEL_COUNT + loopback_count;
 
     let mut next_subrequest = subrequest_channels + SPECIAL_SUBREQUEST_CHANNEL_COUNT;
     if exports.has_default_entrypoint {
@@ -271,9 +283,16 @@ pub fn loopback_globals(
             continue;
         }
         out.subrequest_entrypoints.push(Some(name.clone()));
-        globals.push(new_global(name, |mut global| {
+        let mut message = new_global(name, |mut global| {
             global.set_loopback_service_stub(next_subrequest);
-        }));
+        });
+        if let Some(position) = entrypoint_caches.iter().position(|(n, _)| n == name) {
+            message
+                .get_root::<global::Builder>()?
+                .init_cache()
+                .set_channel(cache_base + position as u32);
+        }
+        globals.push(message);
         next_subrequest += 1;
     }
 
@@ -303,6 +322,7 @@ pub fn loopback_globals(
         }
     }
 
+    out.entrypoint_caches = entrypoint_caches.iter().map(|(_, d)| d.clone()).collect();
     out.globals = encode_globals(&globals)?;
     Ok(out)
 }

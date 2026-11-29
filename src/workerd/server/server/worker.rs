@@ -267,6 +267,35 @@ impl WorkerService {
             workflow_classes: &info.workflow_classes,
             actor_classes: &info.actor_classes,
         };
+        let mut entrypoint_cache_errors = Vec::new();
+        let mut entrypoint_caches: Vec<(String, Designator)> = Vec::new();
+        for cache in conf.get_entrypoint_caches()? {
+            let cache_name = cache.get_name()?.to_string()?;
+            let designator = Designator::from_reader(
+                cache.get_cache()?,
+                format!("Worker \"{name}\"'s entrypointCaches name \"{cache_name}\""),
+                &mut entrypoint_cache_errors,
+            )?;
+            entrypoint_caches.push((cache_name, designator));
+        }
+        for (index, (cache_name, _)) in entrypoint_caches.iter().enumerate() {
+            if entrypoint_caches[..index].iter().any(|(n, _)| n == cache_name) {
+                entrypoint_cache_errors.push(format!(
+                    "Worker \"{name}\"'s entrypointCaches has duplicate name \"{cache_name}\""
+                ));
+            }
+            if !named_entrypoints.contains_key(cache_name)
+                || info.workflow_classes.iter().any(|w| w == cache_name)
+            {
+                entrypoint_cache_errors.push(format!(
+                    "Worker \"{name}\"'s entrypointCaches name \"{cache_name}\" is not a stateless named entrypoint"
+                ));
+            }
+        }
+        for error in entrypoint_cache_errors {
+            report.service_error(name, error);
+        }
+
         let loopback = loopback_globals(
             &exports,
             local_actor_configs,
@@ -274,6 +303,7 @@ impl WorkerService {
             len_u32(&bindings.subrequest),
             len_u32(&bindings.actors),
             len_u32(&bindings.actor_classes),
+            &entrypoint_caches,
         )
         .map_err(capnp_error)?;
         ffi::worker_set_ctx_exports(&compiled, &loopback.globals)?;
@@ -381,6 +411,7 @@ impl WorkerService {
             info.env_subrequest_channels,
             0,
             info.env_actor_classes,
+            &[],
         )
         .map_err(capnp_error)?;
         ffi::worker_set_ctx_exports(&compiled, &loopback.globals)?;
@@ -493,14 +524,6 @@ fn pending_link(
     } else {
         None
     };
-    // A3 is staged: the config surface is reserved, but until the loopback
-    // cache decorator lands a non-empty list must fail closed rather than
-    // silently doing nothing. See docs/ctx-exports-cache.md.
-    if conf.get_entrypoint_caches()?.len() > 0 {
-        errors.push(format!(
-            "Worker \"{name}\"'s entrypointCaches is reserved but not implemented in this release"
-        ));
-    }
     for error in errors {
         report.service_error(name, error);
     }
