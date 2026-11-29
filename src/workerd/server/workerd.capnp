@@ -656,6 +656,15 @@ struct WorkflowsEngine {
   }
 }
 
+struct EntrypointCache {
+  # Per-entrypoint cache policy for `ctx.exports` named entrypoints (VRT).
+  name @0 :Text;
+  # The exported entrypoint name; must match the validator's entrypoint list.
+  cache @1 :ServiceDesignator;
+  # The host cache service (per worker). It applies the same TTL, Vary, tag,
+  # shared-tier and purge policy as the public ingress.
+}
+
 struct Worker {
   union {
     modules @0 :List(Module);
@@ -1294,6 +1303,11 @@ struct Worker {
     # client, which in practice means until the response body is read. Calls to services provided
     # internally (KV, R2, actor storage, ...) open no outbound connection and are exempt.
   }
+  entrypointCaches @25 :List(EntrypointCache);
+  # Per-entrypoint cache policy for `ctx.exports` (VRT fork). Empty by
+  # default = today's behavior. A name must match one of the Worker's
+  # exported fetch entrypoints; an unknown name or an unresolvable cache
+  # service is a config error. See docs/ctx-exports-cache.md.
 }
 
 struct ExternalServer {

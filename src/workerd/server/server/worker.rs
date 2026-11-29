@@ -493,6 +493,14 @@ fn pending_link(
     } else {
         None
     };
+    // A3 is staged: the config surface is reserved, but until the loopback
+    // cache decorator lands a non-empty list must fail closed rather than
+    // silently doing nothing. See docs/ctx-exports-cache.md.
+    if conf.get_entrypoint_caches()?.len() > 0 {
+        errors.push(format!(
+            "Worker \"{name}\"'s entrypointCaches is reserved but not implemented in this release"
+        ));
+    }
     for error in errors {
         report.service_error(name, error);
     }
