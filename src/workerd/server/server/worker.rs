@@ -274,7 +274,7 @@ impl WorkerService {
                 .get_name()
                 .map_err(capnp_error)?
                 .to_string()
-                .map_err(capnp_error)?;
+                .map_err(|e| capnp_error(capnp::Error::from(e)))?;
             let designator = Designator::from_reader(
                 cache.get_cache().map_err(capnp_error)?,
                 format!("Worker \"{name}\"'s entrypointCaches name \"{cache_name}\""),
