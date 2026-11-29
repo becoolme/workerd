@@ -269,13 +269,18 @@ impl WorkerService {
         };
         let mut entrypoint_cache_errors = Vec::new();
         let mut entrypoint_caches: Vec<(String, Designator)> = Vec::new();
-        for cache in conf.get_entrypoint_caches()? {
-            let cache_name = cache.get_name()?.to_string()?;
+        for cache in conf.get_entrypoint_caches().map_err(capnp_error)? {
+            let cache_name = cache
+                .get_name()
+                .map_err(capnp_error)?
+                .to_string()
+                .map_err(capnp_error)?;
             let designator = Designator::from_reader(
-                cache.get_cache()?,
+                cache.get_cache().map_err(capnp_error)?,
                 format!("Worker \"{name}\"'s entrypointCaches name \"{cache_name}\""),
                 &mut entrypoint_cache_errors,
-            )?;
+            )
+            .map_err(capnp_error)?;
             entrypoint_caches.push((cache_name, designator));
         }
         for (index, (cache_name, _)) in entrypoint_caches.iter().enumerate() {
