@@ -98,6 +98,15 @@ struct Global {
     workerLoader @42 :UInt32;
     workerdDebugPort @43 :Void;
   }
+
+  cache @44 :CacheService;
+  # A3: optional cache service for the `ctx.exports` loopback entrypoint.
+  # The channel is resolved by the server; absent = today's behavior.
+
+  struct CacheService {
+    channel @0 :UInt32;
+    # Subrequest channel of the per-worker host cache service.
+  }
 }
 
 struct Globals {
