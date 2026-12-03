@@ -43,10 +43,30 @@ env:
   BAZELISK_VERSION: v1.30.0
 
 jobs:
+  # darwin legs bill at 10x per minute and the x64 leg is a cross-compile sharing
+  # the arm64 runner, so they only join the matrix for a manual dispatch or a
+  # release tag — never for the per-commit/PR compile check.
+  matrix:
+    name: matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      include: ${{ steps.set.outputs.include }}
+    steps:
+      - id: set
+        run: |
+          LINUX='{"name":"linux-x64","runner":"ubuntu-24.04","os":"linux","arch":"amd64","config":"release_linux","jobs":3},{"name":"linux-arm64","runner":"ubuntu-24.04-arm","os":"linux","arch":"arm64","config":"release_linux","jobs":3}'
+          DARWIN='{"name":"darwin-arm64","runner":"macos-15","os":"macos","arch":"arm64","config":"release_macos","jobs":3},{"name":"darwin-x64","runner":"macos-15","os":"macos","arch":"arm64","config":"release_macos_cross_x86_64","jobs":3}'
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [[ "${{ github.ref }}" == refs/tags/vrt-* ]]; then
+            echo "include=[$LINUX,$DARWIN]" >> "$GITHUB_OUTPUT"
+          else
+            echo "include=[$LINUX]" >> "$GITHUB_OUTPUT"
+          fi
+
   # Builds on every architecture Vibeploy deploys to. The matrix is deliberately small:
   # each entry costs a cold Bazel build when the disk cache misses.
   build:
     name: build (${{ matrix.name }})
+    needs: matrix
     runs-on: ${{ matrix.runner }}
     # A PR opened by the sync bot arrives as `github-actions[bot]`; GitHub parks its
     # `pull_request` run in `action_required` instead of running it. The sync workflow
@@ -61,34 +81,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: linux-x64
-            runner: ubuntu-24.04
-            os: linux
-            arch: amd64
-            config: release_linux
-            jobs: 3
-          - name: linux-arm64
-            runner: ubuntu-24.04-arm
-            os: linux
-            arch: arm64
-            config: release_linux
-            jobs: 3
-          # macOS builds natively on Apple Silicon. The x64 binary is cross-compiled on the
-          # same arm64 runner (the only cross setup upstream supports), so it is built but only
-          # smoke-tested when Rosetta is present.
-          - name: darwin-arm64
-            runner: macos-15
-            os: macos
-            arch: arm64
-            config: release_macos
-            jobs: 3
-          - name: darwin-x64
-            runner: macos-15
-            os: macos
-            arch: arm64
-            config: release_macos_cross_x86_64
-            jobs: 3
+        include: ${{ fromJSON(needs.matrix.outputs.include) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
