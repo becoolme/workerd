@@ -708,6 +708,15 @@ struct WorkflowsEngine {
   }
 }
 
+struct EntrypointCache {
+  # Per-entrypoint cache policy for `ctx.exports` named entrypoints (VRT).
+  name @0 :Text;
+  # The exported entrypoint name; must match the validator's entrypoint list.
+  cache @1 :ServiceDesignator;
+  # The host cache service (per worker). It applies the same TTL, Vary, tag,
+  # shared-tier and purge policy as the public ingress.
+}
+
 struct Worker {
   union {
     modules @0 :List(Module);
@@ -940,6 +949,14 @@ struct Worker {
         # from it, they'll end up sharing the same loaded Worker.
         #
         # (If omitted, the binding will not share a cache with any other binding.)
+
+        maxWorkers @29 :UInt32;
+        # Optional: the maximum number of dynamic workers this loader may have live at once —
+        # loading, loaded, or still serving through a held entrypoint, named or not. Once the
+        # bound is reached, `get()` and `load()` reject until a worker's handles are released.
+        #
+        # (If omitted or zero, only the process's own resources bound the loader. Bindings that
+        # share a loader through `id` use the bound of the first binding that created it.)
       }
 
       workerdDebugPort @28 :Void;
@@ -1299,6 +1316,50 @@ struct Worker {
 
   workflowsEngine @20 :WorkflowsEngine;
   # the externally-supplied service responsible for running Workflows defined in this worker
+
+  limits :group {
+    # Per-Worker resource limits. Every dimension defaults to 0, meaning "unlimited", which is
+    # the behavior of an unmodified workerd: the Worker then runs on the null limit enforcers.
+    #
+    # These limits are enforced by the standalone server (VRT fork) and are deliberately not part
+    # of the upstream configuration surface.
+
+    cpuMs @21 :UInt32;
+    # CPU budget per invocation, in milliseconds, accumulated from the thread CPU clock over the
+    # Worker's JavaScript turns. When exhausted, the isolate is terminated through V8 and the
+    # request fails as an exceeded-CPU error. Time spent awaiting I/O is not counted. Startup
+    # (compilation, module resolution and top-level evaluation) has its own fixed budget, like
+    # Cloudflare's: 1 second of CPU per startup entry point, which fails startup with the same
+    # exceeded-CPU error. Neither budget applies to a statically configured Worker whose `limits`
+    # group is entirely unset: it keeps the null enforcers and therefore stock workerd behavior. A
+    # dynamically loaded Worker always runs the enforcing enforcer (its `code.limits` can arrive per
+    # call), so its startup is always bounded.
+
+    memoryMb @22 :UInt32;
+    # V8 JavaScript heap budget for the Worker's isolate, in MiB. Exhausting it terminates the
+    # running invocation instead of aborting the process. This approximates Cloudflare's isolate
+    # memory limit: it covers the JavaScript heap plus V8's external memory (ArrayBuffer and
+    # WebAssembly backing stores, and the accounting workerd applies to subrequests), which is
+    # checked at each JavaScript turn boundary because V8's own heap limit does not cover it.
+    # SQLite (Durable Object storage) and other native allocations are not counted.
+
+    subRequests @23 :UInt32;
+    # Outbound subrequests per invocation. The (N+1)th subrequest throws `Error: Too many
+    # subrequests.` before it has any effect. Calls to services provided internally (KV, R2,
+    # actor storage, ...) are exempt, like Cloudflare's in-house subrequests.
+
+    outboundConnections @24 :UInt32;
+    # Simultaneous outbound connections per invocation. A subrequest beyond this many waits for one
+    # of the others to complete rather than failing, matching Cloudflare's documented behavior for
+    # the dimension: the connection is considered in use until the caller has finished with the
+    # client, which in practice means until the response body is read. Calls to services provided
+    # internally (KV, R2, actor storage, ...) open no outbound connection and are exempt.
+  }
+  entrypointCaches @25 :List(EntrypointCache);
+  # Per-entrypoint cache policy for `ctx.exports` (VRT fork). Empty by
+  # default = today's behavior. A name must match one of the Worker's
+  # exported fetch entrypoints; an unknown name or an unresolvable cache
+  # service is a config error. See docs/ctx-exports-cache.md.
 }
 
 struct ExternalServer {
