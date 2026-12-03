@@ -1829,7 +1829,7 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
     }
   }
 
-  auto isolateStart = api::BenchTiming::now();
+  auto isolateStart = bench_clock_now();
   auto isolate = makeIsolate(impl->name, inspectorPolicy, kj::mv(snapshotConfig),
       impl->isolateLimits.map(
           [](kj::Own<VrtIsolateLimitState>& state) { return kj::atomicAddRef(*state); }));
