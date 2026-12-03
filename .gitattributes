@@ -1,6 +1,7 @@
-# Upstream sync (see FORK.md): upstream rewrites its workflows faster than we can review, and a
-# GITHUB_TOKEN push that touches .github/workflows/* is rejected without `workflows` permission.
-# Keep our versions on merge; the sync workflow also restores these trees from `vrt` after the
-# merge so upstream additions never reach the push. Requires `git config merge.ours.driver true`.
-/.github/workflows/** merge=ours
-/.github/actions/**   merge=ours
+# Check out Bazel files with LF line endings on every platform, regardless of core.autocrlf (true by
+# default in Git for Windows and on GitHub's Windows runners). MODULE.bazel.lock records digests of
+# the bytes of each module extension's .bzl files and of the tag values in MODULE.bazel files,
+# multi-line strings included, so a CRLF checkout fails `--lockfile_mode=error` (see .bazelrc).
+*.bzl text eol=lf
+*.bazel text eol=lf
+MODULE.bazel.lock text eol=lf

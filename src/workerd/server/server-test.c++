@@ -127,6 +127,29 @@ class TestStream {
       KJ_EXPECT_AT(actual == expected, loc);
     }
   }
+
+  // Like recv(), but for data that is still in flight: waits for exactly as many bytes as
+  // `expected` has (ignoring `\r`s) before comparing, instead of only taking what has already
+  // arrived.
+  void recvWaiting(kj::StringPtr expected, kj::SourceLocation loc = {}) {
+    kj::Vector<char> buffer(expected.size() + 1);
+    KJ_IF_SOME(p, premature) {
+      buffer.add(p);
+      premature = kj::none;
+    }
+    while (buffer.size() < expected.size()) {
+      char c;
+      if (stream->tryRead(&c, 1, 1).wait(ws) == 0) {
+        break;
+      }
+      if (c != '\r') {
+        buffer.add(c);
+      }
+    }
+    buffer.add('\0');
+    auto actual = kj::String(buffer.releaseAsArray());
+    KJ_EXPECT_AT(actual == expected, loc);
+  }
   void recvRegex(kj::StringPtr matcher, kj::SourceLocation loc = {}) {
     auto actual = readAllAvailable();
     if (actual == nullptr) {
@@ -443,6 +466,11 @@ class Server: public kj::PtrTarget {
         .attach(kj::mv(drain), reports(server));
   }
 
+  // Sends the server the drain signal, as SIGTERM does.
+  void drain() {
+    get().drain();
+  }
+
   kj::Promise<bool> test(jsg::V8System& v8System,
       config::Config::Reader config,
       kj::StringPtr servicePattern,
@@ -472,7 +500,9 @@ class Server: public kj::PtrTarget {
                                paramsWords.size())
                                .as<kj_rs::Rust>())
                        .attach(reports(server));
-    capnp::FlatArrayMessageReader reportMessage(asWords(kj::from<kj_rs::Rust>(outcome.report)));
+    // A report can be larger than capnp's default traversal limit.
+    capnp::FlatArrayMessageReader reportMessage(asWords(kj::from<kj_rs::Rust>(outcome.report)),
+        capnp::ReaderOptions{.traversalLimitInWords = kj::maxValue});
     report.setGroups(reportMessage.getRoot<bench::BenchReport>().getGroups());
     co_return outcome.passed;
   }
@@ -524,6 +554,7 @@ class Server: public kj::PtrTarget {
         kj::arrayPtr(reinterpret_cast<const uint64_t*>(words.begin()), words.size())
             .as<kj_rs::RustCopy>());
     auto& started = *server.emplace(new_in_process_server(kj::mv(factory)));
+    started.mock_internet();
     for (auto& [deployment, service]: deploymentServices) {
       started.add_deployment_service(deployment.asPtr().as<kj_rs::RustUncheckedUtf8>(),
           service.asPtr().as<kj_rs::RustUncheckedUtf8>());
@@ -929,7 +960,7 @@ KJ_TEST("Server: UDP listener survives connect() handler exceptions") {
       name = "worker",
       worker = (
         compatibilityDate = "2024-01-01",
-        compatibilityFlags = ["experimental"],
+        compatibilityFlags = ["udp_ingress"],
         modules = [(
           name = "worker.js",
           esModule =
@@ -951,7 +982,6 @@ KJ_TEST("Server: UDP listener survives connect() handler exceptions") {
     )]
   ))"_kj);
 
-  test.server.allowExperimental();
   test.start();
 
   // The second flow is only served if the server survived the first exception.
@@ -1168,7 +1198,7 @@ KJ_TEST("Server: a short cluster key is refused") {
   TestServer test(clusterConfig("0123456789abcdef"));
   test.server.allowExperimental();
   test.expectErrors(R"(
-    cluster.key must be at least 32 bytes.
+    cluster.key must be at least 32 bytes. Fix it in the config, or set WORKERD_CLUSTER_KEY or a file named by WORKERD_CLUSTER_KEY_FILE, which override it.
   )"_blockquote);
 }
 
@@ -5791,6 +5821,105 @@ KJ_TEST("Server: drain incoming HTTP connections") {
   KJ_EXPECT(conn2.isEof());
 }
 
+// A worker that answers "hello" on "test-addr", served with `shutdownDelayMs` set to `delayMs`.
+kj::String helloWithShutdownDelay(kj::StringPtr delayMs) {
+  return kj::str(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2022-08-17",
+          serviceWorkerScript =
+              `addEventListener("fetch", event => {
+              `  event.respondWith(new Response("hello"));
+              `})
+        )
+      )
+    ],
+    sockets = [
+      ( name = "main",
+        address = "test-addr",
+        service = "hello"
+      )
+    ],
+    shutdownDelayMs = )"_kj,
+      delayMs, R"(
+  ))"_kj);
+}
+
+KJ_TEST("Server: the shutdown delay serves on after the drain signal, then drains") {
+  TestServer test(helloWithShutdownDelay("20000"));
+  test.start();
+
+  auto conn = test.connect("test-addr");
+  conn.httpGet200("/", "hello");
+
+  test.server.drain();
+
+  // Until the delay ends, open connections and new ones are served as before.
+  conn.httpGet200("/", "hello");
+  KJ_EXPECT(!conn.isEof());
+  test.wait(19);
+  conn.httpGet200("/", "hello");
+  auto conn2 = test.connect("test-addr");
+  conn2.httpGet200("/", "hello");
+  conn2.send("GET");
+
+  // Then the server drains: idle connections close, the one with a request in progress finishes
+  // it, and new ones are not accepted.
+  test.wait(1);
+  KJ_EXPECT(conn.isEof());
+  KJ_EXPECT(!conn2.isEof());
+  KJ_EXPECT(test.connectHangs("test-addr"));
+  conn2.send(" / HTTP/1.1\nHost: foo\n\n");
+  conn2.recv(R"(
+    HTTP/1.1 200 OK
+    Connection: close
+    Content-Length: 5
+    Content-Type: text/plain;charset=UTF-8
+
+    hello)"_blockquote);
+  KJ_EXPECT(conn2.isEof());
+}
+
+KJ_TEST("Server: a second drain signal cuts the shutdown delay short") {
+  TestServer test(helloWithShutdownDelay("1000000"));
+  test.start();
+
+  auto conn = test.connect("test-addr");
+  auto conn2 = test.connect("test-addr");
+  test.server.drain();
+  conn.httpGet200("/", "hello");
+  conn2.httpGet200("/", "hello");
+  conn2.send("GET");
+  KJ_EXPECT(!conn.isEof());
+
+  test.server.drain();
+  KJ_EXPECT(conn.isEof());
+  KJ_EXPECT(!conn2.isEof());
+  KJ_EXPECT(test.connectHangs("test-addr"));
+  conn2.send(" / HTTP/1.1\nHost: foo\n\n");
+  conn2.recv(R"(
+    HTTP/1.1 200 OK
+    Connection: close
+    Content-Length: 5
+    Content-Type: text/plain;charset=UTF-8
+
+    hello)"_blockquote);
+  KJ_EXPECT(conn2.isEof());
+}
+
+KJ_TEST("Server: a drain signal sent before the server serves drains it at once") {
+  TestServer test(helloWithShutdownDelay("20000"));
+  // `run()` creates the server, which starts once the promise is polled: the signal is pending
+  // as it starts, as a SIGTERM that arrives while the process starts is.
+  auto run = test.server.run(v8System, *test.config);
+  test.server.drain();
+
+  // With no connections to finish, the run ends without the timer advancing.
+  KJ_EXPECT(run.poll(test.ws));
+  run.wait(test.ws);
+}
+
 // =======================================================================================
 // Test alternate service types
 //
@@ -6727,9 +6856,10 @@ KJ_TEST("Server: re-put of raw cache.match() body resolves") {
 
     seed)"_blockquote);
 
-  // The GET's response is complete, so its connection is back in the cache service's pool and
-  // the PUT goes over it.
-  getSubreq.recv(R"(
+  // The PUT is issued while the GET's body is still being read, so it goes out on a second
+  // connection, and its bytes arrive asynchronously.
+  auto putSubreq = test.receiveSubrequest("cache-host");
+  putSubreq.recvWaiting(R"(
     PUT / HTTP/1.1
     Content-Length: 92
     Host: foo
@@ -6740,7 +6870,7 @@ KJ_TEST("Server: re-put of raw cache.match() body resolves") {
     CF-Cache-Status: HIT
 
     seed)"_blockquote);
-  getSubreq.send(R"(
+  putSubreq.send(R"(
     HTTP/1.1 204 No Content
     Content-Length: 0
 
@@ -6914,6 +7044,113 @@ KJ_TEST("Server: cache name is passed through to service") {
     KJ_EXPECT_LOG(INFO, "other test");
     KJ_EXPECT_LOG(DBG, "[ PASS ] another");
     KJ_EXPECT(!test.server.test(v8System, *test.config, "*", "*").wait(test.ws));
+  }
+}
+
+KJ_TEST("Server: test command failures") {
+  kj::StringPtr config = R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2022-08-17",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export let notFunction = {
+                `  test: 42,
+                `}
+                `export let rejects = {
+                `  test() { return Promise.reject(new Error("async boom")); }
+                `}
+                `export let throws = {
+                `  test() { throw new TypeError("sync boom"); }
+                `}
+                `export let waitUntil = {
+                `  test(controller, env, ctx) {
+                `    ctx.waitUntil(Promise.reject(new Error("later boom")));
+                `  }
+                `}
+            )
+          ]
+        )
+      ),
+      ( name = "sw",
+        worker = (
+          compatibilityDate = "2022-08-17",
+          serviceWorkerScript = `addEventListener("test", () => {});
+        )
+      ),
+      ( name = "classes",
+        worker = (
+          compatibilityDate = "2025-01-01",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `import {WorkerEntrypoint} from "cloudflare:workers";
+                `export class ConstructorThrows extends WorkerEntrypoint {
+                `  constructor(ctx, env) {
+                `    super(ctx, env);
+                `    throw new Error("constructor boom");
+                `  }
+                `  test() {}
+                `}
+            )
+          ]
+        )
+      ),
+    ]
+  ))"_kj;
+
+  {
+    TestServer test(config);
+    KJ_EXPECT_LOG(DBG, "[ TEST ] hello:notFunction");
+    KJ_EXPECT_LOG(INFO, "jsg.Error: Entrypoint does not export a test() function.");
+    KJ_EXPECT_LOG(DBG, "[ FAIL ] hello:notFunction");
+    KJ_EXPECT(!test.server.test(v8System, *test.config, "hello", "notFunction").wait(test.ws));
+  }
+
+  {
+    TestServer test(config);
+    KJ_EXPECT_LOG(DBG, "[ TEST ] hello:rejects");
+    KJ_EXPECT_LOG(INFO, "Error: async boom");
+    KJ_EXPECT_LOG(DBG, "[ FAIL ] hello:rejects");
+    KJ_EXPECT(!test.server.test(v8System, *test.config, "hello", "rejects").wait(test.ws));
+  }
+
+  {
+    TestServer test(config);
+    KJ_EXPECT_LOG(DBG, "[ TEST ] hello:throws");
+    KJ_EXPECT_LOG(INFO, "TypeError: sync boom");
+    KJ_EXPECT_LOG(DBG, "[ FAIL ] hello:throws");
+    KJ_EXPECT(!test.server.test(v8System, *test.config, "hello", "throws").wait(test.ws));
+  }
+
+  {
+    TestServer test(config);
+    KJ_EXPECT_LOG(DBG, "[ TEST ] hello:waitUntil");
+    KJ_EXPECT_LOG(INFO, "Error: later boom");
+    KJ_EXPECT_LOG(DBG, "[ FAIL ] hello:waitUntil");
+    KJ_EXPECT(!test.server.test(v8System, *test.config, "hello", "waitUntil").wait(test.ws));
+  }
+
+  // A class entrypoint is constructed in the test's waitUntil task, so a constructor that throws
+  // fails the test.
+  {
+    TestServer test(config);
+    KJ_EXPECT_LOG(DBG, "[ TEST ] classes:ConstructorThrows");
+    KJ_EXPECT_LOG(INFO, "Error: constructor boom");
+    KJ_EXPECT_LOG(DBG, "[ FAIL ] classes:ConstructorThrows");
+    KJ_EXPECT(
+        !test.server.test(v8System, *test.config, "classes", "ConstructorThrows").wait(test.ws));
+  }
+
+  {
+    TestServer test(config);
+    KJ_EXPECT_LOG(DBG, "[ TEST ] sw");
+    KJ_EXPECT_LOG(
+        INFO, "jsg.Error: Tests are not currently supported with Service Workers syntax.");
+    KJ_EXPECT_LOG(DBG, "[ FAIL ] sw");
+    KJ_EXPECT(!test.server.test(v8System, *test.config, "sw", "default").wait(test.ws));
   }
 }
 
@@ -7172,6 +7409,49 @@ KJ_TEST("Server: bench command") {
   }
 }
 
+KJ_TEST("Server: bench groups can be larger than capnp's default traversal limit") {
+  setBenchMode();
+  KJ_DEFER(unsetBenchModeForTest());
+
+  // The case's name is 72 MiB, past the default limit of 8M words (64 MiB) for reading a message.
+  kj::StringPtr config = R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2024-01-01",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export default {
+                `  bench(b) { b.run("x".repeat(72 << 20), () => {}, {warmup: 0, batch: 1, samples: 1}); }
+                `}
+            )
+          ]
+        )
+      ),
+    ]
+  ))"_kj;
+
+  TestServer test(config);
+  capnp::MallocMessageBuilder paramsMessage;
+  capnp::MallocMessageBuilder reportMessage;
+  auto report = reportMessage.initRoot<bench::BenchReport>();
+  auto params = paramsMessage.initRoot<bench::BenchParams>();
+  params.setSkipStartup(true);
+  KJ_EXPECT_LOG(DBG, "[ BENCH ] hello");
+  KJ_EXPECT_LOG(DBG, "[ DONE ] hello (");
+  KJ_EXPECT(test.server.bench(v8System, *test.config, params.asReader(), report, "hello", "default")
+                .wait(test.ws));
+
+  auto groups = report.getGroups();
+  KJ_ASSERT(groups.size() == 1);
+  KJ_EXPECT(!groups[0].hasError(), groups[0].getError());
+  auto cases = groups[0].getCases();
+  KJ_ASSERT(cases.size() == 1);
+  KJ_EXPECT(cases[0].getStatus() == bench::BenchReport::Case::Status::OK, cases[0].getError());
+  KJ_EXPECT(cases[0].getName().size() == 72 << 20);
+}
+
 // =======================================================================================
 
 KJ_TEST("Server: JS RPC over HTTP connections") {
@@ -7224,7 +7504,7 @@ KJ_TEST("Server: UDP RPC over HTTP connections") {
       ( name = "worker",
         worker = (
           compatibilityDate = "2024-02-23",
-          compatibilityFlags = ["experimental"],
+          compatibilityFlags = ["udp_ingress"],
           modules = [(
             name = "main.js",
             esModule =
@@ -7246,7 +7526,6 @@ KJ_TEST("Server: UDP RPC over HTTP connections") {
     ]
   ))"_kj);
 
-  test.server.allowExperimental();
   test.start();
 
   test.sendUdp("udp-address", "peer:1234", "hello"_kjb);
