@@ -27,6 +27,12 @@ on:
         description: 'Create a GitHub Release with this tag (e.g. vrt-20261120-abc1234). Leave empty to only build artifacts.'
         required: false
         type: string
+      platforms:
+        description: 'Which legs to build. Use "all" when creating a release.'
+        required: false
+        type: choice
+        options: [all, darwin, linux]
+        default: all
   push:
     branches: [vrt]
     tags:
@@ -43,10 +49,34 @@ env:
   BAZELISK_VERSION: v1.30.0
 
 jobs:
+  # darwin legs bill at 10x per minute and the x64 leg is a cross-compile sharing
+  # the arm64 runner, so they only join the matrix for a manual dispatch or a
+  # release tag — never for the per-commit/PR compile check.
+  matrix:
+    name: matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      include: ${{ steps.set.outputs.include }}
+    steps:
+      - id: set
+        run: |
+          LINUX='{"name":"linux-x64","runner":"ubuntu-24.04","os":"linux","arch":"amd64","config":"release_linux","jobs":3},{"name":"linux-arm64","runner":"ubuntu-24.04-arm","os":"linux","arch":"arm64","config":"release_linux","jobs":3}'
+          DARWIN='{"name":"darwin-arm64","runner":"macos-26","os":"macos","arch":"arm64","config":"release_macos","jobs":3},{"name":"darwin-x64","runner":"macos-26","os":"macos","arch":"arm64","config":"release_macos_cross_x86_64","jobs":3}'
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.platforms }}" = "darwin" ]; then
+            echo "include=[$DARWIN]" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.platforms }}" = "linux" ]; then
+            echo "include=[$LINUX]" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] || [[ "${{ github.ref }}" == refs/tags/vrt-* ]]; then
+            echo "include=[$LINUX,$DARWIN]" >> "$GITHUB_OUTPUT"
+          else
+            echo "include=[$LINUX]" >> "$GITHUB_OUTPUT"
+          fi
+
   # Builds on every architecture Vibeploy deploys to. The matrix is deliberately small:
   # each entry costs a cold Bazel build when the disk cache misses.
   build:
     name: build (${{ matrix.name }})
+    needs: matrix
     runs-on: ${{ matrix.runner }}
     # A PR opened by the sync bot arrives as `github-actions[bot]`; GitHub parks its
     # `pull_request` run in `action_required` instead of running it. The sync workflow
@@ -55,21 +85,13 @@ jobs:
     if: github.event_name != 'pull_request' || github.actor != 'github-actions[bot]'
     # A cold release build needs ~40-90 minutes; 4 hours leaves room for a slow cache miss
     # without silently hanging a queue.
-    timeout-minutes: 240
+    timeout-minutes: 360
     permissions:
       contents: write
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: linux-x64
-            runner: ubuntu-24.04
-            arch: amd64
-            jobs: 3
-          - name: linux-arm64
-            runner: ubuntu-24.04-arm
-            arch: arm64
-            jobs: 3
+        include: ${{ fromJSON(needs.matrix.outputs.include) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -80,6 +102,7 @@ jobs:
       # ubuntu-latest ships ~14 GB of preinstalled toolchains workerd never uses. Freeing
       # them is the difference between a finished build and "No space left on device".
       - name: Free disk space
+        if: matrix.os == 'linux'
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
             /opt/hostedtoolcache/CodeQL /usr/local/lib/node_modules /opt/az /usr/lib/heroku \
@@ -98,9 +121,9 @@ jobs:
         run: |
           set -euo pipefail
           url="https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}"
-          curl -fsSL -o /tmp/bazelisk "${url}/bazelisk-linux-${{ matrix.arch }}"
-          curl -fsSL -o /tmp/bazelisk.sha256 "${url}/bazelisk-linux-${{ matrix.arch }}.sha256"
-          (cd /tmp && sha256sum -c <(awk '{print $1"  bazelisk"}' bazelisk.sha256))
+          curl -fsSL -o /tmp/bazelisk "${url}/bazelisk-${{ matrix.os == 'macos' && 'darwin' || 'linux' }}-${{ matrix.arch }}"
+          curl -fsSL -o /tmp/bazelisk.sha256 "${url}/bazelisk-${{ matrix.os == 'macos' && 'darwin' || 'linux' }}-${{ matrix.arch }}.sha256"
+          (cd /tmp && echo "$(awk '{print $1}' bazelisk.sha256)  bazelisk" | shasum -a 256 -c -)
           sudo install -m 0755 /tmp/bazelisk /usr/local/bin/bazel
           bazel version | head -3
 
@@ -111,9 +134,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/bazel-disk-cache
-          key: bazel-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'build/ci.bazelrc') }}
+          key: bazel-${{ runner.os }}-${{ matrix.name }}-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'build/ci.bazelrc') }}
           restore-keys: |
-            bazel-${{ runner.os }}-${{ matrix.arch }}-
+            bazel-${{ runner.os }}-${{ matrix.name }}-
 
       # Keep the repo's git hooks out of the build (they run on commit, not build), and make
       # sure Bazel uses the same toolchain flags upstream CI uses.
@@ -122,7 +145,7 @@ jobs:
           set -euo pipefail
           bazel build \
             --config=ci-release \
-            --config=release_linux \
+            --config=${{ matrix.config }} \
             --strip=always \
             --disk_cache="$HOME/bazel-disk-cache" \
             --jobs=${{ matrix.jobs }} \
@@ -130,6 +153,8 @@ jobs:
             //src/workerd/server:workerd
 
       - name: Smoke test
+        # The cross-compiled x64 binary cannot run on the arm64 runner without Rosetta.
+        if: matrix.name != 'darwin-x64'
         run: |
           set -euo pipefail
           ./bazel-bin/src/workerd/server/workerd --version
@@ -181,10 +206,10 @@ jobs:
           cp -L ./bazel-bin/src/workerd/server/workerd "dist/workerd-${{ matrix.name }}"
           chmod +x "dist/workerd-${{ matrix.name }}"
           gzip -9 -n -c "dist/workerd-${{ matrix.name }}" > "dist/workerd-${{ matrix.name }}.gz"
-          (cd dist && sha256sum "workerd-${{ matrix.name }}.gz" > "workerd-${{ matrix.name }}.gz.sha256")
+          (cd dist && shasum -a 256 "workerd-${{ matrix.name }}.gz" > "workerd-${{ matrix.name }}.gz.sha256")
           # Consumers (openflare's workerd.lock) need the schema that matches this binary.
           cp src/workerd/server/workerd.capnp dist/workerd.capnp
-          (cd dist && sha256sum workerd.capnp > workerd.capnp.sha256)
+          (cd dist && shasum -a 256 workerd.capnp > workerd.capnp.sha256)
           ls -lh dist
 
       - name: Upload build artifact
@@ -257,7 +282,7 @@ jobs:
             echo "  \"run\": \"${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}\","
             echo '  "binaries": {'
             first_bin=1
-            for f in dist/workerd-linux-*; do
+            for f in dist/workerd-*; do
               case "$f" in
                 *.gz|*.sha256) continue ;;
               esac
@@ -290,7 +315,7 @@ jobs:
       # manifest.binaries.
       - name: Drop raw binaries
         run: |
-          for f in dist/workerd-linux-*; do
+          for f in dist/workerd-*; do
             case "$f" in
               *.gz|*.sha256) continue ;;
             esac
