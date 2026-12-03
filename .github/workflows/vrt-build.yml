@@ -27,6 +27,12 @@ on:
         description: 'Create a GitHub Release with this tag (e.g. vrt-20261120-abc1234). Leave empty to only build artifacts.'
         required: false
         type: string
+      platforms:
+        description: 'Which legs to build. Use "all" when creating a release.'
+        required: false
+        type: choice
+        options: [all, darwin, linux]
+        default: all
   push:
     branches: [vrt]
     tags:
@@ -56,7 +62,11 @@ jobs:
         run: |
           LINUX='{"name":"linux-x64","runner":"ubuntu-24.04","os":"linux","arch":"amd64","config":"release_linux","jobs":3},{"name":"linux-arm64","runner":"ubuntu-24.04-arm","os":"linux","arch":"arm64","config":"release_linux","jobs":3}'
           DARWIN='{"name":"darwin-arm64","runner":"macos-14","os":"macos","arch":"arm64","config":"release_macos","jobs":3},{"name":"darwin-x64","runner":"macos-14","os":"macos","arch":"arm64","config":"release_macos_cross_x86_64","jobs":3}'
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [[ "${{ github.ref }}" == refs/tags/vrt-* ]]; then
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.platforms }}" = "darwin" ]; then
+            echo "include=[$DARWIN]" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.platforms }}" = "linux" ]; then
+            echo "include=[$LINUX]" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] || [[ "${{ github.ref }}" == refs/tags/vrt-* ]]; then
             echo "include=[$LINUX,$DARWIN]" >> "$GITHUB_OUTPUT"
           else
             echo "include=[$LINUX]" >> "$GITHUB_OUTPUT"
