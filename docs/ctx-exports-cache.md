@@ -5,7 +5,7 @@ Status: design. No runtime behavior is implemented by this document.
 ## Goal
 
 Provide the platform's `exports.<name>.cache` equivalent: cache internal
-`ctx.exports` fetch calls **per named entrypoint**, reusing the VRT host cache
+`ctx.exports` fetch calls **per named entrypoint**, reusing the OF host cache
 (TTL, Vary, tags, SWR, shared upper tier, purge) that already backs the public
 HTTP ingress. Default off. Unconfigured workers must keep today's behavior.
 
@@ -43,9 +43,9 @@ not in front of it.
 
   Absent list = no wrapping. A name that the validator did not report, or a
   cache designator that does not resolve, is a **config error** (fail closed).
-- `vrt-config` (host) emits this only when the snapshot enables entrypoint
+- `of-config` (host) emits this only when the snapshot enables entrypoint
   cache; the `ServiceDesignator` names the per-worker host cache external
-  (the same shape as the per-worker `vrt-cachectl-<id>` shim), never a
+  (the same shape as the per-worker `of-cachectl-<id>` shim), never a
   tenant-visible env binding.
 
 ## Cache decorator
@@ -84,15 +84,15 @@ A Fetcher/channel decorator around one entrypoint:
   cache service.
 - API test with a mock cache service: MISS calls the entrypoint and stores;
   HIT skips it; `Set-Cookie`, HEAD and streaming responses are not stored.
-- VRT contract: `vrt-config` emits the field only when the snapshot enables it;
+- OF contract: `of-config` emits the field only when the snapshot enables it;
   the host external roundtrip (hit/miss/store/purge).
 - E2E (all-in-one): a worker whose default handler calls a configured named
   entrypoint via `ctx.exports`; MISS then HIT, purge then MISS.
 
 ## Rollout
 
-1. Fork pin: a new `vrt-*` release with this change.
-2. `vrt-config`: emit the field from the snapshot (host side).
+1. Fork pin: a new `of-*` release with this change.
+2. `of-config`: emit the field from the snapshot (host side).
 3. Control plane: `cache.entrypoints` + a cell capability
    (`cacheEntrypoints`); default off, rejected until the cell reports it.
 4. Docs/CLI: expose the per-entrypoint switch after the runtime pin lands.

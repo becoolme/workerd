@@ -4,7 +4,7 @@
 
 #pragma once
 
-// Per-Worker resource limits for statically configured Workers (the VRT fork's `limits` group in
+// Per-Worker resource limits for statically configured Workers (the OF fork's `limits` group in
 // `workerd.capnp`).
 //
 // workerd's standalone server ships `NullIsolateLimitEnforcer` / `NullLimitEnforcer`, so a config
@@ -63,7 +63,7 @@ class IsolateLiveness;
 }  // namespace jsg
 
 // The `limits` group of a config Worker. 0 means the dimension is unlimited.
-struct VrtWorkerLimits {
+struct OfWorkerLimits {
   uint32_t cpuMs = 0;
   uint32_t memoryMb = 0;
   uint32_t subRequests = 0;
@@ -82,41 +82,41 @@ struct VrtWorkerLimits {
 
 // The documented merge for a nested limit ("the lower of the two limits is used"): a set
 // dimension wins over 0 (unlimited), the smaller set value wins otherwise.
-constexpr uint32_t vrtLowerOf(uint32_t a, uint32_t b) {
+constexpr uint32_t ofLowerOf(uint32_t a, uint32_t b) {
   return a == 0 ? b : b == 0 ? a : (a < b ? a : b);
 }
 
-constexpr VrtWorkerLimits vrtLowerOf(VrtWorkerLimits a, VrtWorkerLimits b) {
-  return {.cpuMs = vrtLowerOf(a.cpuMs, b.cpuMs),
-    .memoryMb = vrtLowerOf(a.memoryMb, b.memoryMb),
-    .subRequests = vrtLowerOf(a.subRequests, b.subRequests),
-    .outboundConnections = vrtLowerOf(a.outboundConnections, b.outboundConnections)};
+constexpr OfWorkerLimits ofLowerOf(OfWorkerLimits a, OfWorkerLimits b) {
+  return {.cpuMs = ofLowerOf(a.cpuMs, b.cpuMs),
+    .memoryMb = ofLowerOf(a.memoryMb, b.memoryMb),
+    .subRequests = ofLowerOf(a.subRequests, b.subRequests),
+    .outboundConnections = ofLowerOf(a.outboundConnections, b.outboundConnections)};
 }
 
 // The memory budget in bytes, 0 when unlimited. Cannot overflow: `memoryMb` is 32 bits.
-uint64_t vrtMemoryLimitBytes(uint32_t memoryMb);
+uint64_t ofMemoryLimitBytes(uint32_t memoryMb);
 
 // Whether a heap snapshot is over the configured memory budget, counting V8's external memory
 // (ArrayBuffer and WebAssembly backing stores, plus the adjustment workerd applies to subrequests)
 // alongside the committed JavaScript heap. 0 means unlimited. Written so the addition of the two
 // sizes cannot overflow.
-bool vrtMemoryBudgetExceeded(uint32_t memoryMb, uint64_t heapBytes, uint64_t externalBytes);
+bool ofMemoryBudgetExceeded(uint32_t memoryMb, uint64_t heapBytes, uint64_t externalBytes);
 
 // Cloudflare's documented Worker startup limit: 1 second of CPU per startup entry point. Not
 // configurable, and only enforced for a Worker that runs on the enforcing enforcer (any configured
 // `limits` dimension, or a dynamic worker): an unlimited static Worker keeps the null enforcers and
 // therefore unmodified workerd behavior.
-constexpr kj::Duration VRT_STARTUP_CPU_BUDGET = 1000 * kj::MILLISECONDS;
+constexpr kj::Duration OF_STARTUP_CPU_BUDGET = 1000 * kj::MILLISECONDS;
 
 // The stable exceptions Cloudflare's embedder throws for these limits. Both are `Error`s carrying
 // the detail id that turns a termination into the matching `EventOutcome`.
-kj::Exception vrtCpuLimitException();
-kj::Exception vrtMemoryLimitException();
+kj::Exception ofCpuLimitException();
+kj::Exception ofMemoryLimitException();
 // A startup overrun. Carries `CPU_LIMIT_DETAIL_ID`, like the per-invocation exception, so the
 // failure maps to Cloudflare's exceeded-CPU outcome (HTTP 1102) wherever it is reported.
-kj::Exception vrtStartupCpuLimitException();
+kj::Exception ofStartupCpuLimitException();
 
-class VrtInvocationLimitState;
+class OfInvocationLimitState;
 
 // The isolate-level state one isolate shares with its invocations.
 //
@@ -124,11 +124,11 @@ class VrtInvocationLimitState;
 // `currentInvocation` is only read and written while the isolate lock is held (the heap callback
 // runs on the allocating JS thread), so a raw pointer is enough there. The termination counter is
 // atomic because the watchdog thread increments it.
-class VrtIsolateLimitState final: public kj::AtomicRefcounted {
+class OfIsolateLimitState final: public kj::AtomicRefcounted {
  public:
-  VrtIsolateLimitState();
+  OfIsolateLimitState();
   // Out of line: the liveness type is only forward-declared here.
-  ~VrtIsolateLimitState() noexcept(false);
+  ~OfIsolateLimitState() noexcept(false);
 
   // Called once from the isolate enforcer's `customizeIsolate()`. The liveness object outlives
   // the isolate and reports it dead once V8 tears it down, so the watchdog can hold it safely.
@@ -150,8 +150,8 @@ class VrtIsolateLimitState final: public kj::AtomicRefcounted {
   void cancelPendingLimitTerminations();
 
   // The invocation whose JS turn is running, or null between turns.
-  void setCurrentInvocation(VrtInvocationLimitState& invocation);
-  void clearCurrentInvocation(VrtInvocationLimitState& invocation);
+  void setCurrentInvocation(OfInvocationLimitState& invocation);
+  void clearCurrentInvocation(OfInvocationLimitState& invocation);
 
   // Called by the near-heap-limit callback: flags the heap, blames the running invocation if
   // any, and terminates the isolate.
@@ -166,15 +166,15 @@ class VrtIsolateLimitState final: public kj::AtomicRefcounted {
 
  private:
   kj::MutexGuarded<kj::Maybe<kj::Arc<const jsg::IsolateLiveness>>> liveness;
-  std::atomic<VrtInvocationLimitState*> currentInvocation{nullptr};
+  std::atomic<OfInvocationLimitState*> currentInvocation{nullptr};
   std::atomic<bool> heapLimitHit{false};
   std::atomic<uint32_t> pendingLimitTerminations{0};
 };
 
 // The per-invocation accounting (one IoContext) shared with the watchdog.
-class VrtInvocationLimitState final: public kj::AtomicRefcounted {
+class OfInvocationLimitState final: public kj::AtomicRefcounted {
  public:
-  explicit VrtInvocationLimitState(kj::Own<VrtIsolateLimitState> isolateState)
+  explicit OfInvocationLimitState(kj::Own<OfIsolateLimitState> isolateState)
       : isolateState(kj::mv(isolateState)) {}
 
   // Marks the invocation as over its CPU budget. `requestTermination` is false when the budget
@@ -198,7 +198,7 @@ class VrtInvocationLimitState final: public kj::AtomicRefcounted {
   void reset();
 
  private:
-  kj::Own<VrtIsolateLimitState> isolateState;
+  kj::Own<OfIsolateLimitState> isolateState;
   std::atomic<bool> cpuExceededFlag{false};
   std::atomic<bool> memoryExceededFlag{false};
 };
@@ -210,9 +210,9 @@ class VrtInvocationLimitState final: public kj::AtomicRefcounted {
 // resolves, in arrival order, once a slot is available, and every slot is returned by dropping its
 // lease. A slot is state rather than a budget: a new actor event (`topUpActor()`) does not reset
 // it, and an invocation that ends with connections still open frees them as it drops its clients.
-class VrtOutboundConnections final: public kj::AtomicRefcounted {
+class OfOutboundConnections final: public kj::AtomicRefcounted {
  public:
-  explicit VrtOutboundConnections(uint32_t limit): limit(limit) {}
+  explicit OfOutboundConnections(uint32_t limit): limit(limit) {}
 
   // Waits for a connection slot and returns its lease; dropping the lease frees the slot. Only
   // called for the invocation that owns this object, from the IoContext's thread.
@@ -245,13 +245,13 @@ class VrtOutboundConnections final: public kj::AtomicRefcounted {
 //
 // The sampling thread does no KJ I/O and takes no isolate lock: it only reads a thread CPU clock
 // and calls V8's thread-safe `TerminateExecution()`.
-class VrtLimitWatchdog final {
+class OfLimitWatchdog final {
  public:
   // The sampling cadence; the worst-case overshoot of a CPU budget. Not tunable.
   static constexpr kj::Duration SAMPLE_INTERVAL = 5 * kj::MILLISECONDS;
 
   // The process-global watchdog. Never destroyed: it may outlive static destructors.
-  static VrtLimitWatchdog& instance();
+  static OfLimitWatchdog& instance();
 
   // Whether thread CPU accounting is available on this platform (`cpuMs` fails closed otherwise).
   static bool isSupported();
@@ -268,7 +268,7 @@ class VrtLimitWatchdog final {
   // Registers one JS turn of `invocation` on the calling thread. `startCpu` and `remaining` come
   // from the caller's clock reading, so accounting and enforcement share one deadline.
   Token registerTurn(
-      kj::Own<VrtInvocationLimitState> invocation, kj::Duration startCpu, kj::Duration remaining);
+      kj::Own<OfInvocationLimitState> invocation, kj::Duration startCpu, kj::Duration remaining);
 
   // Unregisters the turn. Must be called on the thread that registered it.
   void finishTurn(const Token& token);
@@ -277,14 +277,14 @@ class VrtLimitWatchdog final {
   void pollOnce();
 
   // `startThread` is false in tests; production uses the `instance()` watchdog.
-  explicit VrtLimitWatchdog(bool startThread);
-  ~VrtLimitWatchdog() noexcept(false);
-  KJ_DISALLOW_COPY_AND_MOVE(VrtLimitWatchdog);
+  explicit OfLimitWatchdog(bool startThread);
+  ~OfLimitWatchdog() noexcept(false);
+  KJ_DISALLOW_COPY_AND_MOVE(OfLimitWatchdog);
 
  private:
   struct Turn {
     uint64_t epoch;
-    kj::Own<VrtInvocationLimitState> invocation;
+    kj::Own<OfInvocationLimitState> invocation;
     uint64_t threadHandle;
     kj::Duration deadline;
   };
@@ -301,9 +301,9 @@ class VrtLimitWatchdog final {
 };
 
 // The `LimitEnforcer` of one invocation of a limited Worker.
-class VrtLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
+class OfLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
  public:
-  VrtLimitEnforcer(VrtWorkerLimits limits, kj::Own<VrtIsolateLimitState> isolateState);
+  OfLimitEnforcer(OfWorkerLimits limits, kj::Own<OfIsolateLimitState> isolateState);
 
   // ---------------------------------------------------------------------------
   // LimitEnforcer
@@ -340,12 +340,12 @@ class VrtLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
   void endJs();
   kj::Duration cpuBudget() const;
 
-  const VrtWorkerLimits limits;
-  kj::Own<VrtIsolateLimitState> isolateState;
-  kj::Own<VrtInvocationLimitState> invocation;
+  const OfWorkerLimits limits;
+  kj::Own<OfIsolateLimitState> isolateState;
+  kj::Own<OfInvocationLimitState> invocation;
 
   // The invocation's outbound-connection slots, when the dimension is limited.
-  kj::Maybe<kj::Own<VrtOutboundConnections>> outboundConnections;
+  kj::Maybe<kj::Own<OfOutboundConnections>> outboundConnections;
 
   // All below are touched only while the isolate lock is held, which serializes every turn of one
   // invocation (IoContext cannot switch threads, and only one thread locks an isolate at a time).
@@ -354,14 +354,14 @@ class VrtLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
   uint32_t aeEventsUsed = 0;
   uint32_t jsScopeDepth = 0;
   kj::Maybe<kj::Duration> jsStart;
-  kj::Maybe<VrtLimitWatchdog::Token> token;
+  kj::Maybe<OfLimitWatchdog::Token> token;
 };
 
 // The `IsolateLimitEnforcer` of a Worker with at least one limit. Every dimension it does not
 // implement keeps the same defaults the unlimited enforcer has.
-class VrtIsolateLimitEnforcer final: public IsolateLimitEnforcer {
+class OfIsolateLimitEnforcer final: public IsolateLimitEnforcer {
  public:
-  VrtIsolateLimitEnforcer(uint32_t memoryMb, kj::Own<VrtIsolateLimitState> state);
+  OfIsolateLimitEnforcer(uint32_t memoryMb, kj::Own<OfIsolateLimitState> state);
 
   // ---------------------------------------------------------------------------
   // IsolateLimitEnforcer
@@ -404,7 +404,7 @@ class VrtIsolateLimitEnforcer final: public IsolateLimitEnforcer {
   const uint32_t memoryMb;
   // Mutable: the startup scopes are opened from the const `enterStartupJs()` / `enterStartupPython()`
   // overrides, and they must hold a reference to the state sharing the startup budget.
-  mutable kj::Own<VrtIsolateLimitState> state;
+  mutable kj::Own<OfIsolateLimitState> state;
   v8::Isolate* isolate = nullptr;
   TrackedWasmInstanceList trackedWasmInstances;
 };

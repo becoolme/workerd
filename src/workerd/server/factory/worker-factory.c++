@@ -21,7 +21,7 @@
 #include <workerd/server/actor-id-impl.h>
 #include <workerd/server/compiled-bindings.capnp.h>
 #include <workerd/server/fallback-service.h>
-#include <workerd/server/vrt-limits.h>
+#include <workerd/server/of-limits.h>
 #include <workerd/server/workerd-api.h>
 #include <workerd/util/autogate.h>
 #include <workerd/util/http-util.h>
@@ -1114,13 +1114,13 @@ kj::Own<WorkerInterface> createEntrypoint(CompiledWorker::Impl& worker,
   // `getDurableObjectClass()` options' limits lower the Worker's own for this invocation — the
   // documented "lower of the two" merge.
   kj::Own<LimitEnforcer> limitEnforcer;
-  auto limits = vrtLowerOf(worker.limits,
-      VrtWorkerLimits{.cpuMs = entrypointLimits.cpu_ms,
+  auto limits = ofLowerOf(worker.limits,
+      OfWorkerLimits{.cpuMs = entrypointLimits.cpu_ms,
         .memoryMb = entrypointLimits.memory_mb,
         .subRequests = entrypointLimits.sub_requests,
         .outboundConnections = entrypointLimits.outbound_connections});
   if (limits.any()) {
-    limitEnforcer = kj::refcounted<VrtLimitEnforcer>(
+    limitEnforcer = kj::refcounted<OfLimitEnforcer>(
         limits, kj::atomicAddRef(*KJ_ASSERT_NONNULL(worker.isolateLimits)));
   } else {
     limitEnforcer = kj::refcounted<NullLimitEnforcer>();
@@ -1609,7 +1609,7 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
   auto impl = kj::refcounted<CompiledWorker::Impl>(constFactory, kj::mv(name));
   impl->isDynamic = dynamicSource != kj::none;
   if (!impl->isDynamic) {
-    impl->limits = VrtWorkerLimits{
+    impl->limits = OfWorkerLimits{
       .cpuMs = spec.limits.cpu_ms,
       .memoryMb = spec.limits.memory_mb,
       .subRequests = spec.limits.sub_requests,
@@ -1620,7 +1620,7 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
   // `getEntrypoint(name, {limits})` may still put a per-invocation limit on it at request time,
   // and CPU enforcement needs the state's isolate liveness. Its limits arrive with the source.
   if (impl->limits.any() || impl->isDynamic) {
-    impl->isolateLimits = kj::atomicRefcounted<VrtIsolateLimitState>();
+    impl->isolateLimits = kj::atomicRefcounted<OfIsolateLimitState>();
   }
   ErrorReporter errorReporter;
   auto& options = *factory.options;
@@ -1657,13 +1657,13 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
     // The Worker's own limits: the documented "lower of the two" merge of `code.limits` and the
     // loading Worker's `limits` group, which `spec.limits` carries for a dynamic Worker. The
     // JS-facing `ResourceLimits` has no memory dimension, so only the ceiling can bound the heap.
-    VrtWorkerLimits code;
+    OfWorkerLimits code;
     KJ_IF_SOME(l, dynamic.limits) {
       code.cpuMs = l.cpuMs.orDefault(0);
       code.subRequests = l.subRequests.orDefault(0);
     }
-    impl->limits = vrtLowerOf(code,
-        VrtWorkerLimits{.cpuMs = spec.limits.cpu_ms,
+    impl->limits = ofLowerOf(code,
+        OfWorkerLimits{.cpuMs = spec.limits.cpu_ms,
           .memoryMb = spec.limits.memory_mb,
           .subRequests = spec.limits.sub_requests,
           .outboundConnections = spec.limits.outbound_connections});
@@ -1722,11 +1722,11 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
   // the enforcing enforcer; an unlimited one keeps the null enforcer unchanged.
   auto makeIsolate = [&](kj::StringPtr isolateName, Worker::Isolate::InspectorPolicy policy,
                          kj::Maybe<jsg::SnapshotConfig> snapshotConfig,
-                         kj::Maybe<kj::Own<VrtIsolateLimitState>> limitState) {
+                         kj::Maybe<kj::Own<OfIsolateLimitState>> limitState) {
     kj::Own<IsolateLimitEnforcer> limitEnforcer;
     KJ_IF_SOME(state, limitState) {
       limitEnforcer =
-          kj::refcounted<VrtIsolateLimitEnforcer>(impl->limits.memoryMb, kj::mv(state));
+          kj::refcounted<OfIsolateLimitEnforcer>(impl->limits.memoryMb, kj::mv(state));
     } else {
       limitEnforcer = kj::refcounted<NullIsolateLimitEnforcer>();
     }
@@ -1786,8 +1786,8 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
             // enforcing enforcer too and its startup CPU budget applies here (the heap budget is
             // zero on this path by construction: snapshotting is skipped for a memory limit).
             impl->limits.any()
-                ? kj::Maybe<kj::Own<VrtIsolateLimitState>>(kj::atomicRefcounted<VrtIsolateLimitState>())
-                : kj::Maybe<kj::Own<VrtIsolateLimitState>>(kj::none));
+                ? kj::Maybe<kj::Own<OfIsolateLimitState>>(kj::atomicRefcounted<OfIsolateLimitState>())
+                : kj::Maybe<kj::Own<OfIsolateLimitState>>(kj::none));
     // Anything the zygote throws while compiling, evaluating or serializing only means this
     // Worker starts without a snapshot and evaluates its top level itself, printing what the
     // zygote's run only deferred.
@@ -1832,7 +1832,7 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
   auto isolateStart = bench_clock_now();
   auto isolate = makeIsolate(impl->name, inspectorPolicy, kj::mv(snapshotConfig),
       impl->isolateLimits.map(
-          [](kj::Own<VrtIsolateLimitState>& state) { return kj::atomicAddRef(*state); }));
+          [](kj::Own<OfIsolateLimitState>& state) { return kj::atomicAddRef(*state); }));
   timing.isolate = since(isolateStart);
   KJ_IF_SOME(r, registrar) {
     r.registerIsolate(impl->name, *isolate);

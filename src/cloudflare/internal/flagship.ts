@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
-// Cloudflare Flagship — feature-flag evaluation binding (VRT fork).
+// Cloudflare Flagship — feature-flag evaluation binding (OF fork).
 // Rendered as a `wrapped` binding whose `config` inner binding is a JSON
 // snapshot of the app's flags; evaluation happens locally in the isolate,
 // matching Flagship's "evaluate inside the Worker" semantics.

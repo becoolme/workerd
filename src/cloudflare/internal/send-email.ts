@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
-// Cloudflare Email Service — `send_email` binding (VRT fork).
+// Cloudflare Email Service — `send_email` binding (OF fork).
 // Rendered as a `wrapped` binding whose `fetcher` inner binding is the
 // facade-email system worker: `send(message)` forwards the
 // EmailMessageBuilder JSON to `POST /send` and resolves with the CF
