@@ -709,7 +709,7 @@ struct WorkflowsEngine {
 }
 
 struct EntrypointCache {
-  # Per-entrypoint cache policy for `ctx.exports` named entrypoints (VRT).
+  # Per-entrypoint cache policy for `ctx.exports` named entrypoints (OF).
   name @0 :Text;
   # The exported entrypoint name; must match the validator's entrypoint list.
   cache @1 :ServiceDesignator;
@@ -1321,7 +1321,7 @@ struct Worker {
     # Per-Worker resource limits. Every dimension defaults to 0, meaning "unlimited", which is
     # the behavior of an unmodified workerd: the Worker then runs on the null limit enforcers.
     #
-    # These limits are enforced by the standalone server (VRT fork) and are deliberately not part
+    # These limits are enforced by the standalone server (OF fork) and are deliberately not part
     # of the upstream configuration surface.
 
     cpuMs @21 :UInt32;
@@ -1356,7 +1356,7 @@ struct Worker {
     # internally (KV, R2, actor storage, ...) open no outbound connection and are exempt.
   }
   entrypointCaches @25 :List(EntrypointCache);
-  # Per-entrypoint cache policy for `ctx.exports` (VRT fork). Empty by
+  # Per-entrypoint cache policy for `ctx.exports` (OF fork). Empty by
   # default = today's behavior. A name must match one of the Worker's
   # exported fetch entrypoints; an unknown name or an unresolvable cache
   # service is a config error. See docs/ctx-exports-cache.md.

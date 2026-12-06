@@ -203,10 +203,10 @@ wd_cc_library(
 )
 
 wd_cc_library(
-    name = "vrt-limits",
-    srcs = ["vrt-limits.c++"],
-    hdrs = ["vrt-limits.h"],
-    # VRT fork: the standalone server's per-Worker CPU / memory / subrequest limits. Kept separate
+    name = "of-limits",
+    srcs = ["of-limits.c++"],
+    hdrs = ["of-limits.h"],
+    # OF fork: the standalone server's per-Worker CPU / memory / subrequest limits. Kept separate
     # from the I/O core so upstream syncs only conflict on the wiring call sites.
     visibility = ["//src/workerd/server:__subpackages__"],
     deps = [
@@ -505,9 +505,9 @@ kj_test(
 )
 
 kj_test(
-    src = "vrt-limits-test.c++",
+    src = "of-limits-test.c++",
     deps = [
-        ":vrt-limits",
+        ":of-limits",
         "//src/workerd/io:limit-enforcer",
         "//src/workerd/util:exception",
         "@capnp-cpp//src/kj",

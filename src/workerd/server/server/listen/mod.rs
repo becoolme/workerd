@@ -245,7 +245,7 @@ pub async fn bind_sockets(
             let socket = match bind_udp(&address, default_port_for(sock)).await {
                 Ok(socket) => socket,
                 Err(e) => {
-                    // VRT: a socket that cannot bind is fatal even under `--watch`
+                    // OF: a socket that cannot bind is fatal even under `--watch`
                     // (upstream tolerates it for dev-mode config recovery, but a
                     // bind failure is not fixable by editing the config: a
                     // re-exec'd image that stayed alive would serve nothing).
@@ -266,7 +266,7 @@ pub async fn bind_sockets(
         let listener = match listener {
             Ok(listener) => listener,
             Err(e) => {
-                // VRT: a socket that cannot bind is fatal even under `--watch`
+                // OF: a socket that cannot bind is fatal even under `--watch`
                 // (upstream tolerates it for dev-mode config recovery, but a
                 // bind failure is not fixable by editing the config: a
                 // re-exec'd image that stayed alive would serve nothing).

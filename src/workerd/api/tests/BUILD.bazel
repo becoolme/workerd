@@ -2014,9 +2014,9 @@ wd_test(
 
 wd_test(
     size = "large",
-    src = "worker-loader-vrt-limits-test.wd-test",
+    src = "worker-loader-of-limits-test.wd-test",
     args = ["--experimental"],
-    data = ["worker-loader-vrt-limits-test.js"],
+    data = ["worker-loader-of-limits-test.js"],
 )
 
 wd_test(

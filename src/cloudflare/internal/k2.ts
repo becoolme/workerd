@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
-// K2 durable event log — produce binding (VRT fork).
+// K2 durable event log — produce binding (OF fork).
 // Rendered as a `wrapped` binding whose `fetcher` inner binding is the
 // facade-k2 system worker: `send(records)` forwards
 // `{records:[{content:<base64>,headers?}]}` to `POST /send` and resolves

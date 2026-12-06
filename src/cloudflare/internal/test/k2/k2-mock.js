@@ -1,5 +1,5 @@
 // Mock facade-k2 backend for k2-api tests: inspects the path/body and
-// replies with the CF K2 produce envelopes the real vrt-sql emits.
+// replies with the CF K2 produce envelopes the real of-sql emits.
 export default {
   async fetch(request) {
     const url = new URL(request.url);
