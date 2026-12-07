@@ -1,0 +1,343 @@
+name: OF build
+
+# Builds the OF (Vibeploy Runtime) workerd binaries on GitHub-hosted runners so the
+# local machine never has to carry the Bazel toolchain or a multi-gigabyte output tree.
+#
+# - pull_request: compile check for patches landing on `of`.
+# - workflow_dispatch: same build, plus an optional GitHub Release.
+# - push tags `of-*`: release build for a tag a maintainer pushed by hand.
+
+on:
+  pull_request:
+    branches: [of]
+    paths:
+      - 'src/**'
+      - 'build/**'
+      - 'deps/**'
+      - 'MODULE.bazel'
+      - 'MODULE.bazel.lock'
+      - '.bazelrc'
+      - '.bazelversion'
+      - 'types/**'
+      - '.github/workflows/of-build.yml'
+      - '.github/actions/**'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Create a GitHub Release with this tag (e.g. of-20261120-abc1234). Leave empty to only build artifacts.'
+        required: false
+        type: string
+      platforms:
+        description: 'Which legs to build. Use "all" when creating a release.'
+        required: false
+        type: choice
+        options: [all, darwin, linux]
+        default: all
+  push:
+    branches: [of]
+    tags:
+      - 'of-*'
+
+concurrency:
+  group: of-build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  BAZELISK_VERSION: v1.30.0
+
+jobs:
+  # darwin legs bill at 10x per minute and the x64 leg is a cross-compile sharing
+  # the arm64 runner, so they only join the matrix for a manual dispatch or a
+  # release tag — never for the per-commit/PR compile check.
+  matrix:
+    name: matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      include: ${{ steps.set.outputs.include }}
+    steps:
+      - id: set
+        run: |
+          LINUX='{"name":"linux-x64","runner":"ubuntu-24.04","os":"linux","arch":"amd64","config":"release_linux","jobs":3},{"name":"linux-arm64","runner":"ubuntu-24.04-arm","os":"linux","arch":"arm64","config":"release_linux","jobs":3}'
+          DARWIN='{"name":"darwin-arm64","runner":"macos-26","os":"macos","arch":"arm64","config":"release_macos","jobs":3},{"name":"darwin-x64","runner":"macos-26","os":"macos","arch":"arm64","config":"release_macos_cross_x86_64","jobs":3}'
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.platforms }}" = "darwin" ]; then
+            echo "include=[$DARWIN]" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.platforms }}" = "linux" ]; then
+            echo "include=[$LINUX]" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] || [[ "${{ github.ref }}" == refs/tags/of-* ]]; then
+            echo "include=[$LINUX,$DARWIN]" >> "$GITHUB_OUTPUT"
+          else
+            echo "include=[$LINUX]" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Builds on every architecture Vibeploy deploys to. The matrix is deliberately small:
+  # each entry costs a cold Bazel build when the disk cache misses.
+  build:
+    name: build (${{ matrix.name }})
+    needs: matrix
+    runs-on: ${{ matrix.runner }}
+    # A PR opened by the sync bot arrives as `github-actions[bot]`; GitHub parks its
+    # `pull_request` run in `action_required` instead of running it. The sync workflow
+    # dispatches this build explicitly instead, so skip the unusable run rather than leaving
+    # a pending check on the PR.
+    if: github.event_name != 'pull_request' || github.actor != 'github-actions[bot]'
+    # A cold release build needs ~40-90 minutes; 4 hours leaves room for a slow cache miss
+    # without silently hanging a queue.
+    timeout-minutes: 360
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.matrix.outputs.include) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          show-progress: false
+
+      # ubuntu-latest ships ~14 GB of preinstalled toolchains workerd never uses. Freeing
+      # them is the difference between a finished build and "No space left on device".
+      - name: Free disk space
+        if: matrix.os == 'linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL /usr/local/lib/node_modules /opt/az /usr/lib/heroku \
+            /usr/local/lib/android
+          # Bazel's rules_android module extension registers a toolchain from ANDROID_HOME and
+          # fails the whole analysis when that SDK has no platforms, which the runner image's
+          # SDK does not after the cleanup above. With the variable empty the rule creates an
+          # empty repository instead, and workerd builds no Android targets anyway.
+          {
+            echo "ANDROID_HOME="
+            echo "ANDROID_SDK_ROOT="
+          } >> "$GITHUB_ENV"
+          df -h /
+
+      - name: Install Bazelisk
+        run: |
+          set -euo pipefail
+          url="https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}"
+          curl -fsSL -o /tmp/bazelisk "${url}/bazelisk-${{ matrix.os == 'macos' && 'darwin' || 'linux' }}-${{ matrix.arch }}"
+          curl -fsSL -o /tmp/bazelisk.sha256 "${url}/bazelisk-${{ matrix.os == 'macos' && 'darwin' || 'linux' }}-${{ matrix.arch }}.sha256"
+          (cd /tmp && echo "$(awk '{print $1}' bazelisk.sha256)  bazelisk" | shasum -a 256 -c -)
+          sudo install -m 0755 /tmp/bazelisk /usr/local/bin/bazel
+          bazel version | head -3
+
+      # The disk cache is what keeps a patch-only rebuild in minutes instead of an hour.
+      # Keys intentionally do not include per-commit hashes: a cache entry is a superset of
+      # actions, so an older entry is still useful (upstream prunes large entries instead).
+      - name: Cache Bazel actions
+        uses: actions/cache@v6
+        with:
+          path: ~/bazel-disk-cache
+          key: bazel-${{ runner.os }}-${{ matrix.name }}-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'build/ci.bazelrc') }}
+          restore-keys: |
+            bazel-${{ runner.os }}-${{ matrix.name }}-
+
+      # Keep the repo's git hooks out of the build (they run on commit, not build), and make
+      # sure Bazel uses the same toolchain flags upstream CI uses.
+      - name: Build workerd
+        run: |
+          set -euo pipefail
+          bazel build \
+            --config=ci-release \
+            --config=${{ matrix.config }} \
+            --strip=always \
+            --disk_cache="$HOME/bazel-disk-cache" \
+            --jobs=${{ matrix.jobs }} \
+            --show_progress_rate_limit=10 \
+            //src/workerd/server:workerd
+
+      - name: Smoke test
+        # The cross-compiled x64 binary cannot run on the arm64 runner without Rosetta.
+        if: matrix.name != 'darwin-x64'
+        run: |
+          set -euo pipefail
+          ./bazel-bin/src/workerd/server/workerd --version
+          # Fail the build if the binary cannot evaluate a trivial Worker. `embed` paths are
+          # resolved relative to the config file, so run the smoke test inside /tmp.
+          mkdir -p /tmp/of-smoke && cd /tmp/of-smoke
+          cat > smoke.js <<'EOF'
+          export default { fetch() { return new Response("of-ok"); } };
+          EOF
+          cat > smoke.capnp <<'EOF'
+          using Workerd = import "/workerd/workerd.capnp";
+          const config :Workerd.Config = (
+            services = [ (name = "main", worker = (
+              modules = [ (name = "smoke.js", esModule = embed "smoke.js") ],
+              compatibilityDate = "2026-09-01",
+            )) ],
+            sockets = [ (name = "http", address = "127.0.0.1:18080", http = (), service = "main") ],
+          );
+          EOF
+          "$GITHUB_WORKSPACE/bazel-bin/src/workerd/server/workerd" serve --experimental smoke.capnp &
+          server_pid=$!
+          trap 'kill $server_pid 2>/dev/null || true' EXIT
+          for _ in $(seq 1 50); do
+            if body=$(curl -fsS http://127.0.0.1:18080/ 2>/dev/null); then
+              [ "$body" = "of-ok" ] || { echo "unexpected body: $body"; exit 1; }
+              echo "smoke ok"
+              exit 0
+            fi
+            sleep 0.2
+          done
+          echo "workerd did not answer within 10s"
+          exit 1
+
+      # Trim the same way upstream does: entries over 100 MB make the cache snowball and
+      # GitHub caps the repository cache at ~10 GB.
+      - name: Trim Bazel cache
+        if: always()
+        run: |
+          if [ -d "$HOME/bazel-disk-cache" ]; then
+            find "$HOME/bazel-disk-cache" -size +100M -type f -delete || true
+            du -sh "$HOME/bazel-disk-cache" || true
+          fi
+
+      - name: Package binary
+        id: package
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp -L ./bazel-bin/src/workerd/server/workerd "dist/workerd-${{ matrix.name }}"
+          chmod +x "dist/workerd-${{ matrix.name }}"
+          gzip -9 -n -c "dist/workerd-${{ matrix.name }}" > "dist/workerd-${{ matrix.name }}.gz"
+          (cd dist && shasum -a 256 "workerd-${{ matrix.name }}.gz" > "workerd-${{ matrix.name }}.gz.sha256")
+          # Consumers (openflare's workerd.lock) need the schema that matches this binary.
+          cp src/workerd/server/workerd.capnp dist/workerd.capnp
+          (cd dist && shasum -a 256 workerd.capnp > workerd.capnp.sha256)
+          ls -lh dist
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: workerd-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+  # Publishes the artifacts of a release build. Runs only when asked: a tag push or an
+  # explicit tag name in the dispatch input. Platform pins read the release assets, never
+  # a moving branch.
+  release:
+    name: release
+    needs: build
+    # A tag push releases; a branch push only validates the merge commit.
+    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          show-progress: false
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Resolve upstream commit
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          commit=""
+          tag=""
+          if [ -f .of/upstream ]; then
+            commit="$(tr -d '[:space:]' < .of/upstream)"
+          fi
+          if [ -n "$commit" ]; then
+            # cloudflare/workerd tags main roughly daily, so the synced commit is often a few
+            # commits past the newest tag. Record the commit always, the tag when it matches.
+            tag="$(gh api "repos/cloudflare/workerd/tags?per_page=100" \
+              | jq -r --arg sha "$commit" '.[] | select(.commit.sha == $sha) | .name' \
+              | head -1 || true)"
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Write manifest
+        env:
+          UPSTREAM_COMMIT: ${{ steps.upstream.outputs.commit }}
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}"
+          commit="$(git rev-parse HEAD)"
+          {
+            echo '{'
+            echo "  \"tag\": \"${tag}\","
+            echo "  \"commit\": \"${commit}\","
+            echo "  \"upstream\": {\"commit\": \"${UPSTREAM_COMMIT}\", \"tag\": \"${UPSTREAM_TAG}\"},"
+            echo "  \"builtAt\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\","
+            echo "  \"run\": \"${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}\","
+            echo '  "binaries": {'
+            first_bin=1
+            for f in dist/workerd-*; do
+              case "$f" in
+                *.gz|*.sha256) continue ;;
+              esac
+              name="$(basename "$f")"
+              arch="${name#workerd-}"
+              sha="$(sha256sum "$f" | awk '{print $1}')"
+              [ $first_bin -eq 1 ] || echo ','
+              first_bin=0
+              printf '    "%s": "%s"' "$arch" "$sha"
+            done
+            echo
+            echo '  },'
+            echo '  "assets": {'
+            first=1
+            for f in dist/*.sha256; do
+              asset="$(basename "$f" .sha256)"
+              sha="$(awk '{print $1}' "$f")"
+              [ $first -eq 1 ] || echo ','
+              first=0
+              printf '    "%s": "%s"' "$asset" "$sha"
+            done
+            echo
+            echo '  }'
+            echo '}'
+          } > dist/manifest.json
+          cat dist/manifest.json
+
+      # The manifest records each binary's sha256; the raw ELF stays out of the release so an
+      # asset set is ~40 MB instead of ~170 MB. Consumers download the .gz and verify against
+      # manifest.binaries.
+      - name: Drop raw binaries
+        run: |
+          for f in dist/workerd-*; do
+            case "$f" in
+              *.gz|*.sha256) continue ;;
+            esac
+            rm -f "$f"
+          done
+          ls -lh dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          elif [ "${{ startsWith(github.ref, 'refs/tags/') }}" = "true" ]; then
+            gh release create "$tag" dist/* \
+              --title "$tag" \
+              --notes "OF workerd build from ${GITHUB_SHA}. See manifest.json for per-asset sha256."
+          else
+            gh release create "$tag" dist/* \
+              --title "$tag" \
+              --notes "OF workerd build from ${GITHUB_SHA}. See manifest.json for per-asset sha256." \
+              --target "$GITHUB_SHA"
+          fi
