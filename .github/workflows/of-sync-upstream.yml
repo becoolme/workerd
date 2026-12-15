@@ -5,9 +5,16 @@ name: OF sync upstream
 # branch, because a `main` mirror push would always carry `.github/workflows/*` changes and a
 # GITHUB_TOKEN push is refused without `workflows` permission.
 #
+# It follows upstream releases, not `main`: a sync only starts when cloudflare/workerd has
+# published a release tag that `of` does not contain yet. GitHub cannot trigger on another
+# repository's tags, so a cheap scheduled check polls the latest release; on days without a
+# release it stops after a few seconds and opens nothing.
+#
 # Each run:
-#   1. if `of` already contains upstream, stops;
-#   2. otherwise merges `upstream/main` into `sync/upstream-<date>`:
+#   1. resolves the target tag (the input on a manual run, else upstream's latest release);
+#   2. if `of` already contains that tag, or a scheduled run finds its sync PR already open,
+#      stops;
+#   3. otherwise merges the tag into `sync/upstream-<tag>`:
 #        - `.github/workflows/**` and `.github/actions/**` stay exactly as they are on `of`
 #          (`.gitattributes` merges them `ours`, and the merge restores the trees afterwards),
 #          so the push never needs `workflows` permission;
@@ -19,10 +26,15 @@ name: OF sync upstream
 
 on:
   schedule:
-    # Upstream releases several times a day; weekly is enough to keep the diff small without
-    # spending runner minutes on churn. Run it manually after an important upstream fix.
-    - cron: '0 4 * * 1'
+    # Only a poll for a new upstream release; it does nothing when there is none. Upstream
+    # releases about once a day, so every 6 hours picks a release up the same day.
+    - cron: '17 */6 * * *'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag to sync to (e.g. v1.20261214.1). Leave empty for the latest release.'
+        required: false
+        type: string
 
 concurrency:
   group: of-sync-upstream
@@ -74,36 +86,65 @@ jobs:
             echo "::warning::OF_SYNC_TOKEN is not set; the sync PR will be opened by github-actions[bot] and need manual run approval."
           fi
 
-      - name: Fetch upstream
+      - name: Fetch upstream release
         id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ]; then
+            # `releases/latest` skips drafts and prereleases, so this is the newest real release.
+            tag="$(gh api repos/cloudflare/workerd/releases/latest --jq .tag_name)"
+          fi
+          case "$tag" in
+            v[0-9]*) ;;
+            *) echo "::error::unexpected upstream tag '$tag'"; exit 1 ;;
+          esac
           git remote add upstream https://github.com/cloudflare/workerd 2>/dev/null || true
-          git fetch --no-tags upstream main
-          echo "sha=$(git rev-parse upstream/main)" >> "$GITHUB_OUTPUT"
-          echo "short=$(git rev-parse --short=12 upstream/main)" >> "$GITHUB_OUTPUT"
+          # Fetch the tag into a fixed ref; later steps merge `upstream/release`.
+          git fetch --no-tags upstream "+refs/tags/${tag}:refs/remotes/upstream/release"
+          sha="$(git rev-parse 'upstream/release^{commit}')"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=$(git rev-parse --short=12 "$sha")" >> "$GITHUB_OUTPUT"
+          echo "branch=sync/upstream-${tag}" >> "$GITHUB_OUTPUT"
+          echo "upstream release: $tag ($sha)"
 
       - name: Check whether of is behind
         id: behind
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.upstream.outputs.branch }}
+          TAG: ${{ steps.upstream.outputs.tag }}
         run: |
           set -euo pipefail
-          if git merge-base --is-ancestor upstream/main origin/of; then
-            echo "of already contains upstream/main; nothing to do."
+          if git merge-base --is-ancestor upstream/release origin/of; then
+            echo "of already contains ${TAG}; nothing to do."
             echo "needed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "behind=$(git rev-list --count origin/of..upstream/main)" >> "$GITHUB_OUTPUT"
-            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          # The poll runs every few hours; once this tag's PR is open, leave it alone until it
+          # is merged or a newer release appears. A manual run still re-syncs the branch.
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] \
+              && [ -n "$(gh pr list --repo "$GH_REPO" --base of --head "$BRANCH" --state open --json number --jq '.[0].number')" ]; then
+            echo "sync PR for ${TAG} is already open; nothing to do."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "behind=$(git rev-list --count origin/of..upstream/release)" >> "$GITHUB_OUTPUT"
+          echo "needed=true" >> "$GITHUB_OUTPUT"
 
       - name: Attempt merge
         id: merge
         if: steps.behind.outputs.needed == 'true'
         run: |
           set -euo pipefail
-          branch="sync/upstream-$(date -u +%Y%m%d)"
+          branch="${{ steps.upstream.outputs.branch }}"
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
           git checkout -B "$branch" origin/of
-          if ! git merge --no-edit --no-ff upstream/main; then
+          if ! git merge --no-edit --no-ff -m "Merge cloudflare/workerd ${{ steps.upstream.outputs.tag }} into of" upstream/release; then
             # Both sides regularly add an #include at the same anchor; accept both and retry.
             # Anything else is a real conflict: fall through to the conflict PR, never push
             # conflict markers.
@@ -149,18 +190,19 @@ jobs:
           GH_TOKEN: ${{ secrets.OF_SYNC_TOKEN || github.token }}
           BRANCH: ${{ steps.merge.outputs.branch }}
           UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
           BEHIND: ${{ steps.behind.outputs.behind }}
         run: |
           set -euo pipefail
           gh label create sync --repo "$GH_REPO" --color 1D76DB --description "Upstream workerd sync" --force >/dev/null
           body=$(cat <<EOF
-          Weekly merge of \`cloudflare/workerd@${UPSTREAM_SHA}\` into \`of\`.
+          Merge of upstream release \`cloudflare/workerd@${UPSTREAM_TAG}\` (\`${UPSTREAM_SHA}\`) into \`of\`.
 
+          - Release: https://github.com/cloudflare/workerd/releases/tag/${UPSTREAM_TAG}
           - Commits merged: ${BEHIND}
           - Merge commit: $(git rev-parse HEAD)
-          - Upstream diff: https://github.com/cloudflare/workerd/compare/main...${UPSTREAM_SHA}
 
-          Opened by the scheduled \`of-sync-upstream\` workflow. Merge only after the \`OF build\`
+          Opened by the \`of-sync-upstream\` workflow when upstream published this release. Merge only after the \`OF build\`
           check for this PR is green; merging publishes nothing on its own (releases are tagged
           builds, see FORK.md).
           EOF
@@ -169,7 +211,7 @@ jobs:
             gh pr comment --repo "$GH_REPO" "$pr" --body "Re-ran the sync; branch updated to $(git rev-parse HEAD)."
             echo "number=$pr" >> "$GITHUB_OUTPUT"
           elif url=$(gh pr create --repo "$GH_REPO" --base of --head "$BRANCH" \
-              --title "chore: sync workerd upstream $(git rev-parse --short=12 "$UPSTREAM_SHA")" \
+              --title "chore: sync workerd upstream ${UPSTREAM_TAG}" \
               --body "$body" --label sync 2>/tmp/pr-error.txt); then
             gh pr comment --repo "$GH_REPO" "$url" --body "Kicking off \`OF build\` for the merge commit."
             echo "number=${url##*/}" >> "$GITHUB_OUTPUT"
@@ -190,6 +232,26 @@ jobs:
               echo "add a \`OF_SYNC_TOKEN\` PAT secret and use it for GH_TOKEN in this workflow."
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      # A newer release makes an open, not-conflicting sync PR for an older one redundant: this
+      # PR carries everything it had. Conflict PRs stay open, since someone may be resolving one.
+      - name: Close superseded sync PRs
+        if: steps.pr.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ secrets.OF_SYNC_TOKEN || github.token }}
+          BRANCH: ${{ steps.merge.outputs.branch }}
+          NEW_PR: ${{ steps.pr.outputs.number }}
+        run: |
+          set -euo pipefail
+          gh pr list --repo "$GH_REPO" --base of --label sync --state open \
+              --json number,headRefName,labels \
+              --jq '.[] | select(.headRefName != env.BRANCH and (.headRefName | startswith("sync/upstream-")))
+                        | select([.labels[].name] | index("sync-conflict") | not) | .number' \
+            | while read -r n; do
+                gh pr close --repo "$GH_REPO" "$n" --delete-branch \
+                  --comment "Superseded by #${NEW_PR}, which syncs a newer upstream release." \
+                  || echo "::warning::could not close #$n"
+              done
 
       # A PR opened with GITHUB_TOKEN does not trigger pull_request workflows (GitHub's
       # recursion guard), so start the build explicitly. Its checks attach to the branch head.
@@ -213,7 +275,7 @@ jobs:
           # The branch holds upstream's tree with our workflows; the PR into of renders the
           # conflict. Its push still must not touch .github/workflows/* (no `workflows`
           # permission), so hold those trees at of's version in a commit of their own.
-          git checkout -B "$branch" upstream/main
+          git checkout -B "$branch" upstream/release
           git checkout origin/of -- .github/workflows .github/actions
           git diff --cached --name-only --diff-filter=A origin/of -- .github/workflows .github/actions \
             | xargs -r git rm -f -q --
@@ -227,7 +289,7 @@ jobs:
           set -euo pipefail
           # --name-only prints "CONFLICT (content): Merge conflict in <path>" style lines plus a
           # machine-readable section; keep only the paths for the PR comment.
-          git merge-tree --write-tree --name-only origin/of upstream/main \
+          git merge-tree --write-tree --name-only origin/of upstream/release \
             | sed -n '/^CONFLICT/p' | sed 's/.*Merge conflict in //' | sort -u > /tmp/conflicts.txt || true
           if [ ! -s /tmp/conflicts.txt ]; then
             echo "(git did not report paths; run the merge locally for details)" > /tmp/conflicts.txt
@@ -240,11 +302,12 @@ jobs:
           GH_TOKEN: ${{ secrets.OF_SYNC_TOKEN || github.token }}
           BRANCH: ${{ steps.merge.outputs.branch }}
           UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
         run: |
           set -euo pipefail
           gh label create sync-conflict --repo "$GH_REPO" --color B60205 --description "Upstream sync needs manual conflict resolution" --force >/dev/null
           body=$(cat <<EOF
-          Automated merge of \`cloudflare/workerd@${UPSTREAM_SHA}\` into \`of\` **conflicts**.
+          Automated merge of upstream release \`cloudflare/workerd@${UPSTREAM_TAG}\` (\`${UPSTREAM_SHA}\`) into \`of\` **conflicts**.
 
           Conflicted files:
 
@@ -257,7 +320,7 @@ jobs:
 
           \`\`\`bash
           git fetch origin of ${BRANCH}
-          git switch -c resolve/${UPSTREAM_SHA:0:12} origin/of
+          git switch -c resolve/${UPSTREAM_TAG} origin/of
           git merge ${BRANCH}       # resolve, then commit
           git push origin HEAD:${BRANCH}
           \`\`\`
@@ -274,7 +337,7 @@ jobs:
             echo "number=$pr" >> "$GITHUB_OUTPUT"
           else
             gh pr create --repo "$GH_REPO" --base of --head "$BRANCH" \
-              --title "chore: sync workerd upstream $(git rev-parse --short=12 "$UPSTREAM_SHA") (conflicts)" \
+              --title "chore: sync workerd upstream ${UPSTREAM_TAG} (conflicts)" \
               --body "$body" --label sync --label sync-conflict
           fi
 
@@ -283,7 +346,7 @@ jobs:
           {
             echo "### OF upstream sync"
             echo
-            echo "- upstream: \`${{ steps.upstream.outputs.sha }}\`"
+            echo "- upstream: \`${{ steps.upstream.outputs.tag }}\` (\`${{ steps.upstream.outputs.sha }}\`)"
             echo "- needed: ${{ steps.behind.outputs.needed }}"
             echo "- clean merge: ${{ steps.merge.outputs.clean || 'n/a' }}"
             echo "- branch: \`${{ steps.merge.outputs.branch || 'n/a' }}\`"

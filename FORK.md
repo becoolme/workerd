@@ -15,23 +15,27 @@ public. Our patches implement them for the standalone server and expose them in 
 | --- | --- | --- |
 | `of` (default) | Upstream `main` + our patches + the workflows in this repo | Pull requests only, one topic per PR |
 | `main` | Frozen mirror of `cloudflare/workerd:main`, last updated 2026-11-20 | Not updated any more; do not commit here either |
-| `sync/upstream-YYYYMMDD` | Throwaway branch for the weekly sync PR | Written by the sync workflow |
+| `sync/upstream-<tag>` | Throwaway branch for the sync PR of one upstream release (e.g. `sync/upstream-v1.20261214.1`) | Written by the sync workflow |
 | `feat/*`, `fix/*` | Topic branches | Delete after merge |
 
 The sync no longer writes a `main` mirror. Any push that carries `.github/workflows/*` is
 refused without `workflows` permission, and a mirror of upstream's tree always carries some, so
-the mirror could never succeed. Compare `of` against `upstream/main` (the sync PR body records
-the upstream SHA) instead of reading `main`.
+the mirror could never succeed. Compare `of` against the upstream tag (the sync PR body records
+the tag and SHA) instead of reading `main`.
 
 Do not use GitHub's "Sync fork" button. It fast-forwards the default branch, which is `of`;
 use the `OF sync upstream` workflow instead.
 
 ## Upstream sync
 
-`.github/workflows/of-sync-upstream.yml` runs every Monday at 04:00 UTC and on demand:
+`.github/workflows/of-sync-upstream.yml` follows upstream **releases**, not `main`. GitHub
+cannot trigger on another repository's tags, so it polls every 6 hours (and runs on demand,
+optionally with a `tag` input):
 
-1. exits if `of` already contains upstream `main`;
-2. otherwise merges `upstream/main` into `sync/upstream-<date>`:
+1. resolves the target tag: the `tag` input, else `cloudflare/workerd`'s latest release;
+2. exits if `of` already contains that tag, or (scheduled runs) if its sync PR is already
+   open; on days without a new release the run ends here and opens nothing;
+3. otherwise merges the tag into `sync/upstream-<tag>`:
    - **clean** — keeps `.github/workflows/**` and `.github/actions/**` exactly as `of` has
      them (see below), pushes the branch, opens a PR into `of`, and dispatches `OF build`;
    - **include-only conflict** — `.of/resolve-includes.py` accepts both sides' `#include`
@@ -39,6 +43,9 @@ use the `OF sync upstream` workflow instead.
      recurs: both sides add an include at the same anchor;
    - **conflict** — pushes a branch holding upstream's tree, opens a PR that shows the
      conflict, comments the conflicting paths, and labels it `sync-conflict`.
+
+When a newer release's clean sync PR opens, older clean sync PRs are closed as superseded;
+`sync-conflict` PRs are left open in case someone is resolving one.
 
 `.gitattributes` marks `.github/workflows/**` and `.github/actions/**` as `merge=ours`, and the
 sync job restores both trees from `of` after the merge (dropping files upstream added). That
