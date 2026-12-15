@@ -12,7 +12,7 @@ use clap::Parser;
 use clap::Subcommand;
 use clap::ValueEnum;
 use workerd_server::bench;
-use workerd_server::bridge::ffi as server;
+use workerd_server::process as server;
 
 use crate::help;
 
@@ -219,6 +219,12 @@ pub struct ServeArgs {
 
     #[arg(long, value_name = "addr")]
     pub debug_port: Option<String>,
+
+    #[arg(long = "env-file", value_name = "path")]
+    pub env_files: Vec<String>,
+
+    #[arg(long)]
+    pub multithreaded: bool,
 }
 
 #[derive(Args, Debug)]
@@ -277,16 +283,21 @@ pub struct ReplArgs {
 
 impl DeployArgs {
     /// Build the bucket options used by the instances' `cluster.bucketOptions` setting. A gs://
-    /// bucket takes none, so it refuses `--endpoint` and `--region`.
+    /// or az:// bucket takes neither `--endpoint` nor `--region`: an az:// bucket's endpoint and
+    /// account come from the environment, as for `serve`.
     pub fn bucket_options(&self) -> Result<Vec<String>, String> {
-        if self.bucket.starts_with("gs://") {
+        let scheme = self
+            .bucket
+            .split_once("://")
+            .map_or("", |(scheme, _)| scheme);
+        if scheme != "s3" {
             let set = [
                 ("--endpoint", self.endpoint.is_some()),
                 ("--region", self.region.is_some()),
             ];
             if let Some((flag, _)) = set.iter().find(|(_, set)| *set) {
                 return Err(format!(
-                    "{flag} is for an s3:// bucket. Remove it for the gs:// bucket."
+                    "{flag} is for an s3:// bucket. Remove it for the {scheme}:// bucket."
                 ));
             }
         }
@@ -306,40 +317,22 @@ fn parse_seconds(param: &str) -> Result<Duration, &'static str> {
     }
 }
 
-/// Parse `--bucket` as `s3://<bucket>[/<prefix>]` or `gs://<bucket>[/<prefix>]`. The bucket
-/// client uses the same format for `cluster.bucket`.
-fn parse_bucket(param: &str) -> Result<String, &'static str> {
-    let rest = param
-        .strip_prefix("s3://")
-        .or_else(|| param.strip_prefix("gs://"))
-        .ok_or("expected s3://<bucket>[/<prefix>] or gs://<bucket>[/<prefix>]")?;
-    let (bucket, _) = rest.split_once('/').unwrap_or((rest, ""));
-    if bucket.is_empty() || bucket.contains(char::is_whitespace) {
-        return Err(
-            "expected a bucket name in s3://<bucket>[/<prefix>] or gs://<bucket>[/<prefix>]",
-        );
-    }
+/// Parse `--bucket` as a bucket URL of one of `cluster::BUCKET_SCHEMES`, such as
+/// `s3://<bucket>[/<prefix>]`. The bucket client uses the same format for `cluster.bucket`.
+fn parse_bucket(param: &str) -> Result<String, String> {
+    let scheme = param.split_once("://").map_or("", |(scheme, _)| scheme);
+    let Some((scheme, noun)) = cluster::BUCKET_SCHEMES.iter().find(|(s, _)| *s == scheme) else {
+        return Err(format!("expected {}", cluster::bucket_url_forms()));
+    };
+    cluster::split_bucket_url(param, scheme, noun)?;
     Ok(param.to_owned())
 }
 
-/// Parse `--endpoint` as an HTTP or HTTPS URL with a host and no path. The bucket client signs
-/// request paths that start with the bucket name.
-fn parse_endpoint(param: &str) -> Result<String, &'static str> {
-    const EXPECTED: &str =
-        "expected http://<host>[:<port>] or https://<host>[:<port>], with no path";
-    let rest = param
-        .strip_prefix("https://")
-        .or_else(|| param.strip_prefix("http://"))
-        .ok_or(EXPECTED)?;
-    let (authority, path) = rest
-        .find(['/', '?', '#'])
-        .map_or((rest, ""), |at| rest.split_at(at));
-    if authority.is_empty()
-        || authority.contains(|c: char| c.is_whitespace() || c == '@')
-        || !matches!(path, "" | "/")
-    {
-        return Err(EXPECTED);
-    }
+/// Parse `--endpoint` as the bucket client parses `aws_endpoint`, which it becomes: an absolute
+/// http or https URL without a user name, a password, a query or a fragment. A path, if any,
+/// comes before the bucket's, and is signed with it.
+fn parse_endpoint(param: &str) -> Result<String, String> {
+    cluster::parse_endpoint(param)?;
     Ok(param.to_owned())
 }
 
@@ -512,17 +505,17 @@ impl From<&ServeOrTestArgs> for server::ServeOrTestOptions {
             .map(|Override { name, value }| (name, value))
             .unzip();
         Self {
-            perfetto_trace_path: perfetto_trace_path.into(),
-            perfetto_trace_categories: perfetto_trace_categories.into(),
-            async_trace_path: args.async_trace.clone().into(),
-            async_trace_stacks: args.async_trace_stacks.into(),
+            perfetto_trace_path,
+            perfetto_trace_categories,
+            async_trace_path: args.async_trace.clone(),
+            async_trace_stacks: args.async_trace_stacks,
             async_trace_promises: args.async_trace_promises,
             experimental: args.experimental,
-            pyodide_bundle_disk_cache_dir: args.pyodide_bundle_disk_cache_dir.clone().into(),
+            pyodide_bundle_disk_cache_dir: args.pyodide_bundle_disk_cache_dir.clone(),
             python_save_snapshot: args.python_save_snapshot,
             python_save_baseline_snapshot: args.python_save_baseline_snapshot,
-            python_load_snapshot: args.python_load_snapshot.clone().into(),
-            python_snapshot_dir: args.python_snapshot_dir.clone().into(),
+            python_load_snapshot: args.python_load_snapshot.clone(),
+            python_snapshot_dir: args.python_snapshot_dir.clone(),
         }
     }
 }
@@ -549,7 +542,7 @@ impl From<&TestArgs> for server::TestOptions {
             predictable: args.predictable,
             gc_stress: args.gc_stress,
             all_autogates: args.all_autogates,
-            compat_date: args.compat_date.clone().into(),
+            compat_date: args.compat_date.clone(),
         }
     }
 }

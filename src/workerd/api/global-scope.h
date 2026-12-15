@@ -11,13 +11,13 @@
 #include "performance.h"
 
 #include <workerd/api/hibernation-event-params.h>
+#include <workerd/api/streams/common.h>
 #ifdef WORKERD_FUZZILLI
 #include "unsafe.h"
 
 #include <workerd/api/fuzzilli.h>
 #endif
 
-#include <workerd/io/features.h>
 #include <workerd/io/io-timers.h>
 #include <workerd/io/observer.h>
 #include <workerd/io/worker-interface.h>
@@ -71,7 +71,6 @@ class TextDecoderStream;
 class Blob;
 class File;
 class FormData;
-class Datagram;
 
 class URLPattern;
 namespace urlpattern {
@@ -84,9 +83,6 @@ namespace url {
 class URL;
 class URLSearchParams;
 }  // namespace url
-
-// We need access to DOMException within this namespace so JSG_NESTED_TYPE can name it correctly.
-using DOMException = jsg::DOMException;
 
 // A subset of the standard Navigator API.
 class Navigator final: public jsg::Object {
@@ -141,6 +137,28 @@ class Navigator final: public jsg::Object {
     JSG_TS_OVERRIDE({
       sendBeacon(url: string, body?: BodyInit): boolean;
     });
+  }
+};
+
+// The native half of the TypeScript Navigator (src/per_isolate/navigator.ts, under the
+// TS_NAVIGATOR autogate): what needs an IoContext, JSG's conversion of a request body, or a C++
+// object. Obtained only from the bootstrap's nativeOps('navigator').createNavigatorNative(); the
+// bootstrap never lets one reach user code.
+class NavigatorNative final: public jsg::Object {
+ public:
+  // Stateless object, safe to recreate for a worker started from a snapshot.
+  static constexpr bool jsgSnapshotStateless = true;
+
+  // Navigator::sendBeacon() for a URL already converted to a string.
+  bool sendBeacon(jsg::Lock& js, kj::String url, jsg::Optional<Body::Initializer> body);
+
+  // A new StorageManager, as each Navigator's `storage` is.
+  jsg::Ref<StorageManager> createStorage(jsg::Lock& js);
+
+  JSG_RESOURCE_TYPE(NavigatorNative) {
+    JSG_METHOD(sendBeacon);
+    JSG_METHOD(createStorage);
+    JSG_TS_OVERRIDE(type NavigatorNative = never);
   }
 };
 
@@ -265,12 +283,24 @@ class CacheContext: public jsg::Object {
 // `workerd::AccessInfo`, which is plumbed through `newWorkerEntrypoint()` onto
 // `IoContext::IncomingRequest`.
 //
-// Standalone workerd never constructs one of these (no `AccessInfo` is supplied), so
-// `ctx.access` is `undefined`. Embedders construct a concrete `AccessInfo` subclass and pass it
-// through the entrypoint; `ExecutionContext::getAccess()` lazily wraps it in this class.
+// An AccessContext belongs to one IncomingRequest, and nothing about it depends on which request
+// of the IoContext is current when it is used: an actor's IoContext serves interleaved requests,
+// and its current request is the one that arrived last, not the one whose code is running. So it
+// holds the request's AccessInfo, and reaches the identity service through the request's own
+// IoChannelFactory, which identifies that request to it.
+//
+// Embedders that supply no `AccessInfo`, such as standalone workerd without an
+// `accessBlobHeader`, never construct one of these, so `ctx.access` is `undefined`.
 class AccessContext: public jsg::Object {
  public:
-  explicit AccessContext(IoOwn<AccessInfo> info): info(kj::mv(info)) {}
+  AccessContext(IoOwn<AccessInfo> info, IoOwn<IoChannelFactory> channels)
+      : info(kj::mv(info)),
+        channels(kj::mv(channels)) {}
+
+  // The AccessContext for a request's Access information, in the current IoContext, if the
+  // request has any.
+  static kj::Maybe<jsg::Ref<AccessContext>> forRequest(
+      jsg::Lock& js, kj::Maybe<IncomingRequestAccess> access);
 
   // Returns the audience claim from the Access JWT.
   kj::StringPtr getAud();
@@ -313,22 +343,25 @@ class AccessContext: public jsg::Object {
 
  private:
   IoOwn<AccessInfo> info;
+  // The channels of the request `info` belongs to.
+  IoOwn<IoChannelFactory> channels;
 };
 
 class ExecutionContext: public jsg::Object {
  public:
   ExecutionContext(jsg::Lock& js, jsg::JsValue exports)
-      : ExecutionContext(js, kj::mv(exports), /*props=*/js.obj(), /*versionInfo=*/kj::none) {}
+      : ExecutionContext(js,
+            kj::mv(exports),
+            /*props=*/js.obj(),
+            /*versionInfo=*/kj::none,
+            /*access=*/kj::none) {}
 
+  // `access` is the Access information of the request this `ctx` belongs to, if it has any.
   ExecutionContext(jsg::Lock& js,
       jsg::JsValue exports,
       jsg::JsValue props,
-      kj::Maybe<Worker::VersionInfo> versionInfo)
-      : exports(js, exports),
-        props(js, props),
-        version(versionToJs(js, kj::mv(versionInfo)).map([&js](jsg::JsValue v) {
-          return jsg::JsRef<jsg::JsValue>(js, v);
-        })) {}
+      kj::Maybe<Worker::VersionInfo> versionInfo,
+      kj::Maybe<IncomingRequestAccess> access);
 
   // The value of `ctx.version` for `versionInfo`: none unless the `enable_version_api`
   // compatibility flag is on and there is version information.
@@ -360,13 +393,11 @@ class ExecutionContext: public jsg::Object {
   // Dynamic Workers or Facets.
   jsg::Promise<jsg::Value> restore(jsg::Lock& js,
       jsg::JsObject params,
-      const jsg::TypeHandler<jsg::Ref<Fetcher>>& fetcherHandler,
       const jsg::TypeHandler<jsg::Ref<JsRpcStub>>& rpcStubHandler);
 
-  // Returns a CacheContext for cache-enabled workers, or empty jsg::Optional otherwise.
-  // However, by default this always returns undefined unless the embedding application overrides
-  // the IoContext.
-  jsg::Optional<CacheContextRef> getCache(jsg::Lock& js);
+  // Returns the embedder's ctx.cache for the current request (currentCacheContext()), or empty
+  // jsg::Optional if it supplies none, as standalone workerd doesn't.
+  jsg::Optional<RustCacheContext> getCache(jsg::Lock& js);
 
   jsg::JsValue getVersion(jsg::Lock& js) {
     // TODO(soon): We should be able to assert for `version != kj::none` in the constructor when the
@@ -381,13 +412,16 @@ class ExecutionContext: public jsg::Object {
 
   jsg::Ref<Tracing> getTracing(jsg::Lock& js);
 
-  // Returns an AccessContext for the current request, or empty jsg::Optional otherwise.
-  // Called by the runtime to provide Cloudflare Access authentication context.
+  // Returns the AccessContext of the request this `ctx` was created for, whichever request reads
+  // it, or empty jsg::Optional if Access did not run on that request, or if this `ctx` was
+  // created outside any request (as the `ctx` shared by every request under
+  // `nonclass_entrypoint_reuses_ctx_across_invocations` is). Like other I/O objects, its members
+  // throw when used under another IoContext.
   jsg::Optional<jsg::Ref<AccessContext>> getAccess(jsg::Lock& js);
 
   // Maps a virtual host to the given fetcher on the specified port. This is a no-op if an override
   // has already been installed. Returns the string <host:port> for the override.
-  kj::String mapVirtualHost(jsg::Lock& js, jsg::Ref<Fetcher> fetcher, uint16_t port);
+  kj::String mapVirtualHost(jsg::Lock& js, ServiceStub fetcher, uint16_t port);
 
   JSG_RESOURCE_TYPE(ExecutionContext, CompatibilityFlags::Reader flags) {
     JSG_METHOD(waitUntil);
@@ -463,17 +497,21 @@ class ExecutionContext: public jsg::Object {
   void visitForMemoryInfo(jsg::MemoryTracker& tracker) const {
     tracker.trackField("props", props);
     tracker.trackField("version", version);
+    tracker.trackField("access", access);
   }
 
  private:
   jsg::JsRef<jsg::JsValue> exports;
   jsg::JsRef<jsg::JsValue> props;
   kj::Maybe<jsg::JsRef<jsg::JsValue>> version;
+  // The AccessContext of the request the `ctx` belongs to.
+  kj::Maybe<jsg::Ref<AccessContext>> access;
 
   void visitForGc(jsg::GcVisitor& visitor) {
     visitor.visit(exports);
     visitor.visit(props);
     visitor.visit(version);
+    visitor.visit(access);
   }
 };
 
@@ -658,11 +696,17 @@ class Immediate final: public jsg::Object {
 
   void dispose();
 
-  JSG_RESOURCE_TYPE(Immediate) {
+  JSG_RESOURCE_TYPE(Immediate, CompatibilityFlags::Reader flags) {
     JSG_METHOD(ref);
     JSG_METHOD(unref);
     JSG_METHOD(hasRef);
     JSG_DISPOSE(dispose);
+
+    // The global scope's nodejs_compat_v2 override names Immediate, but under the TS_TIMERS
+    // autogate no registered method returns one, so it is then a root of the generated types.
+    if (flags.getNodeJsCompatV2()) {
+      JSG_TS_ROOT();
+    }
   }
 
  private:
@@ -768,14 +812,6 @@ class ServiceWorkerGlobalScope: public WorkerGlobalScope {
   v8::Local<v8::Function> getTestHandler(
       jsg::Lock& js, kj::Maybe<ExportedHandler&> exportedHandler);
 
-  // Received bench() (called from C++, not JS). See WorkerInterface::bench(). Runs the handler to
-  // register cases, then runs them, through Worker::Api::runBench(). Resolves with the group's
-  // `BenchReport.Group`, without its name, as an encoded message. Failures, of the handler or of
-  // a case, are recorded in the group rather than rejecting.
-  jsg::Promise<kj::Array<capnp::word>> bench(Worker::Lock& lock,
-      kj::Maybe<ExportedHandler&> exportedHandler,
-      bench::BenchParams::Reader params);
-
   kj::Promise<void> eventTimeoutPromise(uint32_t timeoutMs);
   kj::Promise<void> setHibernatableEventTimeout(
       kj::Promise<void> event, kj::Maybe<uint32_t> eventTimeoutMs);
@@ -832,16 +868,6 @@ class ServiceWorkerGlobalScope: public WorkerGlobalScope {
   void fuzzilli(jsg::Lock& js, jsg::Arguments<jsg::Value> args);
 #endif
 
-  struct StructuredCloneOptions {
-    jsg::Optional<kj::Array<jsg::JsRef<jsg::JsValue>>> transfer;
-    JSG_STRUCT(transfer);
-    // Declared in types/defines/structured-clone.d.ts.
-    JSG_STRUCT_TS_OVERRIDE(type StructuredSerializeOptions = never);
-  };
-
-  jsg::JsValue structuredClone(
-      jsg::Lock& js, jsg::JsValue value, jsg::Optional<StructuredCloneOptions> options);
-
   TimeoutId::NumberType setTimeout(jsg::Lock& js,
       jsg::Function<void(jsg::Arguments<jsg::Value>)> function,
       jsg::Optional<double> msDelay,
@@ -862,10 +888,6 @@ class ServiceWorkerGlobalScope: public WorkerGlobalScope {
       kj::OneOf<jsg::Ref<Request>, kj::String> request,
       jsg::Optional<Request::Initializer> requestInitr);
 
-  jsg::Ref<ServiceWorkerGlobalScope> getSelf() {
-    return JSG_THIS;
-  }
-
   // Implemented in global-scope.c++ to avoid including crypto.h
   jsg::Ref<Crypto> getCrypto(jsg::Lock& js);
 
@@ -883,12 +905,6 @@ class ServiceWorkerGlobalScope: public WorkerGlobalScope {
 
   jsg::Ref<Cloudflare> getCloudflare(jsg::Lock& js) {
     return js.alloc<Cloudflare>();
-  }
-
-  // The origin is unknown, return "null" as described in
-  // https://html.spec.whatwg.org/multipage/browsers.html#concept-origin-opaque.
-  kj::StringPtr getOrigin() {
-    return "null";
   }
 
   jsg::Ref<CacheStorage> getCaches(jsg::Lock& js);
@@ -928,10 +944,6 @@ class ServiceWorkerGlobalScope: public WorkerGlobalScope {
     // that should be exported on globalThis should be standardized web APIs or
     // Node.js compat mode globals.
 
-    // Under the V8_DOM_EXCEPTION autogate, the global is V8's own DOMException instead.
-    if (!util::Autogate::isEnabled(util::AutogateKey::V8_DOM_EXCEPTION)) {
-      JSG_NESTED_TYPE(DOMException);
-    }
     JSG_NESTED_TYPE(WorkerGlobalScope);
     if (flags.getSpecCompliantPropertyAttributes()) {
       // EventTarget is also declared on WorkerGlobalScope, but V8's
@@ -940,21 +952,29 @@ class ServiceWorkerGlobalScope: public WorkerGlobalScope {
       JSG_NESTED_TYPE(EventTarget);
     }
 
-    JSG_METHOD(btoa);
-    JSG_METHOD(atob);
-
-    JSG_METHOD(setTimeout);
-    JSG_METHOD(clearTimeout);
-    JSG_METHOD(setInterval);
-    JSG_METHOD(clearInterval);
-    JSG_METHOD(queueMicrotask);
-    // Under the TS_STRUCTURED_CLONE autogate, the per-isolate bootstrap installs the TypeScript
-    // structuredClone() instead. Its types come from types/defines/structured-clone.d.ts, not from
-    // this method (the JSG_TS_OVERRIDE below omits it), so they do not depend on whether this
-    // method is registered.
-    if (!util::Autogate::isEnabled(util::AutogateKey::TS_STRUCTURED_CLONE)) {
-      JSG_METHOD(structuredClone);
+    // Under the TS_ATOB_BTOA autogate, the per-isolate bootstrap (src/per_isolate/main-post.ts)
+    // installs the TypeScript atob() and btoa() instead. Their types come from
+    // types/defines/atob-btoa.d.ts, not from these methods (the JSG_TS_OVERRIDE below omits them),
+    // so they do not depend on whether these methods are registered.
+    if (!util::Autogate::isEnabled(util::AutogateKey::TS_ATOB_BTOA)) {
+      JSG_METHOD(btoa);
+      JSG_METHOD(atob);
     }
+
+    // Under the TS_TIMERS autogate, the per-isolate bootstrap (src/per_isolate/main.ts) installs
+    // the TypeScript timers instead, which schedule through these methods (nativeOps('timers') in
+    // per-isolate-native-ops.c++). Their types come from the JSG_TS_OVERRIDE below, not from
+    // these methods.
+    if (!util::Autogate::isEnabled(util::AutogateKey::TS_TIMERS)) {
+      JSG_METHOD(setTimeout);
+      JSG_METHOD(clearTimeout);
+      JSG_METHOD(setInterval);
+      JSG_METHOD(clearInterval);
+      JSG_METHOD(queueMicrotask);
+    }
+    // structuredClone() is the per-isolate bootstrap's (src/per_isolate/structured-clone.ts),
+    // which main.ts installs here, on the prototype. types/defines/structured-clone.d.ts declares
+    // it.
     JSG_METHOD(reportError);
 
     JSG_METHOD(fetch);
@@ -974,17 +994,16 @@ class ServiceWorkerGlobalScope: public WorkerGlobalScope {
     // if the user has not already set the value for the property themselves.
     // This should be the default choice for all new global properties that
     // are not methods or nested types.
-    //
-    // We make an exception for origin, and define it as a readonly instance
-    // property, because we currently do not provide any implementation for it.
 
-    JSG_LAZY_INSTANCE_PROPERTY(self, getSelf);
     JSG_LAZY_INSTANCE_PROPERTY(crypto, getCrypto);
     JSG_LAZY_INSTANCE_PROPERTY(caches, getCaches);
     JSG_LAZY_INSTANCE_PROPERTY(scheduler, getScheduler);
     JSG_LAZY_INSTANCE_PROPERTY(performance, getPerformance);
-    JSG_LAZY_INSTANCE_PROPERTY(Cloudflare, getCloudflare);
-    JSG_READONLY_INSTANCE_PROPERTY(origin, getOrigin);
+    // Under the TS_CLOUDFLARE_GLOBAL autogate, the per-isolate bootstrap (src/per_isolate/main.ts)
+    // installs the `Cloudflare` global instead.
+    if (!util::Autogate::isEnabled(util::AutogateKey::TS_CLOUDFLARE_GLOBAL)) {
+      JSG_LAZY_INSTANCE_PROPERTY(Cloudflare, getCloudflare);
+    }
 
 #ifdef WORKERD_FUZZILLI
     if (flags.getWorkerdExperimental()) {
@@ -1002,14 +1021,14 @@ class ServiceWorkerGlobalScope: public WorkerGlobalScope {
     JSG_NESTED_TYPE(ScheduledEvent);
     JSG_NESTED_TYPE(MessageEvent);
     JSG_NESTED_TYPE(CloseEvent);
-    // Under typescript_implemented_streams, the per-isolate bootstrap (src/per_isolate/main.ts)
-    // installs the TypeScript implementations of every Web Streams global, so the C++ classes
-    // are not exposed here. Type generation forces the flag off (see
-    // clearImplementationOnlyFlags() in api/rtti.c++), so the generated declarations still come
-    // from these C++ classes.
+    // When isTypeScriptStreamsEnabled(), the per-isolate bootstrap
+    // (src/per_isolate/webstreams/installer.ts) installs the TypeScript implementations of every
+    // Web Streams global, so the C++ classes are not exposed here. Type generation forces the
+    // flag off (see clearImplementationOnlyFlags() in api/rtti.c++), so the generated declarations
+    // still come from these C++ classes.
     // TODO(soon): Since the goal is to remove the C++ implementation, we will eventually need
     // to replace the type generation with a fixed type definition.
-    if (!flags.getTypeScriptImplementedStreams()) {
+    if (!isTypeScriptStreamsEnabled(flags)) {
       JSG_NESTED_TYPE(ReadableStreamDefaultReader);
       JSG_NESTED_TYPE(ReadableStreamBYOBReader);
       JSG_NESTED_TYPE(ReadableStream);
@@ -1021,9 +1040,9 @@ class ServiceWorkerGlobalScope: public WorkerGlobalScope {
     }
     JSG_NESTED_TYPE(ErrorEvent);
 
-    // Under expose_global_message_channel, the per-isolate bootstrap (src/per_isolate/main.ts)
-    // defines MessageChannel and MessagePort, loaded on first use; the TypeScript override below
-    // declares them.
+    // Under expose_global_message_channel, the per-isolate bootstrap
+    // (src/per_isolate/main-post.ts) defines MessageChannel and MessagePort, loaded on first use;
+    // the TypeScript override below declares them.
 
     if (flags.getWebFileSystem()) {
       JSG_NESTED_TYPE(FileSystemHandle);
@@ -1033,11 +1052,11 @@ class ServiceWorkerGlobalScope: public WorkerGlobalScope {
       JSG_NESTED_TYPE(StorageManager);
     }
 
-    // The per-isolate bootstrap (src/per_isolate/main.ts) defines EventSource; the TypeScript
+    // The per-isolate bootstrap (src/per_isolate/main-post.ts) defines EventSource; the TypeScript
     // override below declares it.
 
     // The bootstrap installs the TypeScript controllers regardless of streams_enable_constructors.
-    if (flags.getStreamsJavaScriptControllers() && !flags.getTypeScriptImplementedStreams()) {
+    if (flags.getStreamsJavaScriptControllers() && !isTypeScriptStreamsEnabled(flags)) {
       JSG_NESTED_TYPE(ReadableStreamBYOBRequest);
       JSG_NESTED_TYPE(ReadableStreamDefaultController);
       JSG_NESTED_TYPE(ReadableByteStreamController);
@@ -1048,12 +1067,14 @@ class ServiceWorkerGlobalScope: public WorkerGlobalScope {
     if (flags.getNodeJsCompatV2()) {
       JSG_INSTANCE_PROPERTY(Buffer, getBuffer, setBuffer);
       JSG_INSTANCE_PROPERTY(process, getProcess, setProcess);
-      JSG_LAZY_INSTANCE_PROPERTY(global, getSelf);
-      JSG_METHOD(setImmediate);
-      JSG_METHOD(clearImmediate);
+      // Under the TS_TIMERS autogate, src/per_isolate/main-post.ts installs the TypeScript ones.
+      if (!util::Autogate::isEnabled(util::AutogateKey::TS_TIMERS)) {
+        JSG_METHOD(setImmediate);
+        JSG_METHOD(clearImmediate);
+      }
     }
 
-    if (!flags.getTypeScriptImplementedStreams()) {
+    if (!isTypeScriptStreamsEnabled(flags)) {
       JSG_NESTED_TYPE(CompressionStream);
       JSG_NESTED_TYPE(DecompressionStream);
       JSG_NESTED_TYPE(TextEncoderStream);
@@ -1074,13 +1095,15 @@ class ServiceWorkerGlobalScope: public WorkerGlobalScope {
     JSG_NESTED_TYPE(TextDecoder);
     JSG_NESTED_TYPE(TextEncoder);
 
-    if (flags.getGlobalNavigator()) {
+    // Under the TS_NAVIGATOR autogate, the per-isolate bootstrap (src/per_isolate/main-post.ts)
+    // installs the `navigator` global and the TypeScript Navigator instead.
+    if (flags.getGlobalNavigator() && !util::Autogate::isEnabled(util::AutogateKey::TS_NAVIGATOR)) {
       JSG_LAZY_INSTANCE_PROPERTY(navigator, getNavigator);
       JSG_NESTED_TYPE(Navigator);
     }
 
-    // Under the TS_URL autogate, the per-isolate bootstrap (src/per_isolate/main.ts) installs the
-    // TypeScript URL and URLSearchParams instead.
+    // Under the TS_URL autogate, the per-isolate bootstrap (src/per_isolate/main-post.ts)
+    // installs the TypeScript URL and URLSearchParams instead.
     if (!util::Autogate::isEnabled(util::AutogateKey::TS_URL)) {
       if (flags.getSpecCompliantUrl()) {
         JSG_NESTED_TYPE_NAMED(url::URL, URL);
@@ -1113,14 +1136,11 @@ class ServiceWorkerGlobalScope: public WorkerGlobalScope {
     JSG_NESTED_TYPE(Cache);
 
     // Off-spec extensions.
-    if (!flags.getTypeScriptImplementedStreams()) {
+    if (!isTypeScriptStreamsEnabled(flags)) {
       JSG_NESTED_TYPE(FixedLengthStream);
       JSG_NESTED_TYPE(IdentityTransformStream);
     }
     JSG_NESTED_TYPE(HTMLRewriter);
-    if (isUdpIngressEnabled(flags)) {
-      JSG_NESTED_TYPE(Datagram);
-    }
 
     // Performance API
     if (flags.getEnableGlobalPerformanceClasses() || flags.getEnableNodeJsPerfHooksModule()) {
@@ -1254,23 +1274,67 @@ class ServiceWorkerGlobalScope: public WorkerGlobalScope {
     // `instantiate()` override taking a `BufferSource` and `instantiateStreaming()` are omitted.
     // `Module` is also declared `abstract` to disable its `BufferSource` constructor.
 
-    // structuredClone() is declared in types/defines/structured-clone.d.ts.
-    JSG_TS_OVERRIDE({
-      setTimeout(callback: (...args: any[]) => void, msDelay?: number): number;
-      setTimeout<Args extends any[]>(callback: (...args: Args) => void, msDelay?: number, ...args: Args): number;
+    // atob() and btoa() are declared in types/defines/atob-btoa.d.ts, and setTimeout(),
+    // clearTimeout(), setInterval(), clearInterval() and queueMicrotask() in
+    // types/defines/timers.d.ts. setImmediate() and clearImmediate(), which only nodejs_compat_v2
+    // installs, are declared by its override, which a define cannot be. These hold whether or not
+    // the methods are registered, which they are not under the TS_TIMERS autogate.
+    //
+    // V8 installs DOMException and QuotaExceededError, so no nested type declares them here; the
+    // override declares them.
+    //
+    // The per-isolate bootstrap installs `self` and `origin` (src/per_isolate/main.ts) and, under
+    // nodejs_compat_v2, `global` (src/per_isolate/main-post.ts), so the override declares them.
+    // The two overrides differ only in `global`.
+    if (flags.getNodeJsCompatV2()) {
+      JSG_TS_OVERRIDE({
+        btoa: never;
+        atob: never;
 
-      setInterval(callback: (...args: any[]) => void, msDelay?: number): number;
-      setInterval<Args extends any[]>(callback: (...args: Args) => void, msDelay?: number, ...args: Args): number;
+        setTimeout: never;
+        clearTimeout: never;
+        setInterval: never;
+        clearInterval: never;
+        queueMicrotask: never;
 
-      structuredClone: never;
-      queueMicrotask(task: Function): void;
+        setImmediate(callback: (...args: any[]) => void, ...args: any[]): Immediate;
+        clearImmediate(immediate: Immediate | null): void;
 
-      fetch(input: RequestInfo | URL, init?: RequestInit<RequestInitCfProperties>): Promise<Response>;
+        fetch(input: RequestInfo | URL, init?: RequestInit<RequestInitCfProperties>): Promise<Response>;
 
-      MessageChannel: typeof MessageChannel;
-      MessagePort: typeof MessagePort;
-      EventSource: typeof EventSource;
-    });
+        DOMException: typeof DOMException;
+        QuotaExceededError: typeof QuotaExceededError;
+        MessageChannel: typeof MessageChannel;
+        MessagePort: typeof MessagePort;
+        EventSource: typeof EventSource;
+
+        readonly origin: string;
+        self: ServiceWorkerGlobalScope;
+        global: ServiceWorkerGlobalScope;
+      });
+    } else {
+      JSG_TS_OVERRIDE({
+        btoa: never;
+        atob: never;
+
+        setTimeout: never;
+        clearTimeout: never;
+        setInterval: never;
+        clearInterval: never;
+        queueMicrotask: never;
+
+        fetch(input: RequestInfo | URL, init?: RequestInit<RequestInitCfProperties>): Promise<Response>;
+
+        DOMException: typeof DOMException;
+        QuotaExceededError: typeof QuotaExceededError;
+        MessageChannel: typeof MessageChannel;
+        MessagePort: typeof MessagePort;
+        EventSource: typeof EventSource;
+
+        readonly origin: string;
+        self: ServiceWorkerGlobalScope;
+      });
+    }
   }
 
   TimeoutId::Generator timeoutIdGenerator;
@@ -1289,7 +1353,7 @@ class ServiceWorkerGlobalScope: public WorkerGlobalScope {
   // 'error' event, so that a nested report (e.g. from a throwing 'error' listener) logs
   // directly instead of recursing.
   bool inErrorReportingMode = false;
-  kj::Maybe<jsg::Ref<Fetcher>> defaultFetcher;
+  kj::Maybe<ServiceStub> defaultFetcher;
   kj::HashMap<kj::String, ConnectFn> connectOverrides;
   kj::HashMap<kj::String, kj::String> dnsOverrides;
 
@@ -1303,8 +1367,8 @@ class ServiceWorkerGlobalScope: public WorkerGlobalScope {
 
 #define EW_GLOBAL_SCOPE_ISOLATE_TYPES                                                              \
   api::WorkerGlobalScope, api::ServiceWorkerGlobalScope, api::ExecutionContext,                    \
-      api::ExportedHandler, api::ServiceWorkerGlobalScope::StructuredCloneOptions, api::Navigator, \
-      api::AlarmInvocationInfo, api::Immediate, api::Cloudflare, api::CachePurgeError,             \
-      api::CachePurgeResult, api::CachePurgeOptions, api::CacheContext, api::AccessContext
+      api::ExportedHandler, api::Navigator, api::NavigatorNative, api::AlarmInvocationInfo,        \
+      api::Immediate, api::Cloudflare, api::CachePurgeError, api::CachePurgeResult,                \
+      api::CachePurgeOptions, api::CacheContext, api::AccessContext
 // The list of global-scope.h types that are added to worker.c++'s JSG_DECLARE_ISOLATE_TYPE
 }  // namespace workerd::api

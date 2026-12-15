@@ -4,10 +4,11 @@
 // implementations: api/urlpattern-standard.h (urlpattern_standard) and
 // api/urlpattern.h (urlpattern_original). The pattern parser, and so every
 // pattern and the components an init input processes to, stay those of the
-// parser the urlpattern_standard flag selects, which utils compiles with
-// (api/urlpattern-bootstrap.h). Everything else, matching included, is
-// here, and follows the URLPattern standard and WebIDL for both parsers,
-// honoring set_tostring_tag. Where that departs from the C++ is listed in
+// parser the urlpattern_standard flag selects, which nativeOps('urlpattern')
+// compiles with (api/urlpattern-bootstrap.h). Everything else, matching
+// included, is here, and follows the URLPattern standard and WebIDL for both
+// parsers, honoring set_tostring_tag, whose tag main-post.ts removes without
+// it. Where that departs from the C++ is listed in
 // src/tests/urlpattern/AGENTS.md, whose suite runs against both
 // implementations.
 //
@@ -17,6 +18,7 @@
 import type { UrlAttributes, UrlBackend } from '../url/backend';
 import type { RuntimeClassHelpers } from '../runtime-class';
 import type { SerializationHelpers } from '../serialization';
+import type { IsObjectHelpers } from '../is-object';
 
 const {
   ObjectDefineProperty,
@@ -25,7 +27,6 @@ const {
   RegExpPrototypeExec,
   StringPrototypeSlice,
   StringPrototypeToWellFormed,
-  SymbolToStringTag,
   TypeError,
 } = primordials;
 
@@ -34,27 +35,29 @@ const { PROTOCOL, USERNAME, PASSWORD, HOSTNAME, PORT, PATHNAME, SEARCH, HASH } =
 // String inputs are parsed as URLs with ada, whichever parser compiled the
 // pattern, as both C++ implementations do.
 const adaUrl = require('url/ada-backend') as UrlBackend<unknown>;
-const { markAsRuntimeClass, setNameAndLength } =
+const { kIllegalInvocation, markAsRuntimeClass, setNameAndLength } =
   require('runtime-class') as RuntimeClassHelpers;
 const { markUncloneable } = require('serialization') as SerializationHelpers;
+const { isObject } = require('is-object') as IsObjectHelpers;
 
-const kStandard = compatFlags['urlpattern_standard'] === true;
+const kStandard =
+  nativeOps('bootstrap').getCompatFlags()['urlpattern_standard'] === true;
 
-// The parser's members of utils: they compile a pattern, and process an
-// init input into the components matching compares.
-const compilePattern = kStandard
-  ? utils.urlPatternCompile
-  : utils.legacyUrlPatternCompile;
+// The parser's members of nativeOps('urlpattern'): they compile a pattern, and
+// process an init input into the components matching compares.
+const {
+  urlPatternCompile,
+  urlPatternProcessInit,
+  legacyUrlPatternCompile,
+  legacyUrlPatternProcessInit,
+} = nativeOps('urlpattern');
+const compilePattern = kStandard ? urlPatternCompile : legacyUrlPatternCompile;
 // The legacy parser's throws its TypeError where the standard one's
 // returns undefined.
 const processInit = kStandard
-  ? utils.urlPatternProcessInit
-  : utils.legacyUrlPatternProcessInit;
+  ? urlPatternProcessInit
+  : legacyUrlPatternProcessInit;
 
-const kIllegalInvocation =
-  'Illegal invocation: function called with incorrect `this` reference. ' +
-  'See https://developers.cloudflare.com/workers/observability/errors/' +
-  '#illegal-invocation-errors for details.';
 const kExecInitWithBase = kStandard
   ? 'Failed to exec URLPattern'
   : 'A baseURL is not allowed when input is an object.';
@@ -69,8 +72,9 @@ const FULL_WILDCARD = 1;
 const EXACT_MATCH = 2;
 const EMPTY = 3;
 
-// The components, in the order utils lists them, which is also the init
-// list's order (UrlPatternInitList); BASE_URL follows them in an init.
+// The components, in the order nativeOps('urlpattern') lists them, which is
+// also the init list's order (UrlPatternInitList); BASE_URL follows them in an
+// init.
 const kComponentCount = 8;
 const I_PROTOCOL = 0;
 const I_USERNAME = 1;
@@ -141,12 +145,6 @@ interface URLPatternOptions {
 
 // ---------------------------------------------------------------------------
 // WebIDL conversions
-
-function isObject(value: unknown): value is object {
-  return (
-    (typeof value === 'object' && value !== null) || typeof value === 'function'
-  );
-}
 
 // ToString, which throws for a Symbol, then lone surrogates to U+FFFD.
 function toUSVString(value: unknown): string {
@@ -652,13 +650,6 @@ setNameAndLength(proto.test, 'test', 0);
 setNameAndLength(proto.exec, 'exec', 0);
 
 markAsRuntimeClass(proto, 'URLPattern');
-// WebIDL makes the tag non-writable; JSG's is writable.
-if (compatFlags['set_tostring_tag'] === true) {
-  ObjectDefineProperty(proto, SymbolToStringTag, {
-    __proto__: null,
-    writable: false,
-  } as PropertyDescriptor);
-}
 
 export type {
   URLPattern,

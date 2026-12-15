@@ -22,8 +22,6 @@
     "https://bcr.bazel.build/modules/abseil-cpp/20260817.0/source.json": "d25e9948901242071dd567462d04fa13c40bfe27ad8b9a4bbc9cc243e84202cb",
     "https://bcr.bazel.build/modules/abseil-py/2.1.0/MODULE.bazel": "5ebe5bf853769c65707e5c28f216798f7a4b1042015e6a36e6d03094d94bec8a",
     "https://bcr.bazel.build/modules/abseil-py/2.1.0/source.json": "0e8fc4f088ce07099c1cd6594c20c7ddbb48b4b3c0849b7d94ba94be88ff042b",
-    "https://bcr.bazel.build/modules/ada-url/4.0.0.bcr.1/MODULE.bazel": "7ad87fb6f216665584cd51444e365a9902a81dbf79456a08cd6f2514f6336956",
-    "https://bcr.bazel.build/modules/ada-url/4.0.0.bcr.1/source.json": "572b0045846865b0f783ae660b0efabe0777669a5d20c61ba8e617aa41aa2980",
     "https://bcr.bazel.build/modules/apple_support/1.11.1/MODULE.bazel": "1843d7cd8a58369a444fc6000e7304425fba600ff641592161d9f15b179fb896",
     "https://bcr.bazel.build/modules/apple_support/1.15.1/MODULE.bazel": "a0556fefca0b1bb2de8567b8827518f94db6a6e7e7d632b4c48dc5f865bc7c85",
     "https://bcr.bazel.build/modules/apple_support/1.21.0/MODULE.bazel": "ac1824ed5edf17dee2fdd4927ada30c9f8c3b520be1b5fd02a5da15bc10bff3e",
@@ -389,8 +387,8 @@
     "https://bcr.bazel.build/modules/tcmalloc/0.0.0-20260818-15db23d/source.json": "88423d3ba33e5af802f27c6743fabb21e3cd5e695f11c7936d9378aa2f763523",
     "https://bcr.bazel.build/modules/toml.bzl/0.4.1/MODULE.bazel": "6bc0b938f03ade8d58c2fca0ad5c3fa12b4764e1e1927ad50b0c860286db2167",
     "https://bcr.bazel.build/modules/toml.bzl/0.4.1/source.json": "86a90afd8b43c9b69ad31f5c03998c3adcf4b08175e621addb93e3a38eec538b",
-    "https://bcr.bazel.build/modules/toolchains_llvm/1.12.0/MODULE.bazel": "229c2f3ad32d76f69ef1e83bb1bac80984893836f279e644d7698faf305c6ab7",
-    "https://bcr.bazel.build/modules/toolchains_llvm/1.12.0/source.json": "4ebc975f57ccb23d313311e56ff49d2c7b83a2119054540fd9611ec4db0a2dc9",
+    "https://bcr.bazel.build/modules/toolchains_llvm/1.13.0/MODULE.bazel": "0e5b6bdbcef2db9ba77d843524893d471854535dcb83f9c8b3342e12caeb241b",
+    "https://bcr.bazel.build/modules/toolchains_llvm/1.13.0/source.json": "76c655990ec05694b67a9b73d970f3cc81e36994e83a8d74019e0f4b197180a4",
     "https://bcr.bazel.build/modules/upb/0.0.0-20220923-a547704/MODULE.bazel": "7298990c00040a0e2f121f6c32544bab27d4452f80d9ce51349b1a28f3005c43",
     "https://bcr.bazel.build/modules/upb/0.0.0-20230516-61a97ef/MODULE.bazel": "c0df5e35ad55e264160417fd0875932ee3c9dda63d9fccace35ac62f45e1b6f9",
     "https://bcr.bazel.build/modules/yq.bzl/0.1.1/MODULE.bazel": "9039681f9bcb8958ee2c87ffc74bdafba9f4369096a2b5634b88abc0eaefa072",
@@ -405,7 +403,7 @@
     "//:build/exts/http.bzl%http": {
       "general": {
         "bzlTransitiveDigest": "lksDakQ95oEFORvJNz9h3HIeEU0Yq5LQHwzwcBqToDg=",
-        "usagesDigest": "TWR1q4dt465RExyhH8oDhELY/bQ1+rftOeg6Dq1V3TQ=",
+        "usagesDigest": "10zQlbZ5tKue9LUXjvc1FZVrjluO88mge5T/HhbCvSg=",
         "recordedInputs": [
           "REPO_MAPPING:,bazel_tools bazel_tools",
           "REPO_MAPPING:,workerd "
@@ -433,10 +431,10 @@
               "remote_module_file_urls": [],
               "remote_patch_strip": 0,
               "remote_patches": {},
-              "sha256": "2921b46d987379dea322c0c5e1ddb0bdfa4d2868e9333aaa3c122e292e4c1952",
-              "strip_prefix": "capnproto-capnproto-c5f033d/c++",
+              "sha256": "fa70b3329d2f4e23a9bafd8192bdd5e06791c327442cfc9704c15741974159aa",
+              "strip_prefix": "capnproto-capnproto-347417e/c++",
               "type": "tgz",
-              "url": "https://github.com/capnproto/capnproto/tarball/c5f033db867be7849654b1171c625dc84937377a",
+              "url": "https://github.com/capnproto/capnproto/tarball/347417ebd47adfc83e49af7d2c811787f5846caf",
               "urls": [],
               "workspace_file_content": ""
             }
@@ -586,10 +584,10 @@
               "remote_module_file_urls": [],
               "remote_patch_strip": 0,
               "remote_patches": {},
-              "sha256": "d8842c90e36861e7396d183b32c02ce00bdff5fa89c683489f722b5b95d5826b",
-              "strip_prefix": "llvm-23.1.4-linux-amd64-clang-tidy-dev",
+              "sha256": "431addcddb98d97ba10bab60242bf27c8e74eebbedf1b7e8fec8521c49ea0ad6",
+              "strip_prefix": "llvm-23.1.6-linux-amd64-clang-tidy-dev",
               "type": "tar.xz",
-              "url": "https://github.com/cloudflare/workerd-tools/releases/download/clang-tidy-23.1.4/llvm-23.1.4-linux-amd64-clang-tidy-dev.tar.xz",
+              "url": "https://github.com/cloudflare/workerd-tools/releases/download/clang-tidy-23.1.6/llvm-23.1.6-linux-amd64-clang-tidy-dev.tar.xz",
               "urls": [],
               "workspace_file_content": ""
             }
@@ -618,10 +616,10 @@
               "remote_module_file_urls": [],
               "remote_patch_strip": 0,
               "remote_patches": {},
-              "sha256": "b8bb98533e65cb2468548b20b3575518d01b44e7738045a12de2dbb71a0d6cc2",
+              "sha256": "b8462700760766b37e37a638084ed79f71632667399192cde48fe4e44b6bb65d",
               "strip_prefix": "rust-src-nightly/rust-src/lib/rustlib/src/rust",
               "type": "tar.xz",
-              "url": "https://static.rust-lang.org/dist/2026-07-16/rust-src-nightly.tar.xz",
+              "url": "https://static.rust-lang.org/dist/2026-10-15/rust-src-nightly.tar.xz",
               "urls": [],
               "workspace_file_content": ""
             }
@@ -946,8 +944,8 @@
               "executable": true,
               "integrity": "",
               "netrc": "",
-              "sha256": "7fa8f337b64caa833fcfe7fd8a09b847e018ec48a21d2bf185abda5fa59fa64e",
-              "url": "https://github.com/cloudflare/workerd-tools/releases/download/clang-tidy-23.1.4/llvm-23.1.4-darwin-arm64-clang-tidy",
+              "sha256": "48c91e8776cb30c0b6fda151da8e9e8cdafb7249f2b37f906b65ba97b671b909",
+              "url": "https://github.com/cloudflare/workerd-tools/releases/download/clang-tidy-23.1.6/llvm-23.1.6-darwin-arm64-clang-tidy",
               "urls": []
             }
           },
@@ -960,8 +958,8 @@
               "executable": true,
               "integrity": "",
               "netrc": "",
-              "sha256": "15cbe1cafff30d01dc9410a53ba80c0dc078463857b016e9b70b8dae6ee5ac8f",
-              "url": "https://github.com/cloudflare/workerd-tools/releases/download/clang-tidy-23.1.4/llvm-23.1.4-linux-amd64-clang-tidy",
+              "sha256": "3a906fa8da357ada71192a3e3801f1be6481559b37f1c6f1d94313f642a668fe",
+              "url": "https://github.com/cloudflare/workerd-tools/releases/download/clang-tidy-23.1.6/llvm-23.1.6-linux-amd64-clang-tidy",
               "urls": []
             }
           },
@@ -974,8 +972,8 @@
               "executable": true,
               "integrity": "",
               "netrc": "",
-              "sha256": "26bbdbdf581ef49d5844c590e6dee372a8660f6ec3421a342938c232b0302a5a",
-              "url": "https://github.com/cloudflare/workerd-tools/releases/download/clang-tidy-23.1.4/llvm-23.1.4-linux-arm64-clang-tidy",
+              "sha256": "fc248c7efecb35e01b77c939d7642c9b7cf8f1e086bb288234ca532c6da7c6e6",
+              "url": "https://github.com/cloudflare/workerd-tools/releases/download/clang-tidy-23.1.6/llvm-23.1.6-linux-arm64-clang-tidy",
               "urls": []
             }
           },
@@ -1096,7 +1094,7 @@
     },
     "//build/deps:pyodide.bzl%pyodide": {
       "general": {
-        "bzlTransitiveDigest": "MePA2ovhtjesn3zOdSSjL7VhliH5TlSTMbrtAedmUoo=",
+        "bzlTransitiveDigest": "QtxkBiICOEi0dJqSZWOjpsDIsVtmhdmXEp8o9ZL2hdA=",
         "usagesDigest": "D34wPmZYfmECvOxNBPDzjLSxn305F92xp6ZX7mjGPnk=",
         "recordedInputs": [
           "REPO_MAPPING:,bazel_lib bazel_lib+",
@@ -1559,7 +1557,7 @@
     },
     "//build/deps/formatters:rustfmt_repository.bzl%rustfmt_standalone": {
       "general": {
-        "bzlTransitiveDigest": "GoT3tx3aG2WQMhOv7ZtuRmb5BPzC2XrI0DCFwI/v2/c=",
+        "bzlTransitiveDigest": "spzK0G08WhlMWCm4FG33GbQjcLsZSINCdQA24XUqEos=",
         "usagesDigest": "x0djQIecdgW5WllZzOX3szq70ykdYpRdtOddeGMqmcw=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
@@ -1923,7 +1921,7 @@
     "@@toolchains_llvm+//toolchain/extensions:distributions.bzl%llvm_distributions": {
       "general": {
         "bzlTransitiveDigest": "RfYsFLwRh0rVY8ReiYgbOEyr84zuBs7mbcHq3dPY3jI=",
-        "usagesDigest": "Kkvj0RQS/gl7yG/Xtc24V0QVoZToxoJ8Qign1KUny5U=",
+        "usagesDigest": "SpzySxlrOW6f2CQobJdEjFJjMM7e9Gt1jpvpK52eaMA=",
         "recordedInputs": [],
         "generatedRepoSpecs": {
           "llvm_distributions_data": {

@@ -31,8 +31,8 @@
 //   whatever the flags if every reader must read the class, as when it
 //   replaces a C++ class under a flag, so that data written either way can
 //   be read either way. Load the module of a class that only some flags
-//   expose, such as an experimental one, only under those flags, as main.ts
-//   does CloneableTestBox's.
+//   expose, such as an experimental one, only under those flags, as
+//   main-post.ts does CloneableTestBox's.
 // - clone(instance) returns the instance's data: any serializable value,
 //   which may refer to the instance itself.
 // - deserialize(instance, data) initializes an instance from the data.
@@ -57,9 +57,9 @@
 // instances were read. So:
 //
 // - Keep the state deserialize() restores under private symbols
-//   (utils.getPrivateSymbol), not #private fields, which an instance made
-//   without the constructor lacks; and brand-check it the same way, not with
-//   `#field in`.
+//   (nativeOps('util').getPrivateSymbol), not #private fields, which an
+//   instance made without the constructor lacks; and brand-check it the same
+//   way, not with `#field in`.
 // - Define the instance's other properties with ObjectDefineProperty(), not
 //   `=`, which calls any setter on the prototype chain, where user code may
 //   have installed one: on the class's prototype if user code can reach it,
@@ -100,12 +100,13 @@ const {
   TypedArrayPrototype,
   TypeError,
 } = primordials;
-const { getPrivateSymbol } = utils;
+const { getPrivateSymbol } = nativeOps('util');
 
 const kSerializeMode = getPrivateSymbol('workerd:serializeMode');
 const kCloneable = getPrivateSymbol('workerd:cloneable');
 
-// The mark of an uncloneable instance. Any mark but a Cloneable would do.
+// The mark of an uncloneable instance, JS_SERIALIZE_MODE_UNCLONEABLE in
+// jsg/ser.h. Any mark but a Cloneable would do.
 const kUncloneable = 0;
 
 // The prototypes of the built-ins that V8 serializes itself, never offering

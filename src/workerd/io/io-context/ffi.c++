@@ -20,6 +20,8 @@
 #include <bit>
 #include <type_traits>
 
+using namespace kj_rs;
+
 namespace workerd::io_context {
 
 void incoming_request_delivered(IncomingRequest& request,
@@ -38,8 +40,8 @@ void incoming_request_delivered(IncomingRequest& request,
   location.function = reinterpret_cast<const char*>(function.data());
   location.lineNumber = line;
   location.columnNumber = column;
-  request.delivered(kj::str(kj::from<kj_rs::Rust>(eventType).asChars()),
-      DropQueuedCrossContextActions::NO, location);
+  request.delivered(
+      kj::str(eventType.as<Kj>().asChars()), DropQueuedCrossContextActions::NO, location);
 }
 
 void incoming_request_set_custom_event_info(IncomingRequest& request) {
@@ -48,12 +50,18 @@ void incoming_request_set_custom_event_info(IncomingRequest& request) {
   }
 }
 
+void incoming_request_set_alarm_event_info(IncomingRequest& request, kj::Date scheduledTime) {
+  KJ_IF_SOME(tracer, request.getWorkerTracer()) {
+    tracer.setEventInfo(request, tracing::AlarmEventInfo(scheduledTime));
+  }
+}
+
 void incoming_request_set_scheduled_event_info(
     IncomingRequest& request, kj::Date scheduledTime, ::rust::Slice<const kj::byte> cron) {
   KJ_IF_SOME(tracer, request.getWorkerTracer()) {
     double eventTime = (scheduledTime - kj::UNIX_EPOCH) / kj::MILLISECONDS;
-    tracer.setEventInfo(request,
-        tracing::ScheduledEventInfo(eventTime, kj::str(kj::from<kj_rs::Rust>(cron).asChars())));
+    tracer.setEventInfo(
+        request, tracing::ScheduledEventInfo(eventTime, kj::str(cron.as<Kj>().asChars())));
   }
 }
 
@@ -70,6 +78,22 @@ kj::Promise<::workerd::rust::worker::ScheduledResult> incoming_request_finish_sc
       .outcome = ::workerd::rust::worker::toRustOutcome(result.outcome),
     };
   });
+}
+
+const IoContext& incoming_request_get_context(const IncomingRequest& request) {
+  return const_cast<IncomingRequest&>(request).getContext();
+}
+
+kj::Own<PendingEvent> io_context_register_pending_event(const IoContext& context) {
+  return kj::heap<PendingEvent>(
+      PendingEvent{.event = const_cast<IoContext&>(context).registerPendingEvent()});
+}
+
+kj::Promise<void> io_context_wait_for_output_locks(const IoContext& context) {
+  // waitForOutputLocks() reports a broken output gate by rejecting the promise. kj::evalNow()
+  // guards against a synchronous throw all the same, which cxx couldn't carry from an async
+  // function to Rust.
+  return kj::evalNow([&]() { return const_cast<IoContext&>(context).waitForOutputLocks(); });
 }
 
 namespace {
@@ -124,9 +148,8 @@ void writeMessage(IoContext& context, uint32_t channel, kj::ArrayPtr<const capnp
 }
 
 // Calls `write(context)` now or, in a Durable Object, once the output gate opens, so that the
-// message does not leave before the storage writes that precede it are confirmed, as in
-// AnalyticsEngine::writeDataPoint(). A later write runs in a waitUntil task, which fails if it
-// throws.
+// message does not leave before the storage writes that precede it are confirmed. A later write
+// runs in a waitUntil task, which fails if it throws.
 template <typename Write>
 void afterOutputLocks(IoContext& context, Write write) {
   KJ_IF_SOME(outputLocks, context.waitForOutputLocksIfNecessary()) {
@@ -232,6 +255,12 @@ void io_context_write_logfwdr(uint64_t id, uint32_t channel, ::rust::Slice<const
   });
 }
 
+void io_context_write_logfwdr_without_output_gate(
+    uint64_t id, uint32_t channel, ::rust::Slice<const uint8_t> message) {
+  auto& context = currentWithId(id);
+  writeMessage(context, channel, copyMessage(kj::arrayPtr(message.data(), message.size())));
+}
+
 void io_context_write_logfwdr_with(
     uint64_t id, uint32_t channel, ::rust::Box<LogfwdrMessage> message) {
   afterOutputLocks(
@@ -285,31 +314,110 @@ void io_context_await_io_and_run(
   });
 }
 
+namespace {
+
+// The body of the IoContext::run() lambda of incoming_request_run_in_wait_until() and
+// incoming_request_run(), which `binding` names in the failure of a function that panics.
+kj::Promise<void> runInContext(Worker::Lock& lock,
+    IoContext& context,
+    RunPrelude& prelude,
+    ::rust::Box<RunInContext> run,
+    kj::StringPtr binding) {
+  TRACE_EVENT("workerd", perfetto::StaticString(prelude.spanName().cStr()));
+  auto traceScope = context.makeRequestTraceScope(lock);
+  auto handles = prelude.run(lock, context);
+  auto ffiHandles =
+      KJ_MAP(handle, handles) { return ::workerd::rust::jsg::to_ffi(kj::mv(handle)); };
+  switch (run_in_context_start(reinterpret_cast<uintptr_t>(lock.getIsolate()), *run,
+      ::rust::Slice<const ::workerd::rust::jsg::Local>(ffiHandles.begin(), ffiHandles.size()))) {
+    case IoCallbackOutcome::Succeeded:
+      return run_in_context_wait(kj::mv(run));
+    case IoCallbackOutcome::Failed:
+      // As in io_context_await_io_and_run(): run() logs the exception as uncaught and fails with
+      // it.
+      throwPendingToRun();
+    case IoCallbackOutcome::Panicked:
+      // As in io_context_await_io_and_run().
+      KJ_FAIL_ASSERT(kj::str("the function of IoContext::IncomingRequest::", binding, " panicked"));
+  }
+  KJ_UNREACHABLE;
+}
+
+}  // namespace
+
 void incoming_request_run_in_wait_until(
-    IncomingRequest& request, kj::Own<RunPrelude> prelude, ::rust::Box<WaitUntilRun> run) {
+    IncomingRequest& request, kj::Own<RunPrelude> prelude, ::rust::Box<RunInContext> run) {
   auto& context = request.getContext();
   context.addWaitUntil(
       context.run([prelude = kj::mv(prelude), run = kj::mv(run)](
                       Worker::Lock& lock, IoContext& context) mutable -> kj::Promise<void> {
-    TRACE_EVENT("workerd", perfetto::StaticString(prelude->spanName().cStr()));
-    auto traceScope = context.makeRequestTraceScope(lock);
-    auto handles = prelude->run(lock, context);
-    auto ffiHandles =
-        KJ_MAP(handle, handles) { return ::workerd::rust::jsg::to_ffi(kj::mv(handle)); };
-    switch (wait_until_run_start(reinterpret_cast<uintptr_t>(lock.getIsolate()), *run,
-        ::rust::Slice<const ::workerd::rust::jsg::Local>(ffiHandles.begin(), ffiHandles.size()))) {
-      case IoCallbackOutcome::Succeeded:
-        return wait_until_run_wait(kj::mv(run));
-      case IoCallbackOutcome::Failed:
-        // As in io_context_await_io_and_run(): run() logs the exception as uncaught and fails
-        // the task with it.
-        throwPendingToRun();
-      case IoCallbackOutcome::Panicked:
-        // As in io_context_await_io_and_run().
-        KJ_FAIL_ASSERT("the function of IoContext::IncomingRequest::run_in_wait_until() panicked");
-    }
-    KJ_UNREACHABLE;
+    return runInContext(lock, context, *prelude, kj::mv(run), "run_in_wait_until()"_kj);
   }));
+}
+
+kj::Own<RunPromise> incoming_request_run(
+    IncomingRequest& request, kj::Own<RunPrelude> prelude, ::rust::Box<RunInContext> run) {
+  auto& context = request.getContext();
+  return kj::heap<RunPromise>(
+      context.run([prelude = kj::mv(prelude), run = kj::mv(run)](
+                      Worker::Lock& lock, IoContext& context) mutable -> kj::Promise<void> {
+    return runInContext(lock, context, *prelude, kj::mv(run), "run()"_kj);
+  }));
+}
+
+kj::Promise<void> run_promise_wait(kj::Own<RunPromise> promise) {
+  return kj::mv(promise->promise);
+}
+
+void incoming_request_drain(kj::Own<IncomingRequest> request, kj::TaskSet& waitUntilTasks) {
+  auto& self = *request;
+  self.drain(waitUntilTasks, kj::mv(request));
+}
+
+namespace {
+
+// Logs the waitUntil tasks that fail, for incoming_request_drain_and_wait().
+class WaitUntilErrorHandler final: public kj::TaskSet::ErrorHandler {
+ public:
+  void taskFailed(kj::Exception&& exception) override {
+    KJ_LOG(ERROR, "waitUntil() task failed", exception);
+  }
+};
+
+class EmptyPrelude final: public RunPrelude {
+ public:
+  explicit EmptyPrelude(kj::StringPtr name): name(name) {}
+
+  kj::Array<v8::Local<v8::Value>> run(Worker::Lock&, IoContext&) override {
+    return nullptr;
+  }
+
+  kj::StringPtr spanName() const override {
+    return name;
+  }
+
+ private:
+  kj::StringPtr name;
+};
+
+}  // namespace
+
+kj::Promise<::workerd::rust::worker::EventOutcome> incoming_request_drain_and_wait(
+    kj::Own<IncomingRequest> request) {
+  // Kept past the request, for what its waitUntil tasks did.
+  auto context = kj::addRef(request->getContext());
+  WaitUntilErrorHandler errorHandler;
+  kj::TaskSet waitUntilTasks(errorHandler);
+  auto& draining = *request;
+  draining.drain(waitUntilTasks, kj::mv(request));
+  co_await waitUntilTasks.onEmpty();
+  co_return ::workerd::rust::worker::toRustOutcome(context->waitUntilStatus());
+}
+
+kj::Own<RunPrelude> run_prelude_empty(::rust::Slice<const kj::byte> spanName) {
+  KJ_ASSERT(spanName.size() > 0 && spanName[spanName.size() - 1] == '\0');
+  return kj::heap<EmptyPrelude>(
+      kj::StringPtr(reinterpret_cast<const char*>(spanName.data()), spanName.size() - 1));
 }
 
 ReentryCallback::ReentryCallback(IoContext& context, ::rust::Box<ReentryFn> function)

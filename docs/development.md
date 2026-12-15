@@ -14,7 +14,7 @@ To build `workerd`, you need:
   `lld`, and `libc++`) and a Debian sysroot (see
   [`build/deps/llvm.MODULE.bazel`](../build/deps/llvm.MODULE.bazel)), and uses
   no compiler or libraries from the host.
-- **macOS:** Xcode 26.6 (available on macOS 26 and higher). Building with only
+- **macOS:** Xcode 27 (available on macOS 26 and higher). Building with only
   the Xcode Command Line Tools is not tested, though it should work.
 - **Windows:**
   - Install
@@ -82,15 +82,7 @@ in opened files.
 
 To support `clangd` project-level operations like `Find References` `compile_commands.json` file needs to
 be generated that will list all files in the project. If you do this, then it needs to be re-generated periodically
-when new files appear.
-
-1.  Install `gen-compile-commands`
-
-```sh
-just prepare
-```
-
-2.  Generate `compile_commands.json`
+when new files appear:
 
 ```sh
 just compile-commands

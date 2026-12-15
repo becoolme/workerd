@@ -51,15 +51,11 @@ constexpr size_t MAIN_MODULE_NAMESPACE_SNAPSHOT_INDEX = 1;
 //   the zygote's original. A stateless type (Object::jsgSnapshotStateless) is recorded by its tag
 //   alone. Slots whose index never reached the blob hold no transfer.
 // * `bootstrapStateIndex` is the context-level SnapshotCreator::AddData index of the per-isolate
-//   bootstrap's JS-held state (require(), primordials, the compatFlags, autogates and utils
-//   objects, the require() cache), bundled into one object and pinned by the zygote right before
-//   CreateBlob. A worker started from the snapshot rebuilds its C++ BootstrapState from it instead
-//   of running the bootstrap scripts again. None when the zygote ran without the per-isolate
-//   bootstrap.
-// * `restoreTimeGlobalsIndex` is the context-level AddData index of the record of what the
-//   zygote's top level left of the properties V8 adds to a context only on restore
-//   (see setup.h), pinned right before CreateBlob. None until the zygote has run
-//   removeRestoreTimeGlobalsBeforeSnapshot().
+//   bootstrap's JS-held state (require(), nativeOps(), primordials, the autogates object, the
+//   require() cache, the native ops objects), bundled into one object and pinned by the zygote
+//   right before CreateBlob. A worker started from the snapshot rebuilds its C++ BootstrapState
+//   from it instead of running the bootstrap scripts again. None when the zygote ran without the
+//   per-isolate bootstrap.
 // * `moduleRecords` are the module-registry handles pinned into the snapshot at
 //   PREPARE_SNAPSHOT, one (specifier, type, kind) -> context-level AddData index per handle,
 //   so the loading worker can build its entries around the baked module instances instead of
@@ -117,8 +113,6 @@ struct SnapshotArtifact: public kj::AtomicRefcounted {
   // restored Worker's fresh global object takes it over.
   kj::Maybe<size_t> globalScopeStateIndex;
 
-  kj::Maybe<size_t> restoreTimeGlobalsIndex;
-
   struct ModuleRecord {
     kj::String specifier;
     uint8_t moduleType;
@@ -144,6 +138,7 @@ struct SnapshotArtifact: public kj::AtomicRefcounted {
     size_t receiverIndex;
     bool once;
     bool passive;
+    bool capture;
   };
   kj::Vector<ListenerRecord> listenerRecords;
 
@@ -159,9 +154,11 @@ struct SnapshotArtifact: public kj::AtomicRefcounted {
 // SerializeInternalFieldsCallback registered with the snapshot's default context
 // (IsolateBase::setSnapshotDefaultContext). V8 runs it inside CreateBlob() for every embedder
 // field that does not hold a heap object (aligned pointers and empty slots alike) the context
-// reaches. `data` is a uint32_t counter of non-null aligned-pointer fields at the wrong index or
-// with an unknown marker. V8 is built without exceptions, so the callback only increments the
-// counter and IsolateBase::createSnapshotBlob() raises it after CreateBlob() returns.
+// reaches. A wrapper's internal field holds undefined, so this serializes nothing; `data` is a
+// uint32_t counter of non-null aligned pointers, which the snapshot would not carry. V8 reports
+// only pointers stored with the default tag, so others are not counted. V8 is built without
+// exceptions, so the callback only increments the counter and
+// IsolateBase::createSnapshotBlob() raises it after CreateBlob() returns.
 v8::StartupData serializeInternalFields(v8::Local<v8::Object> holder, int index, void* data);
 
 // Metadata needed to serialize live wrappable instances.
@@ -241,12 +238,11 @@ struct WrappableDeserializeMetadata {
   kj::Array<Wrappable*> instances;
 
   // Findings the callbacks cannot raise themselves.
-  uint32_t badTagFieldsCount = 0;    // internal-field payload at the wrong index or unknown marker
-  uint32_t badPayloadsCount = 0;     // API-wrapper payload with a bad size, index or slot
-  uint32_t duplicateLinksCount = 0;  // one slot referenced by more than one holder
+  uint32_t unexpectedFieldsCount = 0;  // internal-field payloads, which workerd never serializes
+  uint32_t badPayloadsCount = 0;       // API-wrapper payload with a bad size, index or slot
+  uint32_t duplicateLinksCount = 0;    // one slot referenced by more than one holder
 
-  // Set while deserializeInternalFields() or deserializeApiWrapperCallback() runs, for
-  // AbortOnGcInDeserializerCallbacks.
+  // Set while deserializeApiWrapperCallback() runs, for AbortOnGcInDeserializerCallbacks.
   bool inCallback = false;
 
   // Before creating a context: resolves each `artifact.liveWrappables` slot into the object its
@@ -270,10 +266,9 @@ struct WrappableDeserializeMetadata {
 };
 
 // V8 runs the deserializer callbacks below under DisallowGarbageCollection, which only a debug
-// build of V8 checks. A GC that starts inside one of them, say from an allocation for an aligned
-// pointer with a large buffer's external memory to account for, would run on a half-restored
-// context. While in scope, this aborts the process in every build when a GC starts while
-// `metadata.inCallback` is set.
+// build of V8 checks. A GC that starts inside one of them, say from a CppHeap allocation, would
+// run on a half-restored context. The callbacks allocate nothing, so none should start; while in
+// scope, this aborts the process in every build if one does while `metadata.inCallback` is set.
 class AbortOnGcInDeserializerCallbacks {
  public:
   AbortOnGcInDeserializerCallbacks(v8::Isolate* isolate, WrappableDeserializeMetadata& metadata);
@@ -288,11 +283,10 @@ class AbortOnGcInDeserializerCallbacks {
       v8::Isolate* isolate, v8::GCType type, v8::GCCallbackFlags flags, void* data);
 };
 
-// DeserializeInternalFieldsCallback for Context::New() from a startup snapshot. Restores the
-// workerd marker in WRAPPABLE_TAG_FIELD_INDEX of each deserialized wrapper from the marker value
-// the serializer emitted. `data` is the WrappableDeserializeMetadata, whose badTagFieldsCount
-// counts payloads at the wrong index or with an unknown marker; the caller raises it after
-// Context::New() returns.
+// DeserializeInternalFieldsCallback for Context::New() from a startup snapshot.
+// serializeInternalFields() emits no payloads, so V8 should never call it. `data` is the
+// WrappableDeserializeMetadata, whose unexpectedFieldsCount counts the calls; the caller raises it
+// after Context::New() returns.
 void deserializeInternalFields(
     v8::Local<v8::Object> holder, int index, v8::StartupData payload, void* data);
 
@@ -310,6 +304,10 @@ void deserializeApiWrapperCallback(
 //   keeps the artifact alive for the isolate's entire life.
 struct MutableSnapshot {
   kj::Own<SnapshotArtifact> artifact;
+  // Whether the embedder's V8 can carry WebAssembly objects (modules, instances, memories, tables,
+  // globals and tags) in a startup snapshot, which upstream V8 can't. If not, the zygote is
+  // refused every one (IsolateBase::refuseWasmInZygote()).
+  bool canHoldWasm = false;
 };
 struct FinalizedSnapshot {
   kj::Arc<SnapshotArtifact> artifact;

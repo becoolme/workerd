@@ -439,6 +439,37 @@ export const constantsTest = {
   },
 };
 
+export const constantsShapeTest = {
+  test() {
+    const { constants } = zlib;
+    assert.strictEqual(Object.getPrototypeOf(constants), Object.prototype);
+    assert.ok(Object.isExtensible(constants));
+    const keys = Object.keys(constants);
+    assert.strictEqual(keys.length, 172);
+    assert.deepStrictEqual(keys.slice(0, 3), [
+      'Z_NO_FLUSH',
+      'Z_PARTIAL_FLUSH',
+      'Z_SYNC_FLUSH',
+    ]);
+    assert.deepStrictEqual(keys.slice(-2), [
+      'ZSTD_error_noForwardProgress_destFull',
+      'ZSTD_error_noForwardProgress_inputEmpty',
+    ]);
+    for (const key of keys) {
+      const desc = Object.getOwnPropertyDescriptor(constants, key);
+      assert.strictEqual(typeof desc.value, 'number', key);
+      assert.strictEqual(desc.writable, false, key);
+      assert.strictEqual(desc.enumerable, true, key);
+      assert.strictEqual(desc.configurable, false, key);
+    }
+    assert.strictEqual(constants.ZLIB_VERNUM > 0, true);
+    assert.strictEqual(constants.DEFLATE, 1);
+    assert.strictEqual(constants.ZSTD_DECOMPRESS, constants.ZSTD_DECODE);
+    assert.strictEqual(zlib.Z_MAX_CHUNK, 128 * 1024 * 1024);
+    assert.strictEqual(zlib.BROTLI_DECODER_ERROR_UNREACHABLE, -31);
+  },
+};
+
 // This test makes sure constants can be accessed from the zlib module directly
 // This is supported by NodeJS, but is deprecated.
 export const constantsDirectlyUnderZlibTest = {
@@ -500,7 +531,11 @@ export const testCreateRaw = {
 // https://github.com/nodejs/node/blob/561bc87c7607208f0d3db6dcd9231efeb48cfe2f/test/parallel/test-zlib-deflate-constructors.js
 export const testDeflateConstructors = {
   test() {
+    // Work with and without `new` keyword
+    assert(zlib.Deflate() instanceof zlib.Deflate);
     assert(new zlib.Deflate() instanceof zlib.Deflate);
+
+    assert(zlib.DeflateRaw() instanceof zlib.DeflateRaw);
     assert(new zlib.DeflateRaw() instanceof zlib.DeflateRaw);
 
     // Throws if `options.chunkSize` is invalid
@@ -1102,11 +1137,12 @@ export const zlibInvalidInput = {
 
     // zlib.Unzip classes need to get valid data, or else they'll throw.
     const unzips = [
-      new zlib.Unzip(),
-      new zlib.Gunzip(),
-      new zlib.Inflate(),
-      new zlib.InflateRaw(),
-      new zlib.BrotliDecompress(),
+      zlib.Unzip(),
+      zlib.Gunzip(),
+      zlib.Inflate(),
+      zlib.InflateRaw(),
+      zlib.BrotliDecompress(),
+      new zlib.ZstdDecompress(),
     ];
 
     for (const input of nonStringInputs) {
@@ -1129,6 +1165,91 @@ export const zlibInvalidInput = {
       uz.write('this is not valid compressed data.');
       await promise;
     }
+  },
+};
+
+// Tests are taken from:
+// https://github.com/nodejs/node/blob/v26.12.1/test/parallel/test-zlib-deflate-raw-inherits.js
+export const zlibDeflateRawInherits = {
+  async test() {
+    // Validates that zlib.DeflateRaw can be inherited
+    // with Object.setPrototypeOf
+    function NotInitialized(options) {
+      zlib.DeflateRaw.call(this, options);
+      this.prop = true;
+    }
+    Object.setPrototypeOf(NotInitialized.prototype, zlib.DeflateRaw.prototype);
+    Object.setPrototypeOf(NotInitialized, zlib.DeflateRaw);
+
+    const dest = new NotInitialized();
+    assert(dest instanceof zlib.DeflateRaw);
+    assert.strictEqual(dest.prop, true);
+
+    const read = new Readable({
+      read() {
+        this.push(Buffer.from('a test string'));
+        this.push(null);
+      },
+    });
+
+    const chunks = [];
+    const { promise, resolve, reject } = Promise.withResolvers();
+    dest.on('data', (chunk) => chunks.push(chunk));
+    dest.on('end', resolve);
+    dest.on('error', reject);
+    read.pipe(dest);
+    await promise;
+
+    assert.strictEqual(
+      zlib.inflateRawSync(Buffer.concat(chunks)).toString(),
+      'a test string'
+    );
+  },
+};
+
+export const zlibClassesWithoutNew = {
+  async test() {
+    const classes = [
+      zlib.Gzip,
+      zlib.Gunzip,
+      zlib.Deflate,
+      zlib.DeflateRaw,
+      zlib.Inflate,
+      zlib.InflateRaw,
+      zlib.Unzip,
+      zlib.BrotliCompress,
+      zlib.BrotliDecompress,
+    ];
+
+    for (const Class of classes) {
+      const stream = Class();
+      assert(stream instanceof Class, Class.name);
+      assert.strictEqual(stream.constructor, Class);
+      stream.close();
+    }
+
+    // As in Node.js, the zstd classes still need `new`.
+    assert.throws(() => zlib.ZstdCompress(), TypeError);
+    assert.throws(() => zlib.ZstdDecompress(), TypeError);
+
+    // A class that extends one still gets its own prototype.
+    class MyGzip extends zlib.Gzip {
+      method() {
+        return this;
+      }
+    }
+    const myGzip = new MyGzip();
+    assert(myGzip instanceof MyGzip);
+    assert(myGzip instanceof zlib.Gzip);
+    assert.strictEqual(myGzip.method(), myGzip);
+    const compressed = await new Promise((resolve, reject) => {
+      const chunks = [];
+      myGzip.on('data', (chunk) => chunks.push(chunk));
+      myGzip.on('end', () => resolve(Buffer.concat(chunks)));
+      myGzip.on('error', reject);
+      myGzip.end('hello');
+    });
+    assert.strictEqual(zlib.gunzipSync(compressed).toString(), 'hello');
   },
 };
 
@@ -3100,9 +3221,10 @@ export const maxOutputLengthAfterBufferGrowth = {
       ]) {
         const compressed = compress(original, options);
         for (const maxOutputLength of [size, size + 1, size + 20000]) {
-          assert.deepStrictEqual(
-            decompress(compressed, { maxOutputLength }),
-            original,
+          // equals() rather than deepStrictEqual(), which takes about a second per buffer of
+          // this size under TSan.
+          assert(
+            decompress(compressed, { maxOutputLength }).equals(original),
             `${decompress.name}, ${size} bytes, maxOutputLength ${maxOutputLength}`
           );
         }
@@ -3121,6 +3243,82 @@ export const maxOutputLengthAfterBufferGrowth = {
         }).length,
         compressed.length
       );
+    }
+  },
+};
+
+// Node.js treats an explicit undefined or null options argument like no
+// options at all, for both the callback and the sync one-shot functions.
+export const nullishOptions = {
+  async test() {
+    const pairs = [
+      ['gzip', 'gunzip'],
+      ['gzip', 'unzip'],
+      ['deflate', 'inflate'],
+      ['deflate', 'unzip'],
+      ['deflateRaw', 'inflateRaw'],
+      ['brotliCompress', 'brotliDecompress'],
+      ['zstdCompress', 'zstdDecompress'],
+    ];
+    for (const options of [undefined, null]) {
+      for (const [compress, decompress] of pairs) {
+        const compressed = zlib[`${compress}Sync`]('hello', options);
+        assert.deepStrictEqual(
+          compressed,
+          zlib[`${compress}Sync`]('hello'),
+          `${compress}Sync(data, ${options})`
+        );
+        assert.strictEqual(
+          zlib[`${decompress}Sync`](compressed, options).toString(),
+          'hello',
+          `${decompress}Sync(data, ${options})`
+        );
+
+        const asyncCompressed = await promisify(zlib[compress])(
+          'hello',
+          options
+        );
+        assert.deepStrictEqual(
+          asyncCompressed,
+          compressed,
+          `${compress}(data, ${options}, cb)`
+        );
+        const decompressed = await promisify(zlib[decompress])(
+          compressed,
+          options
+        );
+        assert.strictEqual(
+          decompressed.toString(),
+          'hello',
+          `${decompress}(data, ${options}, cb)`
+        );
+      }
+    }
+  },
+};
+
+// Streaming createInflate() and createUnzip() default to windowBits = 0 (auto-size from the zlib
+// header). A mod-31-valid zlib header with CINFO > 7 (> 32 KiB window) must emit Z_DATA_ERROR
+// ("invalid window size") rather than panicking inside zlib-rs (zlib-rs#609).
+export const streamingInflateRejectsOversizedHeaderWindow = {
+  async test() {
+    // CMF = 0x88 (CM = 8 = Z_DEFLATED, CINFO = 8 -> 64 KiB window), FLG = 0x98 (0x8898 % 31 === 0).
+    const badHeader = Buffer.from([0x88, 0x98]);
+
+    for (const createStream of [zlib.createInflate, zlib.createUnzip]) {
+      for (const opts of [undefined, { windowBits: 0 }]) {
+        const err = await new Promise((resolve, reject) => {
+          const stream = createStream(opts);
+          stream.on('error', resolve);
+          stream.on('end', () => {
+            reject(new Error('expected Z_DATA_ERROR'));
+          });
+          stream.resume();
+          stream.end(badHeader);
+        });
+        assert.strictEqual(err.code, 'Z_DATA_ERROR');
+        assert.match(err.message, /invalid window size/);
+      }
     }
   },
 };

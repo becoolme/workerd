@@ -56,7 +56,7 @@ import {
 } from 'node-internal:streams_state';
 import { addAbortSignal } from 'node-internal:streams_add_abort_signal';
 import { EventEmitter } from 'node-internal:events';
-import { Stream } from 'node-internal:streams_legacy';
+import { Stream, prependListener } from 'node-internal:streams_legacy';
 import { Buffer } from 'node-internal:internal_buffer';
 
 import {
@@ -1044,7 +1044,7 @@ Readable.prototype.pipe = function (dest, pipeOpts) {
   }
 
   // Make sure our error handler is attached before userland ones.
-  dest.prependListener('error', onerror);
+  prependListener(dest, 'error', onerror);
 
   // Both close and finish should trigger unpipe, but only once.
   function onclose() {
@@ -2365,6 +2365,11 @@ export function newReadableStreamFromStreamReadable(
   const evaluateStrategyOrFallback = (strategy) => {
     // If there is a strategy available, use it
     if (strategy) return strategy;
+
+    // A byte stream's queue is always measured in bytes, and its strategy
+    // must not have a size() (the ReadableStream constructor throws a
+    // RangeError for one), so it takes only the high-water mark.
+    if (createTypeBytes) return { __proto__: null, highWaterMark };
 
     if (objectMode) {
       // When running in objectMode explicitly but no strategy, we just fall

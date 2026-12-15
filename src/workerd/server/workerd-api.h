@@ -35,8 +35,6 @@ namespace workerd::server {
 
 using api::pyodide::PythonConfig;
 
-class ReplControl;
-
 // A Worker::Api implementation with support for all the APIs supported by the OSS runtime.
 class WorkerdApi final: public Worker::Api {
  public:
@@ -79,16 +77,14 @@ class WorkerdApi final: public Worker::Api {
   api::exportedhandler::ExecutionContext newExecutionContext(jsg::Lock& js,
       jsg::JsValue exports,
       jsg::JsValue props,
-      kj::Maybe<Worker::VersionInfo> versionInfo) const override;
+      kj::Maybe<Worker::VersionInfo> versionInfo,
+      kj::Maybe<IncomingRequestAccess> access) const override;
   bool isRustExecutionContext(jsg::Lock& js, v8::Local<v8::Value> value) const override;
-  // The `workerd` global of `workerd repl` (server/repl/), which only the REPL's isolate has.
-  jsg::JsObject wrapReplControl(jsg::Lock& lock, jsg::Ref<ReplControl> ref) const;
   const jsg::IsolateObserver& getObserver() const override;
   void setIsolateObserver(IsolateObserver&) override;
 
   static Worker::Script::Source extractSource(kj::StringPtr name,
       config::Worker::Reader conf,
-      CompatibilityFlags::Reader featureFlags,
       Worker::ValidationErrorReporter& errorReporter);
 
   void compileModules(jsg::Lock& lock,
@@ -119,10 +115,9 @@ class WorkerdApi final: public Worker::Api {
   // Convert a module definition from workerd config to a Worker::Script::Module (which may contain
   // string pointers into the config).
   static Worker::Script::Module readModuleConf(config::Worker::Module::Reader conf,
-      CompatibilityFlags::Reader featureFlags,
       kj::Maybe<Worker::ValidationErrorReporter&> errorReporter = kj::none);
 
-  using ModuleFallbackCallback = Worker::Api::ModuleFallbackCallback;
+  using Worker::Api::ModuleFallbackCallback;
   void setModuleFallbackCallback(kj::Function<ModuleFallbackCallback>&& callback) const override;
 
   // Create the ModuleRegistry instance for the worker.

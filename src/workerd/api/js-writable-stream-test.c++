@@ -165,6 +165,13 @@ class SyncThrowingSink final: public WritableStreamSink {
   State& state;
 };
 
+// Builds a TestFixture that runs the C++ streams implementation, for tests that pin its
+// behavior, even in the @all-autogates variant, whose TS_WEB_STREAMS would swap in the
+// TypeScript one.
+TestFixture makeCppStreamsFixture() {
+  return TestFixture({.excludedFromAllAutogates = kj::arr(util::AutogateKey::TS_WEB_STREAMS)});
+}
+
 KJ_TEST("JsWritableStream null state") {
   TestFixture testFixture;
   testFixture.runInIoContext([](const TestFixture::Environment& env) -> kj::Promise<void> {
@@ -460,7 +467,7 @@ KJ_TEST("JsReadableStream pipeTo with preventClose leaves the destination open")
 }
 
 KJ_TEST("JsReadableStream pipeTo rejects when the source is locked") {
-  TestFixture testFixture;
+  auto testFixture = makeCppStreamsFixture();
   SinkState state;
   testFixture.runInIoContext([&](const TestFixture::Environment& env) -> kj::Promise<void> {
     auto& js = env.js;
@@ -484,7 +491,7 @@ KJ_TEST("JsReadableStream pipeTo rejects when the source is locked") {
 }
 
 KJ_TEST("JsReadableStream pipeTo rejects when the destination is locked") {
-  TestFixture testFixture;
+  auto testFixture = makeCppStreamsFixture();
   SinkState state;
   testFixture.runInIoContext([&](const TestFixture::Environment& env) -> kj::Promise<void> {
     auto& js = env.js;
@@ -507,7 +514,7 @@ KJ_TEST("JsReadableStream pipeTo rejects when the destination is locked") {
 }
 
 KJ_TEST("JsReadableStream pipeThrough pipes through an identity transform") {
-  TestFixture testFixture;
+  auto testFixture = makeCppStreamsFixture();
   testFixture.runInIoContext([](const TestFixture::Environment& env) -> kj::Promise<void> {
     auto& js = env.js;
 
@@ -531,7 +538,7 @@ KJ_TEST("JsReadableStream pipeThrough composes with pipeTo") {
   // inter-IdentityTransformStream pipes -- "Inter-TransformStream ReadableStream.pipeTo() is
   // not implemented", identity-transform-stream.c++ -- a pre-existing implementation
   // limitation, identical in JavaScript, and not this abstraction's behavior to pin.)
-  TestFixture testFixture;
+  auto testFixture = makeCppStreamsFixture();
   SinkState state;
   testFixture.runInIoContext([&](const TestFixture::Environment& env) -> kj::Promise<void> {
     auto& js = env.js;
@@ -625,26 +632,25 @@ KJ_TEST("JsWritableStream create honors the closure waitable") {
 // =======================================================================================
 // TypeScript-backed streams
 
-// Builds a TestFixture with the typescript_implemented_streams compat flag enabled, so the
-// TypeScript streams implementation is active.
-TestFixture makeTsStreamsFixture() {
-  capnp::MallocMessageBuilder message;
-  auto flags = message.initRoot<CompatibilityFlags>();
-  flags.setTypeScriptImplementedStreams(true);
-  return TestFixture({.featureFlags = flags.asReader()});
-}
-
-// Like makeTsStreamsFixture(), but with an actor, so the Durable Object output gate is in
-// play (used by the output-gate tests below).
-TestFixture makeTsStreamsActorFixture(kj::StringPtr actorName) {
-  capnp::MallocMessageBuilder message;
-  auto flags = message.initRoot<CompatibilityFlags>();
-  flags.setTypeScriptImplementedStreams(true);
-  Worker::Actor::Id actorId = kj::str(actorName);
+// Builds a TestFixture with the TS_WEB_STREAMS autogate enabled, so the TypeScript streams
+// implementation is active, and with streams_enable_constructors, which it consults as the C++
+// implementation does, for the JavaScript-backed streams the tests construct. With `actorId`,
+// the fixture has an actor, so the Durable Object output gate is in play.
+TestFixture makeTsStreamsFixture(kj::Maybe<Worker::Actor::Id> actorId = kj::none) {
+  // The fixture copies the flags as it is constructed.
+  capnp::MallocMessageBuilder flagsMessage;
+  auto flags = flagsMessage.initRoot<CompatibilityFlags>();
+  flags.setStreamsJavaScriptControllers(true);
   return TestFixture({
     .featureFlags = flags.asReader(),
+    .autogateKeys = kj::arr(util::AutogateKey::TS_WEB_STREAMS),
     .actorId = kj::mv(actorId),
   });
+}
+
+// makeTsStreamsFixture() with an actor (used by the output-gate tests below).
+TestFixture makeTsStreamsActorFixture(kj::StringPtr actorName) {
+  return makeTsStreamsFixture(Worker::Actor::Id(kj::str(actorName)));
 }
 
 // A ReadableStreamSource serving fixed content with a known length (for pipe tests).

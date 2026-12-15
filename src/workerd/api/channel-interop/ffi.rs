@@ -12,11 +12,11 @@
 
 use std::marker::PhantomData;
 
-use io_context::IoContext;
+use io_context::IoContextRef;
 use jsg::v8;
+use kj_rs::KjFuture;
 use kj_rs::KjMaybe;
 use kj_rs::KjOwn;
-use kj_rs::KjRc;
 
 // Every function takes the isolate of the caller's lock, locked by this thread with a context
 // entered and a `HandleScope` open, and handles in that scope.
@@ -35,6 +35,12 @@ pub mod bridge {
     unsafe extern "C++" {
         include!("workerd/rust/jsg-cpp/jsg-cpp.h");
         type CppRef = jsg_cpp::CppRef;
+    }
+
+    #[namespace = "workerd::io_context"]
+    unsafe extern "C++" {
+        include!("workerd/io/io-context/ffi.h");
+        type EvictWebSocketMode = io_context::EvictWebSocketMode;
     }
 
     #[namespace = "workerd::api"]
@@ -68,24 +74,15 @@ pub mod bridge {
         NO,
     }
 
+    // The channels behind the classes, as the io_channels bridge declares them.
+    #[namespace = "workerd::io_channels"]
     unsafe extern "C++" {
-        /// A C++ `IoChannelFactory::SubrequestChannel`: somewhere requests can be sent.
-        ///
-        /// C++ documents a channel as an I/O object, valid only in the `IoContext` it was made
-        /// in, and keeps one past its request only once `requireAllowsTransfer()` has allowed it.
-        /// Rust gets one for the current request as a [`ScopedChannel`](super::ScopedChannel),
-        /// which can't outlive the lock it was obtained with, and keeps one past its request as
-        /// the `KjRc<SubrequestChannel>` that
-        /// [`ScopedChannel::require_allows_transfer`](super::ScopedChannel::require_allows_transfer)
-        /// returns. A `KjRc` is a `kj::Rc`, whose clones share its count. Like the C++ channel,
-        /// it belongs to the thread it was made on, so it is neither `Send` nor `Sync`, and can't
-        /// be held by a resource; it may be dropped with or without the isolate lock, and after
-        /// its `IoContext` is gone.
-        type SubrequestChannel;
+        include!("workerd/io/io-channels/ffi.h");
+        type SubrequestChannel = io_channels::ffi::SubrequestChannel;
+        type ActorClassChannel = io_channels::ffi::ActorClassChannel;
+    }
 
-        /// The same, for a C++ `IoChannelFactory::ActorClassChannel`: a Durable Object class.
-        type ActorClassChannel;
-
+    unsafe extern "C++" {
         type RequiresHostAndProtocol;
         type InHouse;
 
@@ -121,6 +118,13 @@ pub mod bridge {
             in_house: InHouse,
             result: &mut KjMaybe<KjOwn<CppRef>>,
         ) -> bool;
+        unsafe fn fetcher_call_rpc_method(
+            isolate: *mut Isolate,
+            fetcher: &Fetcher,
+            name: &str,
+            args: &[Local],
+            result: &mut MaybeLocal,
+        ) -> bool;
         unsafe fn fetcher_map_virtual_host(
             isolate: *mut Isolate,
             fetcher: &Fetcher,
@@ -131,6 +135,10 @@ pub mod bridge {
             isolate: *mut Isolate,
             channel: &SubrequestChannel,
         ) -> bool;
+        async fn subrequest_channel_evict_for_test(
+            channel: KjRc<SubrequestChannel>,
+            web_socket_mode: EvictWebSocketMode,
+        ) -> Result<()>;
         unsafe fn durable_object_class_channel(
             isolate: *mut Isolate,
             durable_object_class: &DurableObjectClass,
@@ -150,10 +158,10 @@ pub mod bridge {
     }
 }
 
-use bridge::ActorClassChannel;
 use bridge::DurableObjectClass;
 use bridge::Fetcher;
-use bridge::SubrequestChannel;
+use io_channels::ActorClassChannel;
+use io_channels::SubrequestChannel;
 
 // SAFETY: the shims instantiate cppRefTryUnwrap and cppRefWrap with api::Fetcher.
 unsafe impl jsg_cpp::CppResource for Fetcher {
@@ -256,8 +264,12 @@ impl InHouse {
 /// it with [`require_allows_transfer`](Self::require_allows_transfer), as C++ does. Code that
 /// keeps the `Fetcher` or `DurableObjectClass` instead keeps the channel only as C++ does, bound
 /// to its `IoContext`.
+///
+/// A channel kept past its request is the [`SubrequestChannel`] or [`ActorClassChannel`] of the
+/// `io_channels` crate, which can't be held by a resource either: like the C++ channel, it
+/// belongs to the thread it was made on, so it is neither `Send` nor `Sync`.
 pub struct ScopedChannel<'s, C: Channel> {
-    channel: KjRc<C>,
+    channel: C,
     _lock: PhantomData<(&'s (), *const ())>,
 }
 
@@ -266,7 +278,7 @@ impl<'s, C: Channel> ScopedChannel<'s, C> {
     /// [`require_allows_transfer`](Self::require_allows_transfer) returned, or one that C++ made
     /// for this request, such as a channel to a Worker Loader's dynamic Worker.
     #[must_use]
-    pub const fn new(_io_context: &IoContext<'s>, channel: KjRc<C>) -> Self {
+    pub const fn new(_io_context: &IoContextRef<'s>, channel: C) -> Self {
         Self {
             channel,
             _lock: PhantomData,
@@ -279,7 +291,7 @@ impl<'s, C: Channel> ScopedChannel<'s, C> {
     ///
     /// # Errors
     /// Fails with the error C++ throws for a channel that can't be transferred.
-    pub fn require_allows_transfer(&self, lock: &mut jsg::Lock<'_>) -> jsg::Result<KjRc<C>> {
+    pub fn require_allows_transfer(&self, lock: &mut jsg::Lock<'_>) -> jsg::Result<C> {
         // SAFETY: `call_cpp` calls the shim with the lock's isolate.
         jsg_cpp::call_cpp(lock, |isolate| unsafe {
             C::require_allows_transfer(isolate, &self.channel)
@@ -287,8 +299,23 @@ impl<'s, C: Channel> ScopedChannel<'s, C> {
         Ok(self.channel.clone())
     }
 
-    fn into_inner(self) -> KjRc<C> {
+    fn into_inner(self) -> C {
         self.channel
+    }
+}
+
+impl ScopedChannel<'_, SubrequestChannel> {
+    /// C++ `evictForTest()`: evicts the Durable Object that the channel reaches, as the runtime
+    /// does when it goes idle, keeping its storage, and returns a future for when it is evicted,
+    /// which can be waited for with `IoContext::await_io()`. The future fails with what C++
+    /// throws, as it does for a channel that reaches no Durable Object, or one that is not
+    /// running.
+    pub fn evict_for_test(
+        &self,
+        web_socket_mode: io_context::EvictWebSocketMode,
+    ) -> impl Future<Output = Result<(), cxx::KjException>> + Send + 'static + use<> {
+        let channel = self.channel.clone().into_kj();
+        bridge::subrequest_channel_evict_for_test(channel, web_socket_mode).into_send()
     }
 }
 
@@ -308,7 +335,7 @@ mod sealed {
 }
 
 /// [`SubrequestChannel`] or [`ActorClassChannel`]: what a [`ScopedChannel`] holds.
-pub trait Channel: sealed::Sealed + Sized {
+pub trait Channel: sealed::Sealed + Sized + Clone {
     /// The shim of `requireAllowsTransfer()`.
     ///
     /// # Safety
@@ -320,14 +347,14 @@ pub trait Channel: sealed::Sealed + Sized {
 impl Channel for SubrequestChannel {
     unsafe fn require_allows_transfer(isolate: *mut v8::ffi::Isolate, channel: &Self) -> bool {
         // SAFETY: forwarded from the caller.
-        unsafe { bridge::subrequest_channel_require_allows_transfer(isolate, channel) }
+        unsafe { bridge::subrequest_channel_require_allows_transfer(isolate, channel.as_kj()) }
     }
 }
 
 impl Channel for ActorClassChannel {
     unsafe fn require_allows_transfer(isolate: *mut v8::ffi::Isolate, channel: &Self) -> bool {
         // SAFETY: forwarded from the caller.
-        unsafe { bridge::actor_class_channel_require_allows_transfer(isolate, channel) }
+        unsafe { bridge::actor_class_channel_require_allows_transfer(isolate, channel.as_kj()) }
     }
 }
 
@@ -342,7 +369,7 @@ impl Fetcher {
     pub fn subrequest_channel<'s>(
         &self,
         lock: &mut jsg::Lock<'s>,
-        io_context: &IoContext<'s>,
+        io_context: &IoContextRef<'s>,
     ) -> jsg::Result<ScopedChannel<'s, SubrequestChannel>> {
         let mut slot = KjMaybe::None;
         // SAFETY: `call_cpp` calls the shim with the lock's isolate.
@@ -351,7 +378,10 @@ impl Fetcher {
         })?;
         let channel = Option::from(slot)
             .unwrap_or_else(|| unreachable!("a shim that completed sets its result"));
-        Ok(ScopedChannel::new(io_context, channel))
+        Ok(ScopedChannel::new(
+            io_context,
+            SubrequestChannel::from_kj(channel),
+        ))
     }
 
     /// A new `Fetcher` that sends requests to `channel`, bound to `io_context` as a C++
@@ -362,11 +392,11 @@ impl Fetcher {
     /// Fails with an internal error unless `io_context` is the current `IoContext`.
     pub fn from_channel<'s>(
         lock: &mut jsg::Lock<'s>,
-        io_context: &IoContext<'s>,
+        io_context: &IoContextRef<'s>,
         channel: ScopedChannel<'s, SubrequestChannel>,
     ) -> jsg::Result<jsg_cpp::Ref<Self>> {
         let id = io_context.as_ffi();
-        let channel = channel.into_inner();
+        let channel = channel.into_inner().into_kj();
         // SAFETY: the shim instantiates callCppForRef with api::Fetcher, and `call_cpp_for_ref`
         // calls it with the lock's isolate.
         let fetcher = unsafe {
@@ -406,6 +436,34 @@ impl Fetcher {
         Ok(fetcher.unwrap_or_else(|| unreachable!("a shim that completed sets its result")))
     }
 
+    /// C++ `callRpcMethodInternal(js, name, args)`: calls the RPC method `name` of the service
+    /// behind this `Fetcher` with `args`, as `fetcher[name](...args)` would, and returns the
+    /// `JsRpcPromise` of the call. Nothing user code sets on `Fetcher.prototype` intercepts it,
+    /// since it looks up no JavaScript property, and, as for bindings' calls in C++, no
+    /// compatibility flag gates it. An empty `args` is a call with no arguments.
+    ///
+    /// # Errors
+    /// Fails with what C++ throws, such as for the name `then`, which has no method. An argument
+    /// that can't be serialized rejects the promise instead, as for a call from JavaScript.
+    pub fn call_rpc_method<'s>(
+        &self,
+        lock: &mut jsg::Lock<'s>,
+        name: &str,
+        args: &[v8::Local<'s, v8::Value>],
+    ) -> jsg::Result<v8::Local<'s, v8::Value>> {
+        // SAFETY: the copies are used only by the shim below, while `args` are alive.
+        let args: Vec<v8::ffi::Local> = args.iter().map(|arg| unsafe { *arg.as_ffi() }).collect();
+        let mut slot = v8::ffi::MaybeLocal::default();
+        // SAFETY: `call_cpp` calls the shim with the lock's isolate, and `args` are handles in
+        // the lock's scope.
+        jsg_cpp::call_cpp(lock, |isolate| unsafe {
+            bridge::fetcher_call_rpc_method(isolate, self, name, &args, &mut slot)
+        })?;
+        // SAFETY: the shim set `slot` to a handle in the lock's scope `'s`.
+        Ok(unsafe { v8::Local::from_ffi_maybe(slot) }
+            .unwrap_or_else(|| unreachable!("a shim that completed sets its result")))
+    }
+
     /// C++ `mapVirtualHost(js, port)`, as `ctx.mapVirtualHost(fetcher, port)` and the
     /// `cloudflare:workers` module's `mapVirtualHost()` call it: the `host:port` that
     /// `connect()` of `cloudflare:sockets` routes to this `Fetcher`, under a random
@@ -434,7 +492,7 @@ impl DurableObjectClass {
     pub fn channel<'s>(
         &self,
         lock: &mut jsg::Lock<'s>,
-        io_context: &IoContext<'s>,
+        io_context: &IoContextRef<'s>,
     ) -> jsg::Result<ScopedChannel<'s, ActorClassChannel>> {
         let mut slot = KjMaybe::None;
         // SAFETY: `call_cpp` calls the shim with the lock's isolate.
@@ -443,7 +501,10 @@ impl DurableObjectClass {
         })?;
         let channel = Option::from(slot)
             .unwrap_or_else(|| unreachable!("a shim that completed sets its result"));
-        Ok(ScopedChannel::new(io_context, channel))
+        Ok(ScopedChannel::new(
+            io_context,
+            ActorClassChannel::from_kj(channel),
+        ))
     }
 
     /// A new `DurableObjectClass` for `channel`, bound to `io_context` as a C++ one made with
@@ -455,11 +516,11 @@ impl DurableObjectClass {
     /// Fails with an internal error unless `io_context` is the current `IoContext`.
     pub fn from_channel<'s>(
         lock: &mut jsg::Lock<'s>,
-        io_context: &IoContext<'s>,
+        io_context: &IoContextRef<'s>,
         channel: ScopedChannel<'s, ActorClassChannel>,
     ) -> jsg::Result<jsg_cpp::Ref<Self>> {
         let id = io_context.as_ffi();
-        let channel = channel.into_inner();
+        let channel = channel.into_inner().into_kj();
         // SAFETY: the shim instantiates callCppForRef with api::DurableObjectClass, and
         // `call_cpp_for_ref` calls it with the lock's isolate.
         let class = unsafe {

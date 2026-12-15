@@ -94,6 +94,7 @@ kj::Promise<size_t> turnTimeout(int n) {
 
 struct AsyncSendState {
   bool called = false;
+  size_t callCount = 0;
   kj::Array<kj::byte> observed;
 };
 
@@ -106,7 +107,9 @@ class AsyncObservingDatagramChannel final: public DatagramChannel {
   }
 
   kj::Promise<void> send(kj::ArrayPtr<const kj::byte> datagram) override {
-    KJ_REQUIRE_NONNULL(state.tryGet(), "test state destroyed").called = true;
+    auto& sendState = KJ_REQUIRE_NONNULL(state.tryGet(), "test state destroyed");
+    sendState.called = true;
+    sendState.callCount++;
     return kj::evalLater([state = state, datagram]() {
       KJ_REQUIRE_NONNULL(state.tryGet(), "test state destroyed").observed =
           kj::heapArray<kj::byte>(datagram);
@@ -157,9 +160,7 @@ KJ_TEST("UDP writable stream snapshots bytes before asynchronous send") {
         env.js, kj::heap<AsyncObservingDatagramChannel>(state.addWeak()), kj::none, kj::none);
 
     auto data = jsg::JsUint8Array::create(env.js, "before"_kjb);
-    auto& handler = KJ_ASSERT_NONNULL(env.js.tryGetTypeHandler<jsg::Ref<Datagram>>());
-    auto chunk = jsg::JsValue(handler.wrap(env.js, env.js.alloc<Datagram>(env.js, data)));
-    auto writePromise = socket->getWritable(env.js).writeForTest(env.js, chunk);
+    auto writePromise = socket->getWritable(env.js).writeForTest(env.js, jsg::JsValue(data));
     env.js.runMicrotasks();
     KJ_REQUIRE(state->called);
 
@@ -168,6 +169,63 @@ KJ_TEST("UDP writable stream snapshots bytes before asynchronous send") {
   });
 
   KJ_EXPECT(state->observed.asPtr() == "before"_kjb);
+}
+
+KJ_TEST("UDP writable stream accepts BufferSource and rejects other chunks") {
+  capnp::MallocMessageBuilder flagsMessage;
+  auto flags = flagsMessage.initRoot<CompatibilityFlags>();
+  flags.setStreamsJavaScriptControllers(true);
+  flags.setUdpIngress(true);
+  TestFixture fixture(TestFixture::SetupParams{.featureFlags = flags.asReader()});
+
+  auto runWrite = [&](auto makeChunk, kj::Maybe<kj::StringPtr> expectedError = kj::none) {
+    kj::Pin<AsyncSendState> state;
+    bool rejected = false;
+    fixture.runInIoContext([&](const TestFixture::Environment& env) -> kj::Promise<void> {
+      auto socket = setupDatagramSocket(
+          env.js, kj::heap<AsyncObservingDatagramChannel>(state.addWeak()), kj::none, kj::none);
+      auto writePromise = socket->getWritable(env.js).writeForTest(env.js, makeChunk(env.js));
+      return env.context.awaitJs(env.js, kj::mv(writePromise)).catch_([&](kj::Exception&& e) {
+        KJ_IF_SOME(expected, expectedError) {
+          rejected = true;
+          KJ_EXPECT(e.getDescription().contains(expected));
+        } else {
+          kj::throwFatalException(kj::mv(e));
+        }
+      });
+    });
+    KJ_EXPECT(rejected == (expectedError != kj::none));
+    return kj::mv(*state);
+  };
+
+  {
+    auto result = runWrite(
+        [](jsg::Lock& js) { return jsg::JsValue(jsg::JsArrayBuffer::create(js, "ab-data"_kjb)); });
+    KJ_EXPECT(result.observed.asPtr() == "ab-data"_kjb);
+  }
+  {
+    auto result = runWrite([](jsg::Lock& js) {
+      auto ab = jsg::JsArrayBuffer::create(js, "ab-data"_kjb);
+      return jsg::JsValue(ab.newUint8View(3, 4));
+    });
+    KJ_EXPECT(result.observed.asPtr() == "data"_kjb);
+  }
+  {
+    auto result =
+        runWrite([](jsg::Lock& js) { return jsg::JsValue(jsg::JsUint8Array::create(js, 0)); });
+    KJ_EXPECT(result.callCount == 1);
+    KJ_EXPECT(result.observed.size() == 0);
+  }
+  {
+    auto result = runWrite([](jsg::Lock& js) { return jsg::JsValue(js.str("nope"_kj)); },
+        "ArrayBuffer or ArrayBufferView"_kj);
+    KJ_EXPECT(result.callCount == 0);
+  }
+  {
+    auto result = runWrite(
+        [](jsg::Lock& js) { return jsg::JsValue(js.obj()); }, "ArrayBuffer or ArrayBufferView"_kj);
+    KJ_EXPECT(result.callCount == 0);
+  }
 }
 
 // The output-gate write test body, run against both stream backends: with useTsStreams
@@ -379,6 +437,71 @@ KJ_TEST("Proxy-Status error types map to errno names") {
   KJ_EXPECT(KJ_ASSERT_NONNULL(connectErrnoName(headers)) == "ECONNREFUSED");
   kj::HttpHeaders none(table);
   KJ_EXPECT(connectErrnoName(none) == kj::none);
+}
+
+// A connection whose every write fails with `description`, and whose reads never complete.
+class FailingWriteStream final: public kj::AsyncIoStream {
+ public:
+  explicit FailingWriteStream(kj::StringPtr description): description(description) {}
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    return kj::NEVER_DONE;
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::byte> buffer) override {
+    return KJ_EXCEPTION(DISCONNECTED, description);
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>> pieces) override {
+    return KJ_EXCEPTION(DISCONNECTED, description);
+  }
+  kj::Promise<void> whenWriteDisconnected() override {
+    return kj::NEVER_DONE;
+  }
+  void shutdownWrite() override {}
+  void abortRead() override {}
+
+ private:
+  kj::StringPtr description;
+};
+
+struct StreamErrnos {
+  kj::Maybe<kj::StringPtr> read;
+  kj::Maybe<kj::StringPtr> write;
+};
+
+// The errnos a Socket reports once one write to its connection has failed with `description`.
+StreamErrnos errnosAfterFailedWrite(kj::StringPtr description) {
+  TestFixture fixture;
+  StreamErrnos result;
+  fixture.runInIoContext(kj::Function<kj::Promise<void>(const TestFixture::Environment&)>(
+      [&](const TestFixture::Environment& env) -> kj::Promise<void> {
+    auto socket = setupSocket(env.js, kj::heap<FailingWriteStream>(description), kj::none, kj::none,
+        kj::none, kj::heap<kj::TlsStarterCallback>(), SecureTransportKind::OFF, kj::none,
+        false /* isDefaultFetchPort */, kj::none);
+    // The connection is already open, as for an inbound socket, so writes go out at once.
+    socket->handleProxyStatus(env.js, kj::Promise<kj::Maybe<kj::Exception>>(kj::none));
+    socket->trackOpenedState(env.js);
+
+    auto written = socket->getWritable(env.js).writeForTest(
+        env.js, jsg::JsUint8Array::create(env.js, "hi"_kjb));
+    bool failed = co_await env.context.awaitJs(env.js, kj::mv(written)).then([]() {
+      return false;
+    }, [](kj::Exception&&) { return true; });
+    KJ_EXPECT(failed, "the write must fail");
+    result = {.read = socket->getReadErrno(), .write = socket->getWriteErrno()};
+  }));
+  return result;
+}
+
+KJ_TEST("a failed write records its errno name") {
+  auto errnos = errnosAfterFailedWrite("write(): Broken pipe"_kj);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(errnos.write) == "EPIPE"_kj);
+  KJ_EXPECT(errnos.read == kj::none);
+}
+
+KJ_TEST("a failed write with an unrecognized cause records no errno name") {
+  auto errnos = errnosAfterFailedWrite("the peer went away"_kj);
+  KJ_EXPECT(errnos.write == kj::none);
+  KJ_EXPECT(errnos.read == kj::none);
 }
 
 }  // namespace

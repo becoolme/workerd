@@ -3,12 +3,16 @@ load("//:build/wd_test.bzl", "wd_test")
 # The piping suite runs the same test modules under two configs:
 # piping-cpp against the C++ implementation, piping-ts against the
 # TypeScript implementation.
+#
+# The C++ cells' @all-autogates variants leave out the ts-web-streams
+# autogate, which would swap in the TypeScript implementation.
 
 piping_suite_srcs = glob(["*.js"]) + ["piping-modules.capnp"]
 
 wd_test(
     size = "large",
     src = "piping-cpp.wd-test",
+    all_autogates_variant_excludes = ["ts-web-streams"],
     data = piping_suite_srcs,
 )
 
@@ -24,15 +28,34 @@ wd_test(
 wd_test(
     size = "large",
     src = "piping-cpp-pedantic.wd-test",
+    all_autogates_variant_excludes = ["ts-web-streams"],
     data = piping_suite_srcs,
 )
 
-# Legacy (pre-flag) regression guard, C++ implementation only. The
-# @all-compat-flags variant is disabled: at the 2999-12-31 date the
-# flags this cell deliberately omits would all turn on.
+# Legacy (pre-flag) regression guards, one per implementation. The
+# @all-compat-flags variants are disabled: at the 2999-12-31 date the
+# flags these cells deliberately omit would all turn on.
 wd_test(
     size = "large",
     src = "piping-cpp-legacy.wd-test",
+    all_autogates_variant_excludes = ["ts-web-streams"],
+    data = piping_suite_srcs,
+    generate_all_compat_flags_variant = False,
+)
+
+wd_test(
+    size = "large",
+    src = "piping-ts-legacy.wd-test",
+    data = piping_suite_srcs,
+    generate_all_compat_flags_variant = False,
+)
+
+# The main C++ cell's flags but pipe_to_backward_propagation. As above,
+# the @all-compat-flags variant would turn it on.
+wd_test(
+    size = "large",
+    src = "piping-cpp-legacy-backward.wd-test",
+    all_autogates_variant_excludes = ["ts-web-streams"],
     data = piping_suite_srcs,
     generate_all_compat_flags_variant = False,
 )

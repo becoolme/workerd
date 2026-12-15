@@ -56,7 +56,7 @@ Run it with npm or Docker:
 ```sh
 npx workerd serve ./app/wrangler.json
 # or:
-docker run -p 8787:8080 -v ./app:/app cloudflare/workerd
+docker run -p 8787:8787 -v ./app:/app cloudflare/workerd
 ```
 
 Call the object twice:
@@ -69,10 +69,25 @@ curl http://localhost:8787/alice
 ```
 
 `"no_bundle": true` skips esbuild; without it, `workerd` bundles `main` with
-esbuild as Wrangler does. State persists in `.wrangler/state/workerd/` (or
-`--data-dir`). Pass `--watch` to reload on edits, `-s http=*:8080` to change
-the listen address, or `npx workerd --help` for all commands (`serve`, `test`,
-`bench`, `compile`, and experimental [`repl`](docs/repl.md)).
+esbuild as Wrangler does. Bundling a `.wasm` imported with `import source`, as
+worker-build's output does, needs esbuild 0.25 or later. State persists in
+`.cloudflare/state/workerd/v1/` (or `--data-dir`); keep `.cloudflare/` out of
+git. `serve` refuses a project that still has `.wrangler/state/workerd/`, where
+workerd kept state before, and says how to move it. Pass `--watch` to reload on
+edits, `-s http=*:8080` to change the listen address, or `npx workerd --help`
+for all commands (`serve`, `test`, `bench`, `compile`, and experimental
+[`repl`](docs/repl.md)). With `--inspector-addr`, a `.wasm` module's relative
+source map URL is made absolute, resolved against the `.wasm` file's location,
+so DevTools finds the map. Only a `sourceMappingURL` section after the code
+section is rewritten, since code offsets must not move.
+
+`workerd serve` also reads the build output that `cf build` and the Cloudflare
+Vite plugin write: in a project with `.cloudflare/output/v1/`, `workerd serve .`
+serves its `workers/default/`. To run a built Worker in an image, copy
+`.cloudflare/output/` into the image's project directory; it needs no source or
+`node_modules`.
+Restart `workerd` after each `cf build`: `--watch` does not follow a rebuild
+yet, and may stop or fall back to `wrangler.json` while the output is rewritten.
 
 ## What is a Durable Object?
 
@@ -98,10 +113,10 @@ device).
 ## Clustering (experimental)
 
 Point several `workerd` processes at one object store bucket (`s3://`, such as
-Cloudflare R2, or `gs://`) to form a cluster. Each Durable Object has one owner
-at a time, any instance forwards requests to the owner, and when an owner stops
-or loses its lease, another instance picks its objects up from the bucket—no
-leader election or external consensus service.
+Cloudflare R2, `gs://` or `az://`) to form a cluster. Each Durable Object has
+one leader at a time, any instance forwards requests to the leader, and when a
+leader stops or loses its lease, another instance picks its objects up from the
+bucket—no external consensus service.
 
 Start each instance with the same 32-byte key (`openssl rand -hex 32`), bucket,
 and that machine's private address:
@@ -137,8 +152,8 @@ Kubernetes manifest and `workerd serve --help` for all cluster options.
 | Workers | Stateless request handlers | Supported |
 | Durable Objects | Single-threaded actors with SQLite storage | Supported |
 | Facets | Child objects inside a Durable Object | Supported |
-| KV | Key-value store (single-instance only) | Experimental |
-| Queues | Message queue (single-instance only) | Experimental |
+| KV | Key-value store | Experimental |
+| Queues | Message queue | Experimental |
 | D1 | SQL database | Experimental |
 | R2 | Object storage | Experimental |
 | Workflows | Durable multi-step execution | Experimental |

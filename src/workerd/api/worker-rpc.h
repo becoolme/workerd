@@ -172,15 +172,25 @@ class RpcSerializerExternalHandler final: public jsg::Serializer::ExternalHandle
   Replayability replayability = Replayability::REPLAYABLE;
 };
 
-// Owns one serialized call independently of any destination request and can copy it into attempts.
-// `message` holds the method path, operation, and external metadata; the V8-serialized argument
-// bytes are kept separately so the buffer released by the serializer is never copied into the
-// metadata message.
+enum class JsRpcOperation {
+  CALL,
+  GET_PROPERTY,
+};
+
+// Owns the serialized arguments independently of any destination request. Only calls with
+// externals need a Cap'n Proto message. The caller supplies the same method path it uses for
+// tracing each attempt; no views into the JS property chain are kept in the plan.
 class JsRpcCallPlan {
  public:
   static constexpr uint METADATA_SEGMENT_WORDS = 64;
 
-  JsRpcCallPlan(kj::Own<capnp::MallocMessageBuilder> message,
+  struct Target {
+    kj::Maybe<const kj::String&> name;
+    kj::ArrayPtr<const kj::StringPtr> path;
+    JsRpcOperation operation;
+  };
+
+  JsRpcCallPlan(kj::Maybe<kj::Own<capnp::MallocMessageBuilder>> externals,
       kj::Array<const byte> serializedData,
       size_t serializedDataCapacity,
       RpcSerializerExternalHandler::Replayability serializerReplayability);
@@ -193,21 +203,20 @@ class JsRpcCallPlan {
 
   size_t getReplayReservationBytes() {
     size_t result = serializedDataCapacity;
-    for (const auto& segment: message->getSegmentsForOutput()) {
-      result += kj::max(segment.size(), static_cast<size_t>(METADATA_SEGMENT_WORDS)) *
-          sizeof(capnp::word);
+    KJ_IF_SOME(message, externals) {
+      for (const auto& segment: message->getSegmentsForOutput()) {
+        result += kj::max(segment.size(), static_cast<size_t>(METADATA_SEGMENT_WORDS)) *
+            sizeof(capnp::word);
+      }
     }
     return result;
   }
 
-  void copyTo(rpc::JsRpcTarget::CallParams::Builder builder);
+  kj::Maybe<capnp::MessageSize> requestSizeHint(Target target) const;
+  void copyTo(rpc::JsRpcTarget::CallParams::Builder builder, Target target);
 
  private:
-  rpc::JsRpcTarget::CallParams::Reader getParams() {
-    return message->getRoot<rpc::JsRpcTarget::CallParams>().asReader();
-  }
-
-  kj::Own<capnp::MallocMessageBuilder> message;
+  kj::Maybe<kj::Own<capnp::MallocMessageBuilder>> externals;
   kj::Array<const byte> serializedData;
   size_t serializedDataCapacity;
   bool replayable;
@@ -302,8 +311,9 @@ class JsRpcTarget: public jsg::Object {
   JSG_ONEWAY_SERIALIZABLE(rpc::SerializationTag::JS_RPC_STUB);
 };
 
-// Common superclass of JsRpcStub and Fetcher, the two types that may serve as the basis for
-// RPC calls.
+// Common superclass of the types that may serve as the basis for RPC calls: JsRpcStub,
+// JsRpcPromise, JsRpcProperty, and ServiceStubRpcProvider, the parent of a service stub's RPC
+// methods.
 //
 // This class is NOT part of the JavaScript class hierarchy (it has no JSG_RESOURCE_TYPE block),
 // it's only a C++ class used to abstract how to get a capnp client out of the object.
@@ -312,12 +322,12 @@ class JsRpcClientProvider: public jsg::Object {
   // Result of resolving a stub for one call's worth of dispatch.
   struct ClientForOneCall {
     rpc::JsRpcTarget::Client client;
-    // Spans to parent the per-call jsRpcCall under. Root Fetchers use the newly-opened
+    // Spans to parent the per-call jsRpcCall under. Root service stubs use the newly-opened
     // jsRpcSession as the parent; follow-up calls on returned stubs/promises use the call that
     // produced them.
     kj::Maybe<TraceContextParent> callSpanParents;
 
-    // The per-call span may be opened while resolving a root Fetcher so its user span can be
+    // The per-call span may be opened while resolving a root service stub so its user span can be
     // propagated as the callee invocation's parent before the session client is constructed.
     kj::Maybe<TraceContext> callSpan;
 
@@ -548,6 +558,10 @@ class JsRpcProperty: public JsRpcClientProvider {
   // Call the property as a method.
   jsg::Ref<JsRpcPromise> call(const v8::FunctionCallbackInfo<v8::Value>& args);
 
+  // Call the property as a method with `args`, from C++ rather than JavaScript. An empty `args`
+  // is still a call, with no arguments.
+  jsg::Ref<JsRpcPromise> callInternal(jsg::Lock& js, kj::ArrayPtr<v8::Local<v8::Value>> args);
+
   // Treat the property as a promise to obtain the value.
   //
   // Note that we intentionally return jsg::JsValue rather than jsg::JsPromise because we actually
@@ -759,20 +773,15 @@ kj::Exception disconnectRetryClaimRejection(kj::Exception e);
 
 // `jsRpcSession` returns a capability that provides the client a way to call remote methods
 // over RPC. We drain the IncomingRequest after the capability is used to run the relevant JS.
-class JsRpcSessionCustomEvent final: public WorkerInterface::CustomEvent {
+class JsRpcSessionCustomEvent final: public WorkerInterface::CustomEvent, public kj::Refcounted {
  public:
-  JsRpcSessionCustomEvent(uint16_t typeId,
-      kj::Maybe<kj::String> wrapperModule = kj::none,
-      kj::PromiseFulfillerPair<rpc::JsRpcTarget::Client> paf =
-          kj::newPromiseAndFulfiller<rpc::JsRpcTarget::Client>())
-      : capFulfiller(kj::mv(paf.fulfiller)),
-        clientCap(kj::mv(paf.promise)),
-        typeId(typeId),
+  JsRpcSessionCustomEvent(uint16_t typeId, kj::Maybe<kj::String> wrapperModule = kj::none)
+      : typeId(typeId),
         wrapperModule(kj::mv(wrapperModule)) {}
 
   ~JsRpcSessionCustomEvent() noexcept(false) {
-    if (capFulfiller->isWaiting()) {
-      capFulfiller->reject(
+    KJ_IF_SOME(fulfiller, capFulfiller) {
+      fulfiller->reject(
           KJ_EXCEPTION(DISCONNECTED, "JsRpcSessionCustomEvent was destroyed before completion"));
     }
   }
@@ -793,7 +802,11 @@ class JsRpcSessionCustomEvent final: public WorkerInterface::CustomEvent {
   using JsRpcSessionContext = capnp::CallContext<rpc::EventDispatcher::JsRpcSessionParams,
       rpc::EventDispatcher::JsRpcSessionResults>;
 
-  // Common implemnetation of EventDispatcher::jsRpcSession().
+  // Holds either the `WorkerInterface` itself or the `ClientHook` of a parent capability server
+  // that owns it.
+  using OwnWorker = kj::OneOf<kj::Own<WorkerInterface>, kj::Rc<capnp::ClientHook>>;
+
+  // Common implementation of EventDispatcher::jsRpcSession().
   static kj::Promise<void> receiveRpc(JsRpcSessionContext context,
       kj::Own<WorkerInterface> worker,
       kj::Maybe<kj::String> wrapperModule = kj::none) {
@@ -801,10 +814,11 @@ class JsRpcSessionCustomEvent final: public WorkerInterface::CustomEvent {
     return receiveRpc(context, ref, kj::mv(worker), kj::mv(wrapperModule));
   }
 
-  // Sometimes callers need to pass an `Own<void>` owning some parent object of `worker`.
+  // Variant for callers whose `worker` is owned by a capability server (e.g. a multi-use
+  // EventDispatcher), keeping `ownWorker` alive until the session completes.
   static kj::Promise<void> receiveRpc(JsRpcSessionContext context,
       WorkerInterface& worker,
-      kj::Own<void> ownWorker,
+      OwnWorker ownWorker,
       kj::Maybe<kj::String> wrapperModule = kj::none);
 
   uint16_t getType() override {
@@ -815,10 +829,29 @@ class JsRpcSessionCustomEvent final: public WorkerInterface::CustomEvent {
     return tracing::JsRpcEventInfo(nullptr);
   }
 
+  // Returns the session's top-level capability. Can only be called once.
+  //
+  // Keep a reference to the event and call this after passing the event to `customEvent()`.
+  //
+  // If the session was set up before `customEvent()` returned, this returns the capability
+  // itself, so a call made on it right away is sent before anything the caller sends afterwards.
+  // That is the case when the event is sent to an RPC peer, and when it is delivered to a Worker
+  // in the same process with nothing in between that defers it. So the first call of nearly every
+  // session is made a few turns of the event loop earlier than through a promise capability.
+  //
+  // Otherwise this returns a promise capability. That one holds calls until the session is set
+  // up, and then takes a few turns of the event loop to pass them on.
   rpc::JsRpcTarget::Client getCap() {
-    auto result = kj::mv(KJ_ASSERT_NONNULL(clientCap, "can only call getCap() once"));
-    clientCap = kj::none;
-    return result;
+    KJ_ASSERT(!capTaken, "can only call getCap() once");
+    capTaken = true;
+    KJ_IF_SOME(cap, untakenCap) {
+      auto result = kj::mv(cap);
+      untakenCap = kj::none;
+      return result;
+    }
+    auto paf = kj::newPromiseAndFulfiller<rpc::JsRpcTarget::Client>();
+    capFulfiller = kj::mv(paf.fulfiller);
+    return kj::mv(paf.promise);
   }
 
   kj::Promise<Result> notSupported() override {
@@ -826,7 +859,11 @@ class JsRpcSessionCustomEvent final: public WorkerInterface::CustomEvent {
   }
 
   void failed(const kj::Exception& e) override {
-    capFulfiller->reject(disconnectRetryClaimRejection(e.clone()));
+    KJ_IF_SOME(fulfiller, capFulfiller) {
+      fulfiller->reject(disconnectRetryClaimRejection(e.clone()));
+    } else if (!capTaken && untakenCap == kj::none) {
+      untakenCap = rpc::JsRpcTarget::Client(disconnectRetryClaimRejection(e.clone()));
+    }
   }
 
   // Event ID for jsRpcSession.
@@ -837,11 +874,25 @@ class JsRpcSessionCustomEvent final: public WorkerInterface::CustomEvent {
   static constexpr uint16_t WORKER_RPC_EVENT_TYPE = 9;
 
  private:
-  kj::Own<kj::PromiseFulfiller<workerd::rpc::JsRpcTarget::Client>> capFulfiller;
+  // Provides the session's capability to `getCap()`, once the session is set up. Has no effect
+  // on an event that has failed.
+  void setCap(rpc::JsRpcTarget::Client cap) {
+    KJ_IF_SOME(fulfiller, capFulfiller) {
+      fulfiller->fulfill(kj::mv(cap));
+    } else if (!capTaken && untakenCap == kj::none) {
+      untakenCap = kj::mv(cap);
+    }
+  }
 
   // We need to set the client/server capability on the event itself to get around CustomEvent's
-  // limited return type.
-  kj::Maybe<rpc::JsRpcTarget::Client> clientCap;
+  // limited return type. `untakenCap` is what `getCap()` will return, until it is called: the
+  // session's capability once it is known, or a broken one if the event failed. `capFulfiller`
+  // settles the promise capability that `getCap()` makes when the session's capability is not
+  // known yet.
+  kj::Maybe<rpc::JsRpcTarget::Client> untakenCap;
+  kj::Maybe<kj::Own<kj::PromiseFulfiller<rpc::JsRpcTarget::Client>>> capFulfiller;
+  bool capTaken = false;
+
   uint16_t typeId;
 
   kj::Maybe<kj::String> wrapperModule;

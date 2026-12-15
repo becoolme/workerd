@@ -5,7 +5,17 @@ http = use_extension("@//:build/exts/http.bzl", "http")
 git_repository = use_repo_rule("@bazel_tools//tools/build_defs/repo:git.bzl", "git_repository")
 
 # ada-url
-bazel_dep(name = "ada-url", version = "4.0.0.bcr.1")
+bazel_dep(name = "ada-url")
+archive_override(
+    module_name = "ada-url",
+    build_file = "//:build/BUILD.ada-url",
+    remote_file_integrity = {"MODULE.bazel": "sha256-dYHxb5k8VTA9klzm7pSKfP0nWPsK72HUfbOzS4gD0rc="},
+    remote_file_urls = {"MODULE.bazel": ["https://raw.githubusercontent.com/bazelbuild/bazel-central-registry/refs/heads/main/modules/ada-url/4.1.0/MODULE.bazel"]},
+    sha256 = "d87de673260243306f2a20d3a761de7cca8119b9491ac6b4ccdb3c88d731ef5c",
+    strip_prefix = "",
+    type = "zip",
+    url = "https://github.com/ada-url/ada/releases/download/v4.1.1/singleheader.zip",
+)
 
 # boringssl
 bazel_dep(name = "boringssl", repo_name = "ssl")
@@ -27,10 +37,10 @@ bazel_dep(name = "brotli", version = "1.2.1")
 # capnp-cpp
 http.archive(
     name = "capnp-cpp",
-    sha256 = "2921b46d987379dea322c0c5e1ddb0bdfa4d2868e9333aaa3c122e292e4c1952",
-    strip_prefix = "capnproto-capnproto-c5f033d/c++",
+    sha256 = "fa70b3329d2f4e23a9bafd8192bdd5e06791c327442cfc9704c15741974159aa",
+    strip_prefix = "capnproto-capnproto-347417e/c++",
     type = "tgz",
-    url = "https://github.com/capnproto/capnproto/tarball/c5f033db867be7849654b1171c625dc84937377a",
+    url = "https://github.com/capnproto/capnproto/tarball/347417ebd47adfc83e49af7d2c811787f5846caf",
 )
 use_repo(http, "capnp-cpp")
 
@@ -38,7 +48,7 @@ use_repo(http, "capnp-cpp")
 git_repository(
     name = "com_googlesource_chromium_icu",
     build_file = "@v8//:bazel/BUILD.icu",
-    commit = "b09986242cfb165b9111ade98be6b042ef973b86",
+    commit = "d3c612f4414600bd06a68db89944df130b5bc248",
     patch_cmds = [
         "find source -name BUILD.bazel | xargs rm",
     ],
@@ -64,10 +74,10 @@ bazel_dep(name = "fast_float")
 archive_override(
     module_name = "fast_float",
     build_file_content = "load(\"@rules_cc//cc:cc_library.bzl\", \"cc_library\")\ncc_library(name = 'fast_float', hdrs = glob(['include/fast_float/*.h']), visibility = ['//visibility:public'], include_prefix = 'third_party/fast_float/src')",
-    sha256 = "d64a4b24e582e28d5d8bd1d91cd048ab28a32f1719903267f225f975a043102b",
-    strip_prefix = "fastfloat-fast_float-42f2548",
+    sha256 = "90173492830325e3b4b524d713d4326ab837d0b40a217c1de0a3bfc6da2056d5",
+    strip_prefix = "fastfloat-fast_float-517e6b8",
     type = "tgz",
-    url = "https://github.com/fastfloat/fast_float/tarball/42f254836ee416ffcf2f4e6576260003ac33d48c",
+    url = "https://github.com/fastfloat/fast_float/tarball/517e6b8e008341fc4ebf80cc709d8b51610a888e",
 )
 
 # fp16
@@ -143,6 +153,13 @@ use_repo(http, "simdutf")
 
 # tcmalloc
 bazel_dep(name = "tcmalloc", version = "0.0.0-20260818-15db23d")
+single_version_override(
+    module_name = "tcmalloc",
+    patch_strip = 1,
+    patches = [
+        "//:patches/tcmalloc/0001-Use-40-address-bits-on-AArch64-Linux.patch",
+    ],
+)
 
 # zlib
 bazel_dep(name = "zlib")

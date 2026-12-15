@@ -7,11 +7,12 @@
 //
 // The TypeWrapper knows how to convert a variety of types between C++ and JavaScript.
 
-// NOLINTNEXTLINE(misc-include-cleaner)
-#include <workerd/jsg/dom-exception.h>
+#include <workerd/jsg/jsg.h>
+// jsg.h comes before the headers below: function.h starts by including it, and the end of jsg.h
+// includes headers, such as modules.h, that need what function.h defines. This comment keeps the
+// formatter from sorting it among them.
 #include <workerd/jsg/function.h>
 #include <workerd/jsg/iterator.h>
-#include <workerd/jsg/jsg.h>
 #include <workerd/jsg/jsvalue.h>
 #include <workerd/jsg/resource.h>
 #include <workerd/jsg/struct.h>
@@ -369,23 +370,19 @@ class TypeWrapperBase<Self, T, JsgKind::STRUCT>
 template <typename Self, template <typename> typename Extension>
 class TypeWrapperBase<Self, TypeWrapperExtension<Extension>, JsgKind::EXTENSION>
     : public Extension<Self> {
+  // Whether the extension's constructor takes the configuration. If not, it takes no arguments.
   template <typename MetaConfiguration>
-  static constexpr bool sfinae(decltype(Extension<Self>(kj::instance<MetaConfiguration&>()))*) {
-    return true;  // extension constructor takes configuration argument
-  }
-  template <typename MetaConfiguration>
-  static constexpr bool sfinae(...) {
-    return false;  // extension constructor does not take arguments
-  }
+  static constexpr bool EXTENSION_TAKES_CONFIGURATION =
+      requires(MetaConfiguration& config) { Extension<Self>(config); };
 
  public:
-  template <typename MetaConfiguration,
-      typename = kj::EnableIf<!sfinae<MetaConfiguration>(static_cast<Extension<Self>*>(nullptr))>>
+  template <typename MetaConfiguration>
+    requires(!EXTENSION_TAKES_CONFIGURATION<MetaConfiguration>)
   TypeWrapperBase(MetaConfiguration& config) {}
 
-  template <typename MetaConfiguration,
-      typename = kj::EnableIf<sfinae<MetaConfiguration>(static_cast<Extension<Self>*>(nullptr))>>
-  TypeWrapperBase(MetaConfiguration& config, bool = false): Extension<Self>(config) {}
+  template <typename MetaConfiguration>
+    requires EXTENSION_TAKES_CONFIGURATION<MetaConfiguration>
+  TypeWrapperBase(MetaConfiguration& config): Extension<Self>(config) {}
 
   void unwrap() = delete;  // extensions only implement tryUnwrap(), not unwrap()
 
@@ -1056,8 +1053,7 @@ class TypeWrapperOps<Self>::TypeHandlerImpl final: public TypeHandler<T> {
 // API types.
 #define JSG_DECLARE_ISOLATE_TYPE(Type, ...)                                                        \
   class Type##_TypeWrapper;                                                                        \
-  using Type##_TypeWrapperBase =                                                                   \
-      ::workerd::jsg::TypeWrapper<Type##_TypeWrapper, jsg::DOMException, ##__VA_ARGS__>;           \
+  using Type##_TypeWrapperBase = ::workerd::jsg::TypeWrapper<Type##_TypeWrapper, ##__VA_ARGS__>;   \
   class Type##_TypeWrapper final: public Type##_TypeWrapperBase {                                  \
    public:                                                                                         \
     [[maybe_unused]] static constexpr bool trackCallCounts = false;                                \
@@ -1087,8 +1083,7 @@ class TypeWrapperOps<Self>::TypeHandlerImpl final: public TypeHandler<T> {
 // translation units" in docs/jsg.md.
 #define JSG_DECLARE_SPLIT_ISOLATE_TYPE(Type, shards, ...)                                          \
   class Type##_TypeWrapper;                                                                        \
-  using Type##_TypeWrapperBase =                                                                   \
-      ::workerd::jsg::TypeWrapper<Type##_TypeWrapper, jsg::DOMException, ##__VA_ARGS__>;           \
+  using Type##_TypeWrapperBase = ::workerd::jsg::TypeWrapper<Type##_TypeWrapper, ##__VA_ARGS__>;   \
   class Type##_TypeWrapper final: public Type##_TypeWrapperBase {                                  \
    public:                                                                                         \
     [[maybe_unused]] static constexpr bool trackCallCounts = false;                                \
@@ -1121,8 +1116,7 @@ class TypeWrapperOps<Self>::TypeHandlerImpl final: public TypeHandler<T> {
 
 #define JSG_DECLARE_DEBUG_ISOLATE_TYPE(Type, ...)                                                  \
   class Type##_TypeWrapper;                                                                        \
-  using Type##_TypeWrapperBase =                                                                   \
-      ::workerd::jsg::TypeWrapper<Type##_TypeWrapper, jsg::DOMException, ##__VA_ARGS__>;           \
+  using Type##_TypeWrapperBase = ::workerd::jsg::TypeWrapper<Type##_TypeWrapper, ##__VA_ARGS__>;   \
   class Type##_TypeWrapper final: public Type##_TypeWrapperBase {                                  \
    public:                                                                                         \
     [[maybe_unused]] static constexpr bool trackCallCounts = true;                                 \

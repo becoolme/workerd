@@ -70,19 +70,6 @@ namespace workerd::jsg {
   KJ_FAIL_REQUIRE(kj::str(JSG_EXCEPTION(jsErrorType) ": ", ##__VA_ARGS__))
 // JSG_REQUIRE + KJ_FAIL_REQUIRE
 
-#define JSG_WARN_ONCE(msg, ...)                                                                    \
-  static bool logOnce KJ_UNUSED = ([&] {                                                           \
-    KJ_LOG(WARNING, msg, ##__VA_ARGS__);                                                           \
-    return true;                                                                                   \
-  })()
-
-// Conditionally log a warning, at most once. Useful for determining if code changes would break
-// any existing scripts.
-#define JSG_WARN_ONCE_IF(cond, msg, ...)                                                           \
-  if (cond) {                                                                                      \
-    JSG_WARN_ONCE(msg, ##__VA_ARGS__);                                                             \
-  }
-
 // These are passthrough functions to KJ. We expect the error string to be
 // surfaced to the application.
 
@@ -203,9 +190,9 @@ constexpr kj::Exception::DetailTypeId EXCEPTION_DURABLE_OBJECT_ABORT_NO_RETRY =
 
 // Set on an actor-call failure for an attempt that definitely did not enter user code. Such
 // failures are safe to retry if they are retryable (see isRetryable()); the caller decides whether
-// to reuse the logical call's token based on earlier attempts. Set by edgeworker's pre-delivery
-// routing and getActor failure paths, and by sandbox-side rejections before user code; read by the
-// caller-side actor-call classifier. The payload is a zero-length array (marker only).
+// to reuse the logical call's token based on earlier attempts. Set by an embedder's pre-delivery
+// routing failure paths and by rejections before user code; read by the caller-side actor-call
+// classifier. The payload is a zero-length array (marker only).
 constexpr kj::Exception::DetailTypeId REQUEST_NOT_DELIVERED_TO_ACTOR_DETAIL_ID =
     0x1a07d0b6559baea6ull;
 

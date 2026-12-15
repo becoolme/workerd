@@ -27,7 +27,7 @@ namespace workerd {
 namespace {
 
 kj::Own<kj::HttpClient> newClient(::rust::Box<RustWorkerInterface::Impl> impl) {
-  auto worker = kj::from<Rust>(kj::mv(impl));
+  auto worker = kj::mv(impl).as<Kj>();
   return kj::newHttpClient(*worker).attach(kj::mv(worker));
 }
 
@@ -103,7 +103,7 @@ KJ_TEST("ok worker customEvent answers with the event's notSupported()") {
     bool& notSupportedCalled;
   };
 
-  auto worker = kj::from<Rust>(new_ok_worker());
+  auto worker = new_ok_worker().as<Kj>();
   bool notSupportedCalled = false;
 
   auto result =
@@ -134,7 +134,7 @@ KJ_TEST("kill_switch worker prewarm") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
 
-  auto worker = kj::from<Rust>(new_kill_switch_worker());
+  auto worker = new_kill_switch_worker().as<Kj>();
 
   // Prewarm should succeed (default implementation)
   kj::StringPtr url = "/test";
@@ -147,7 +147,7 @@ KJ_TEST("kill_switch worker runScheduled") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
 
-  auto worker = kj::from<Rust>(new_kill_switch_worker());
+  auto worker = new_kill_switch_worker().as<Kj>();
 
   kj::Date scheduledTime = kj::UNIX_EPOCH + 1000 * kj::SECONDS;
   kj::StringPtr cron = "0 0 * * *";
@@ -162,7 +162,7 @@ KJ_TEST("kill_switch worker runAlarm") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
 
-  auto worker = kj::from<Rust>(new_kill_switch_worker());
+  auto worker = new_kill_switch_worker().as<Kj>();
 
   kj::Date scheduledTime = kj::UNIX_EPOCH + 2000 * kj::SECONDS;
   uint32_t retryCount = 3;
@@ -178,7 +178,7 @@ KJ_TEST("kill_switch worker customEvent") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
 
-  auto worker = kj::from<Rust>(new_kill_switch_worker());
+  auto worker = new_kill_switch_worker().as<Kj>();
 
   // Create a minimal custom event mock
   class TestCustomEvent: public workerd::WorkerInterface::CustomEvent {
@@ -225,7 +225,7 @@ KJ_TEST("kill_switch worker test") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
 
-  auto worker = kj::from<Rust>(new_kill_switch_worker());
+  auto worker = new_kill_switch_worker().as<Kj>();
 
   auto p = worker->test();
   bool result = p.wait(waitScope);
@@ -269,7 +269,7 @@ KJ_TEST("error worker runScheduled") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
 
-  auto worker = kj::from<Rust>(new_error_worker("Scheduled task failed"));
+  auto worker = new_error_worker("Scheduled task failed").as<Kj>();
 
   kj::Date scheduledTime = kj::UNIX_EPOCH + 1000 * kj::SECONDS;
   kj::StringPtr cron = "0 0 * * *";
@@ -291,7 +291,7 @@ KJ_TEST("error worker runAlarm") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
 
-  auto worker = kj::from<Rust>(new_error_worker("Alarm execution failed"));
+  auto worker = new_error_worker("Alarm execution failed").as<Kj>();
 
   kj::Date scheduledTime = kj::UNIX_EPOCH + 2000 * kj::SECONDS;
   uint32_t retryCount = 5;
@@ -313,7 +313,7 @@ KJ_TEST("error worker customEvent") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
 
-  auto worker = kj::from<Rust>(new_error_worker("Custom event error"));
+  auto worker = new_error_worker("Custom event error").as<Kj>();
 
   // Create a minimal custom event mock
   class TestCustomEvent: public workerd::WorkerInterface::CustomEvent {
@@ -370,7 +370,7 @@ KJ_TEST("error worker test") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
 
-  auto worker = kj::from<Rust>(new_error_worker("Test method failed"));
+  auto worker = new_error_worker("Test method failed").as<Kj>();
 
   KJ_ASSERT(!worker->test().wait(waitScope));
 }
@@ -392,12 +392,14 @@ class StubWorker final: public WorkerInterface {
   bool testCalled = false;
   bool connectCalled = false;
   kj::String connectHost;
+  kj::Maybe<kj::HttpMethod> requestMethod;
 
   kj::Promise<void> request(kj::HttpMethod method,
       kj::StringPtr url,
       const kj::HttpHeaders& headers,
       kj::AsyncInputStream& requestBody,
       Response& response) override {
+    requestMethod = method;
     auto body = response.send(200, "OK", headers, kj::str("STUB").size());
     return body->write("STUB"_kjb).attach(kj::mv(body));
   }
@@ -426,9 +428,18 @@ class StubWorker final: public WorkerInterface {
 
   kj::Promise<AlarmResult> runAlarm(kj::Date scheduledTime, uint32_t retryCount) override {
     runAlarmCalled = true;
+    KJ_IF_SOME(description, alarmError) {
+      return AlarmResult{.retry = true,
+        .retryCountsAgainstLimit = true,
+        .outcome = workerd::EventOutcome::EXCEPTION,
+        .errorDescription = kj::str(description)};
+    }
     return AlarmResult{
       .retry = true, .retryCountsAgainstLimit = false, .outcome = workerd::EventOutcome::OK};
   }
+
+  // The error description of a failed alarm run, if `runAlarm()` is to fail.
+  kj::Maybe<kj::StringPtr> alarmError;
 
   kj::Promise<kj::Maybe<kj::Date>> abandonAlarm(kj::Date scheduledTime) override {
     abandonAlarmCalled = true;
@@ -528,7 +539,7 @@ KJ_TEST("cxx_worker delegates non-HTTP events to the wrapped C++ worker") {
   auto stub = kj::heap<StubWorker>();
   auto& stubRef = *stub;
   // Wrap the C++ stub as a Rust worker::Interface, then re-expose it to C++.
-  auto worker = kj::from<Rust>(new_cxx_worker(kj::mv(stub)));
+  auto worker = new_cxx_worker(kj::mv(stub)).as<Kj>();
 
   worker->prewarm("/warm"_kj).wait(waitScope);
   KJ_ASSERT(stubRef.prewarmCalled);
@@ -553,6 +564,23 @@ KJ_TEST("cxx_worker delegates non-HTTP events to the wrapped C++ worker") {
 
   KJ_ASSERT(worker->test().wait(waitScope));
   KJ_ASSERT(stubRef.testCalled);
+}
+
+KJ_TEST("cxx_worker keeps an alarm's result whose error description is not UTF-8") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  // A handler that threw `new Error('a\uD800b')` reports its message's WTF-8 bytes.
+  auto stub = kj::heap<StubWorker>();
+  stub->alarmError = "a\xED\xA0\x80"
+                     "b"_kj;
+  auto worker = new_cxx_worker(kj::mv(stub)).as<Kj>();
+
+  auto alarm = worker->runAlarm(kj::UNIX_EPOCH, 0).wait(waitScope);
+  KJ_ASSERT(alarm.retry == true);
+  KJ_ASSERT(alarm.retryCountsAgainstLimit == true);
+  KJ_ASSERT(alarm.outcome == workerd::EventOutcome::EXCEPTION);
+  KJ_ASSERT(KJ_ASSERT_NONNULL(alarm.errorDescription) == "a\uFFFD\uFFFD\uFFFDb");
 }
 
 KJ_TEST("cxx_worker delegates customEvent (ownership transfer) to the wrapped C++ worker") {
@@ -590,7 +618,7 @@ KJ_TEST("cxx_worker delegates customEvent (ownership transfer) to the wrapped C+
 
   auto stub = kj::heap<StubWorker>();
   auto& stubRef = *stub;
-  auto worker = kj::from<Rust>(new_cxx_worker(kj::mv(stub)));
+  auto worker = new_cxx_worker(kj::mv(stub)).as<Kj>();
 
   auto result = worker->customEvent(kj::heap<TestCustomEvent>()).wait(waitScope);
   KJ_ASSERT(stubRef.customEventCalled);
@@ -605,7 +633,7 @@ KJ_TEST("cxx_worker delegates bench to the wrapped C++ worker") {
   auto& stubRef = *stub;
   // The call crosses the C++ wrapper of a Rust interface (RustWorkerInterface), then the Rust
   // wrapper of a C++ interface (CxxWorkerInterface), each encoding and decoding the messages.
-  auto worker = kj::from<Rust>(new_cxx_worker(kj::mv(stub)));
+  auto worker = new_cxx_worker(kj::mv(stub)).as<Kj>();
 
   BenchCall call;
   call.run(*worker).wait(waitScope);
@@ -646,7 +674,7 @@ KJ_TEST("cxx_worker passes on the wrapped C++ worker's bench failure") {
     }
   };
 
-  auto worker = kj::from<Rust>(new_cxx_worker(kj::heap<NoBenchWorker>()));
+  auto worker = new_cxx_worker(kj::heap<NoBenchWorker>()).as<Kj>();
   BenchCall call;
   auto exception = kj::runCatchingExceptions([&]() { call.run(*worker).wait(waitScope); });
   auto& e = KJ_ASSERT_NONNULL(exception);
@@ -666,6 +694,25 @@ KJ_TEST("cxx_worker delegates request to the wrapped C++ worker") {
       client->request(kj::HttpMethod::GET, "http://test/"_kj, headers).response.wait(waitScope);
   KJ_ASSERT(response.statusCode == 200);
   KJ_ASSERT(response.body->readAllText().wait(waitScope) == "STUB");
+}
+
+KJ_TEST("cxx_worker passes a method kj doesn't know by name to the wrapped C++ worker") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  auto stub = kj::heap<StubWorker>();
+  auto& stubRef = *stub;
+  // The method goes from C++ to Rust (RustWorkerInterface) and back (CxxWorkerInterface).
+  auto client = newClient(new_cxx_worker(kj::mv(stub)));
+  kj::HttpHeaderTable headerTable;
+  kj::HttpHeaders headers(headerTable);
+
+  auto method = KJ_ASSERT_NONNULL(kj::HttpMethod::tryParse("BLOCK"_kj));
+  auto response = client->request(method, "http://test/"_kj, headers).response.wait(waitScope);
+  KJ_ASSERT(response.statusCode == 200);
+  auto& received = KJ_ASSERT_NONNULL(stubRef.requestMethod);
+  KJ_EXPECT(received.known() == kj::HttpMethod::Known::OTHER, received);
+  KJ_EXPECT(received.name() == "BLOCK"_kj, received);
 }
 
 KJ_TEST("cxx_worker delegates connect to the wrapped C++ worker") {
@@ -834,7 +881,7 @@ KJ_TEST("cxx_worker hands back the wrapped C++ worker's exception whole") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
 
-  auto worker = kj::from<Rust>(new_cxx_worker(kj::heap<FailingWorker>()));
+  auto worker = new_cxx_worker(kj::heap<FailingWorker>()).as<Kj>();
   kj::HttpHeaderTable headerTable;
   kj::HttpHeaders headers(headerTable);
 
@@ -995,6 +1042,26 @@ KJ_TEST("promised interface rejects a customEvent with the exception its failed(
   KJ_EXPECT(e.getDescription() == "the event could not be told");
 }
 
+KJ_TEST("ok worker customEvent tells an event that throws from notSupported() why it failed") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+
+  // The event of a JS RPC session throws from notSupported() rather than answering. Nothing may
+  // be watching the promise that customEvent() returns, so the event has to be told as well.
+  auto worker = new_ok_worker().as<Kj>();
+  kj::Maybe<kj::Exception> told;
+
+  auto exception = kj::runCatchingExceptions([&]() {
+    worker->customEvent(kj::heap<RecordingEvent>([&](const kj::Exception& e) {
+      told = e.clone();
+    })).wait(waitScope);
+  });
+
+  auto& e = KJ_ASSERT_NONNULL(exception);
+  KJ_EXPECT(e.getType() == kj::Exception::Type::UNIMPLEMENTED);
+  KJ_EXPECT(KJ_ASSERT_NONNULL(told).getDescription() == e.getDescription());
+}
+
 KJ_TEST("promised interface delegates abandonAlarm before and after its target starts") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
@@ -1053,7 +1120,7 @@ KJ_TEST("a Rust interface's default bench fails as unimplemented") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
 
-  auto worker = kj::from<Rust>(new_ok_worker());
+  auto worker = new_ok_worker().as<Kj>();
   BenchCall call;
   auto exception = kj::runCatchingExceptions([&]() { call.run(*worker).wait(waitScope); });
   auto& e = KJ_ASSERT_NONNULL(exception);
@@ -1068,7 +1135,7 @@ KJ_TEST("a Rust interface's default abandonAlarm reports no stored alarm") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
 
-  auto worker = kj::from<Rust>(new_ok_worker());
+  auto worker = new_ok_worker().as<Kj>();
   KJ_ASSERT(worker->abandonAlarm(kj::UNIX_EPOCH).wait(waitScope) == kj::none);
 }
 
@@ -1123,7 +1190,7 @@ KJ_TEST("failure worker fails every event with the whole exception, every time")
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
 
-  auto worker = kj::from<Rust>(new_failure_worker(tracedFailure()));
+  auto worker = new_failure_worker(tracedFailure()).as<Kj>();
   for (int attempt = 0; attempt < 2; attempt++) {
     for (auto& event: failingEvents()) {
       expectTracedFailure(
@@ -1140,7 +1207,7 @@ KJ_TEST("failure worker rejects a customEvent with the exception its failed() th
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);
 
-  auto worker = kj::from<Rust>(new_failure_worker(tracedFailure()));
+  auto worker = new_failure_worker(tracedFailure()).as<Kj>();
   auto exception = kj::runCatchingExceptions([&]() {
     worker
         ->customEvent(kj::heap<RecordingEvent>([](const kj::Exception&) {
@@ -1150,10 +1217,7 @@ KJ_TEST("failure worker rejects a customEvent with the exception its failed() th
   KJ_EXPECT(KJ_ASSERT_NONNULL(exception).getDescription().contains("failed() threw"));
 }
 
-// Holds for both implementations of fromException(): the Rust worker when the
-// RUST_FAILURE_WORKER_INTERFACE autogate is enabled, as in the @all-autogates variant, and the C++
-// one otherwise. The C++ one gives its exception away at its first failure, so each event gets a
-// worker of its own.
+// fromException() makes the failure worker tested above, reached through the C++ entry point.
 KJ_TEST("WorkerInterface::fromException() fails each event with the whole exception") {
   kj::EventLoop loop;
   kj::WaitScope waitScope(loop);

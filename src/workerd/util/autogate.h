@@ -48,7 +48,13 @@ namespace workerd::util {
 //    config option in the test's config file.
 // 4. You can set the `WORKERD_ALL_AUTOGATES=1` environment variable to enable
 //    all gates for a test run.
-// 5. In a Rust test, `jsg_test::set_autogates(&["my-new-feature"])` configures exactly the
+// 5. `WORKERD_ALL_AUTOGATES_EXCEPT`, a comma-separated list of gate names
+//    without the `workerd-autogate-` prefix, leaves those gates off whenever
+//    all gates are enabled, by the variable above or by the `--all-autogates`
+//    flag. The test macros' `all_autogates_variant_excludes` sets it, so that
+//    a target's `@all-autogates` variant runs every other gate. An unknown
+//    name ends the process as it starts.
+// 6. In a Rust test, `jsg_test::set_autogates(&["my-new-feature"])` configures exactly the
 //    named gates for as long as the returned guard lives.
 //
 // Removing the gate after rollout:
@@ -96,6 +102,8 @@ namespace workerd::util {
      (src/per_isolate/urlpattern/) rather than the C++ classes in api/urlpattern.h and             \
      api/urlpattern-standard.h. */                                                                 \
   V(TS_URL_PATTERN)                                                                                \
+  /* Enables the TypeScript web streams implementation */                                          \
+  V(TS_WEB_STREAMS)                                                                                \
   /* Visits handles that would otherwise stay unvisited strong roots, so cycles through them can   \
      be collected; jsg::TracedOwn makes these visits safe when their owner moves. Today this       \
      covers the resolvers of a stream's pending reads, so a ReadableStream whose read never        \
@@ -103,29 +111,26 @@ namespace workerd::util {
      they stay strong roots and keep such a stream or cursor alive until its isolate is torn       \
      down, and jsg::TracedOwn behaves like kj::Own. */                                             \
   V(GC_COMPLETE_TRACING)                                                                           \
-  /* DOMException and QuotaExceededError are V8's, whose instances are native errors, rather       \
-     than the C++ DOMException class in jsg/dom-exception.h and no QuotaExceededError. V8's come   \
-     from patches/v8/2026-11-23-Implement-DOMException-and-QuotaExceededError.patch. */            \
-  V(V8_DOM_EXCEPTION)                                                                              \
-  /* The global structuredClone() is the TypeScript implementation from the per-isolate            \
-     bootstrap (src/per_isolate/structured-clone.ts), a WebIDL layer over the same native          \
-     serializer, rather than the C++ method in api/global-scope.h. */                              \
-  V(TS_STRUCTURED_CLONE)                                                                           \
-  /* When enabled, the per-isolate bootstrap replaces the JSG performance.now() and                \
-     performance.timeOrigin with the TypeScript ones in src/per_isolate/performance/. */           \
-  V(TS_PERFORMANCE_NOW)                                                                            \
+  /* The globals atob() and btoa() are the TypeScript functions from the per-isolate bootstrap     \
+     (src/per_isolate/atob-btoa.ts) rather than the C++ methods in api/global-scope.h. */          \
+  V(TS_ATOB_BTOA)                                                                                  \
+  /* The `navigator` global and its Navigator class are the TypeScript implementation from the     \
+     per-isolate bootstrap (src/per_isolate/navigator.ts) rather than the C++ class in             \
+     api/global-scope.h. */                                                                        \
+  V(TS_NAVIGATOR)                                                                                  \
+  /* The `Cloudflare` global is the TypeScript implementation from the per-isolate bootstrap       \
+     (src/per_isolate/cloudflare-global.ts) rather than the C++ class in api/global-scope.h. */    \
+  V(TS_CLOUDFLARE_GLOBAL)                                                                          \
   /* KILL SWITCH: unlike most autogates, enabling this one turns a feature OFF.                    \
      By default, each Durable Object instance can have at most 32768 non-hibernatable WebSockets   \
      open, whether accepted with accept() or opened with `new WebSocket(url)`; accepting or        \
      opening one more fails with an Error. Enabling this gate removes that limit, making them      \
      unlimited. It doesn't affect Hibernatable WebSockets, which have their own limit. */          \
   V(DURABLE_OBJECT_WEBSOCKET_LIMIT_KILLSWITCH)                                                     \
-  /* When enabled, memory cache bindings are the Rust MemoryCache                                  \
-     (src/workerd/api/memory-cache-api) instead of the C++ one (api/memory-cache.c++). */          \
+  /* When enabled, an embedder creates volatile cache bindings as the Rust MemoryCache             \
+     (src/workerd/api/memory-cache-api) instead of the C++ one (api/memory-cache.c++). workerd     \
+     itself doesn't check it: it always creates the Rust MemoryCache. */                           \
   V(RUST_MEMORY_CACHE)                                                                             \
-  /* When enabled, Analytics Engine bindings are the Rust AnalyticsEngine                         \
-     (src/workerd/api/analytics-engine-api) instead of the C++ one (api/analytics-engine.c++). */ \
-  V(RUST_ANALYTICS_ENGINE)                                                                         \
   /* KILL SWITCH: unlike most autogates, enabling this one turns a feature OFF.                    \
      By default a new isolate is created in V8's loading mode (v8::Isolate::SetIsLoading()),       \
      which defers full GCs for up to 7 seconds, and V8 is told that loading has ended the first    \
@@ -150,30 +155,42 @@ namespace workerd::util {
      rather than its newest request, which may have returned and be waiting only for background    \
      work. See IoContext::getIncomingRequestForIoChannels(). */                                    \
   V(IO_CHANNELS_FROM_RUNNING_REQUEST)                                                              \
-  /* WorkerInterface::fromException() makes the Rust worker in src/rust/worker/failure.rs          \
-     instead of the C++ ErrorWorkerInterface in io/worker-interface.c++. */                        \
-  V(RUST_FAILURE_WORKER_INTERFACE)                                                                 \
   /* Counts the bytes behind a Request or Response body built from in-memory data, such as a       \
      string or BufferSource, as the isolate's external memory, so that they prompt GCs and the     \
      isolate's memory limit applies to them. See JsReadableStream::Buffer. */                      \
   V(BODY_BUFFER_EXTERNAL_MEMORY)                                                                   \
-  /* Compatibility dates and flags are compiled by the Rust compiler (io/compat-date/) rather      \
-     than the C++ one (io/compatibility-date-legacy.c++). See io/compatibility-date.c++. */        \
-  V(RUST_COMPAT_DATE)                                                                              \
-  /* WorkerEntrypoint::runScheduled() hands the scheduled event to Rust (io/entrypoint), which     \
-     reports it to the tracer, delivers it, starts the handler in a waitUntil task and waits for   \
-     the request to finish, rather than doing all of that in C++. The handler is still started by  \
-     C++ ServiceWorkerGlobalScope::startScheduled(). */                                            \
-  V(RUST_ENTRYPOINT_SCHEDULED)                                                                     \
-  /* MIME types are parsed and serialized by the Rust crate in util/mimetype/ rather than the      \
-     C++ code in util/mimetype-legacy.c++. See util/mimetype.c++. */                               \
-  V(RUST_MIMETYPE)                                                                                 \
+  /* WorkerEntrypoint::runAlarmImpl() hands the alarm event to Rust (io/entrypoint), which       \
+     deduplicates it against the actor's other alarms, reports it to the tracer, delivers it,      \
+     runs the handler, waits for the actor's output gate and settles the alarms that wait for it,  \
+     rather than doing all of that in C++. The handler is still run by C++                         \
+     entrypoint::runAlarmHandler(). */                                                             \
+  V(RUST_ENTRYPOINT_ALARM)                                                                         \
   /* The `ctx` of a stateless entrypoint is the Rust ExecutionContext                              \
      (src/workerd/api/execution-context/) rather than the C++ class in api/global-scope.h. The     \
      C++ implementation is retained for rollback. The gate is read when a ctx is created, so       \
      toggling it at runtime can leave a non-class handler's reused ctx of one class while new      \
      ones are of the other. */                                                                     \
-  V(RUST_EXECUTION_CONTEXT)
+  V(RUST_EXECUTION_CONTEXT)                                                                        \
+  /* Expose the TypeScript TextEncoder (src/per_isolate/text-encoder.ts), which encodes in Rust    \
+     (src/rust/encoding/text_encoder.rs), instead of the C++ one (api/encoding.h). */              \
+  V(TS_TEXT_ENCODER)                                                                               \
+  /* Uses capnp-serde-json's decoded R2 responses for the binding result. Both decoders run        \
+     and compare their results in either gate state. api/r2-json.h lists what to remove once       \
+     the gate is on everywhere. */                                                                 \
+  V(R2_SERDE_JSON)                                                                                 \
+  /* Expose the TypeScript TextDecoder (src/per_isolate/text-decoder.ts), which decodes in Rust    \
+     (src/rust/encoding/text_decoder.rs), replacing the C++ TextDecoder class (api/encoding.h).    \
+     Legacy CJK decoding (when text_decoder_cjk_decoder is off) calls ICU directly from Rust.      \
+     TextDecoderStream (TypeScript streams), EventSource, and urlencoded parsing also use it;      \
+     only the legacy C++ TextDecoderStream keeps the C++ decoder. */                               \
+  V(TS_TEXT_DECODER)                                                                               \
+  /* The globals setTimeout(), clearTimeout(), setInterval(), clearInterval() and                  \
+     queueMicrotask(), and under nodejs_compat_v2 setImmediate() and clearImmediate(), are the     \
+     TypeScript functions from the per-isolate bootstrap (src/per_isolate/timers.ts) rather than   \
+     the C++ methods in api/global-scope.h. They schedule through those methods, so timer ids      \
+     stay unique across both, and setImmediate() returns the C++ Immediate, which node:timers'     \
+     clearImmediate() also accepts. */                                                             \
+  V(TS_TIMERS)
 // clang-format on
 // --------------------------------------------------------------------------------------
 
@@ -227,22 +244,32 @@ class Autogate {
 
   // Creates a global Autogate and seeds it with gates that are specified in the config.
   //
+  // Under WORKERD_ALL_AUTOGATES (unless `ignoreEnv`), the config's gates are enabled along with
+  // every gate initAllAutogates() would enable, other than those in `excludedFromAll`.
+  //
   // This function is not thread safe, it should be called exactly once close to the start of the
   // process before any threads are created.
   static void initAutogate(capnp::List<capnp::Text>::Reader autogates,
-      IgnoreAllAutogatesEnv ignoreEnv = IgnoreAllAutogatesEnv::NO);
+      IgnoreAllAutogatesEnv ignoreEnv = IgnoreAllAutogatesEnv::NO,
+      kj::ArrayPtr<const AutogateKey> excludedFromAll = nullptr);
+  // Same, for gates named outside a capnp message; each name is `workerd-autogate-<name>`.
+  static void initAutogate(kj::ArrayPtr<const kj::StringPtr> autogates,
+      IgnoreAllAutogatesEnv ignoreEnv = IgnoreAllAutogatesEnv::NO,
+      kj::ArrayPtr<const AutogateKey> excludedFromAll = nullptr);
 
   // Convenience method for bin-tests to invoke initAutogate() with an appropriate config.
   // Prefer the AutogateKey overload in hand-written tests for compile-time safety.
   static void initAutogateNamesForTest(std::initializer_list<kj::StringPtr> gateNames,
       IgnoreAllAutogatesEnv ignoreEnv = IgnoreAllAutogatesEnv::NO);
   static void initAutogateNamesForTest(kj::ArrayPtr<const kj::StringPtr> gateNames,
-      IgnoreAllAutogatesEnv ignoreEnv = IgnoreAllAutogatesEnv::NO);
+      IgnoreAllAutogatesEnv ignoreEnv = IgnoreAllAutogatesEnv::NO,
+      kj::ArrayPtr<const AutogateKey> excludedFromAll = nullptr);
 
   // Type-safe overload: takes enum values directly, avoiding silent typo bugs.
   static void initAutogateForTest(std::initializer_list<AutogateKey> keys);
 
-  // Initializes all autogates to true. Used for testing with the --all-autogates flag.
+  // Initializes all autogates to true, but those WORKERD_ALL_AUTOGATES_EXCEPT names. Used for
+  // testing with the --all-autogates flag.
   static void initAllAutogates();
 
   // Destroys an initialized global Autogate instance. Used only for testing.
@@ -252,7 +279,10 @@ class Autogate {
   bool gates[autogateToIndex(AutogateKey::NumOfKeys)] = {};
 
   Autogate() = default;
-  Autogate(capnp::List<capnp::Text>::Reader autogates);
+  Autogate(kj::ArrayPtr<const kj::StringPtr> autogates);
+
+  // Enables every gate the all-autogates test mode enables, other than those in `excluded`.
+  void enableAll(kj::ArrayPtr<const AutogateKey> excluded = nullptr);
 };
 
 // Retrieves the name of the gate.

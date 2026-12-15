@@ -69,7 +69,9 @@ pub fn current_progress() -> Option<Arc<AtomicU64>> {
 /// Spawns a future onto this thread's KJ-loop tokio runtime.
 ///
 /// The task runs whenever the KJ event loop sleeps (i.e. whenever C++ is blocked in
-/// `promise.wait(waitScope)` or pumping via `poll()`), driven by the port's [`LocalSet`].
+/// `promise.wait(waitScope)` or pumping via `poll()`), and every `BUSY_POLL_INTERVAL`
+/// (tokio-event-port.c++) or so between the turns of a loop that stays busy, driven by the
+/// port's [`LocalSet`].
 ///
 /// The future is spawned with [`LocalSet::spawn_local`], so it is pinned to this (the loop)
 /// thread and does **not** need to be `Send`: the per-thread `current_thread` runtime never
@@ -181,7 +183,8 @@ impl TokioPort {
             .enable_time()
             // The I/O driver dispatches readiness for tokio sockets (used by kj-rs-io's
             // tokio-backed KJ streams). It is only *driven* while this runtime is inside
-            // `block_on` (i.e. in `wait_*`/`poll`), which is exactly when the KJ loop sleeps.
+            // `block_on` (i.e. in `wait_*`/`poll`): when the KJ loop sleeps, and at its busy
+            // polls.
             .enable_io()
             .build()
             .expect("failed to build current_thread tokio runtime");
@@ -231,10 +234,10 @@ impl TokioPort {
     /// operation: repeated calls find nothing to do, but later spawn, wait, or poll operations are
     /// invalid. A call from another thread is a no-op and never touches that caller's `LocalSet`.
     ///
-    /// Tasks spawned with plain `tokio::spawn` onto the runtime are unaffected (they are
-    /// cancelled when the runtime drops); being `Send`, they cannot hold KJ objects
-    /// (`OwnPromiseNode` and friends are `!Send`), so their order relative to the loop does
-    /// not matter.
+    /// Tasks spawned with plain `tokio::spawn` onto the runtime are unaffected: they are
+    /// cancelled when the runtime drops, after the loop. Being `Send`, they can hold KJ objects
+    /// only in a `kj_rs::LoopChecked` or a `kj_rs::SendKjFuture`, which abort the process when
+    /// dropped then, so a task that holds one must be spawned with [`spawn`].
     pub fn cancel_spawned_tasks(&self) {
         if self.owner_thread != std::thread::current().id() {
             return;
@@ -299,6 +302,16 @@ impl TokioPort {
     }
 
     pub(crate) fn poll(&self) -> bool {
+        self.pump(POLL_YIELD_BUDGET)
+    }
+
+    /// `poll()` with a budget of one yield, which gives tokio's ready tasks and its drivers an
+    /// opportunity to run.
+    pub(crate) fn poll_once(&self) -> bool {
+        self.pump(1)
+    }
+
+    fn pump(&self, yields: u32) -> bool {
         // Bounded, non-blocking pump: each yield gives ready LocalSet and runtime work an
         // opportunity to run. Tokio does not guarantee exact scheduling order or driver-poll
         // counts here, so only the number of yield attempts is part of this implementation.
@@ -309,7 +322,7 @@ impl TokioPort {
         let local =
             current_local_set().expect("TokioPort is driving without a registered LocalSet");
         local.block_on(&self.runtime, async {
-            for _ in 0..POLL_YIELD_BUDGET {
+            for _ in 0..yields {
                 tokio::task::yield_now().await;
             }
         });
@@ -336,9 +349,11 @@ impl TokioPort {
     }
 
     /// Consumes the wake latch: returns `true` iff `wake()` was called since the last `true`
-    /// return from `wait_*`/`poll`.
-    fn take_wake_latch(&self) -> bool {
-        self.state.woken.swap(false, Ordering::SeqCst)
+    /// return from `wait_*`/`poll`/`take_wake_latch`.
+    pub(crate) fn take_wake_latch(&self) -> bool {
+        // The relaxed load keeps the common, unset case a plain read: this runs after every busy
+        // turn, and the swap is a locked read-modify-write of a line other threads write.
+        self.state.woken.load(Ordering::Relaxed) && self.state.woken.swap(false, Ordering::SeqCst)
     }
 }
 
@@ -366,7 +381,8 @@ impl Drop for TokioPort {
         // bare `TokioPort` (Rust unit tests) reaches here with its tasks still pending.
         self.cancel_spawned_tasks();
         // Dropping `self.runtime` cancels any tasks spawned via `tokio::spawn` (as opposed to the
-        // LocalSet); those are `Send` and so cannot hold KJ objects.
+        // LocalSet). Being `Send`, they hold KJ objects only in a `kj_rs::LoopChecked` or a
+        // `kj_rs::SendKjFuture`, which abort here; see `cancel_spawned_tasks`.
     }
 }
 

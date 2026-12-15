@@ -14,7 +14,7 @@ mod ffi;
 
 use channel_interop::Fetcher;
 use ffi::bridge;
-use io_context::IoContext;
+use io_context::IoContextRef;
 use jsg::MemberRegistry;
 use jsg::PropertyPlacement;
 use jsg::Resource;
@@ -37,6 +37,9 @@ pub struct ExecutionContext {
     props: v8::TracedGlobal<v8::Value>,
     /// `ctx.version`, if the request has version information.
     version: Option<v8::TracedGlobal<v8::Value>>,
+    /// `ctx.access`: the Cloudflare Access information of the request the `ctx` belongs to, which
+    /// C++ passes in when it creates the `ctx`.
+    access: Option<jsg_cpp::Ref<bridge::AccessContext>>,
 }
 
 impl ExecutionContext {
@@ -45,11 +48,13 @@ impl ExecutionContext {
         exports: v8::Local<'s, v8::Value>,
         props: v8::Local<'s, v8::Value>,
         version: Option<v8::Local<'s, v8::Value>>,
+        access: Option<jsg_cpp::Ref<bridge::AccessContext>>,
     ) -> Self {
         Self {
             exports: exports.to_traced_global(lock),
             props: props.to_traced_global(lock),
             version: version.map(|version| version.to_traced_global(lock)),
+            access,
         }
     }
 }
@@ -63,13 +68,13 @@ impl ExecutionContext {
         lock: &mut jsg::Lock<'s>,
         promise: v8::VoidPromise<'s>,
     ) -> jsg::Result<()> {
-        IoContext::current(lock)?.add_wait_until(lock, promise)
+        IoContextRef::current(lock)?.add_wait_until(lock, promise)
     }
 
     /// Has the request fail open.
     #[jsg_method]
     pub fn pass_through_on_exception(&self, lock: &mut jsg::Lock<'_>) -> jsg::Result<()> {
-        IoContext::current(lock)?.set_fail_open()
+        IoContextRef::current(lock)?.set_fail_open()
     }
 
     #[jsg_property(lazy_instance)]
@@ -93,8 +98,8 @@ impl ExecutionContext {
         ffi::restore_current_entrypoint(lock, params)
     }
 
-    /// The embedder's `CacheContext` for the current request, if it provides one, of either
-    /// implementation (`api::currentCacheContext()`).
+    /// The embedder's `CacheContext` for the current request, if it provides one
+    /// (`api::currentCacheContext()`).
     #[jsg_property(lazy_instance)]
     pub fn get_cache<'s>(&self, lock: &mut jsg::Lock<'s>) -> jsg::Result<v8::Local<'s, v8::Value>> {
         ffi::current_cache_context(lock)
@@ -108,13 +113,14 @@ impl ExecutionContext {
         }
     }
 
-    /// The Cloudflare Access information of the current request, if any.
+    /// The Cloudflare Access information of the request this `ctx` was created for, if any; see
+    /// C++ `ExecutionContext::getAccess()`.
     #[jsg_property(lazy_instance)]
     pub fn get_access(
         &self,
         lock: &mut jsg::Lock<'_>,
-    ) -> jsg::Result<Option<jsg_cpp::Ref<bridge::AccessContext>>> {
-        bridge::AccessContext::current(lock)
+    ) -> Option<jsg_cpp::Ref<bridge::AccessContext>> {
+        self.access.as_ref().map(|access| access.clone(lock))
     }
 
     /// Routes `<host>:<port>` to `fetcher` for the request's outgoing connections, and returns
@@ -146,7 +152,7 @@ impl ExecutionContext {
         lock: &mut jsg::Lock<'s>,
         reason: Option<v8::Local<'s, v8::Value>>,
     ) -> jsg::Result<()> {
-        Err(IoContext::current(lock)?.abort(lock, reason))
+        Err(IoContextRef::current(lock)?.abort(lock, reason))
     }
 }
 

@@ -5,7 +5,7 @@ implemented in workerd, derived from — and kept in lockstep with — the test
 suite in this directory. **The tests are the normative artifact.** Both the
 C++ implementation (`src/workerd/api/streams/readable.h`) and the
 TypeScript implementation (`src/per_isolate/webstreams/strategies.ts`,
-behind `typescript_implemented_streams`) are covered.
+behind the `TS_WEB_STREAMS` autogate) are covered.
 
 The WPT `streams/queuing-strategies.any.js` runs against both
 implementations; its 12 C++ expectedFailures in `src/wpt/streams-test.ts`
@@ -34,12 +34,13 @@ strategy bags.
 
 ## Compatibility flags
 
-The strategy classes consult no flags. The cpp cell pins
-`streams_enable_constructors` (the integration module builds standard
-streams), `workers_api_getters_setters_on_prototype`, and
-`set_tostring_tag`; generic unflagged placement/branding behaviors are
-guarded by the identity suite's legacy cell, so this suite carries no
-legacy cell. `strategies-cpp-pedantic.wd-test` runs the full module set
+The strategy classes consult no flags but `set_tostring_tag`. The cpp
+cell pins `streams_enable_constructors` (the integration module builds
+standard streams), `workers_api_getters_setters_on_prototype`, and
+`set_tostring_tag`, and the ts cell pins the two of those that the
+TypeScript implementation consults; generic unflagged placement/branding
+behaviors are guarded by the identity suite's legacy cell, so this suite
+carries no legacy cell. `strategies-cpp-pedantic.wd-test` runs the full module set
 with `pedantic_wpt` added, pinning the absence of pedantic effects.
 
 ## Assertion catalogue

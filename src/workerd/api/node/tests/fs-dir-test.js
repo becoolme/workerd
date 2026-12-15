@@ -12,9 +12,11 @@ import {
 
 import {
   existsSync,
+  statSync,
   writeFileSync,
   mkdirSync,
   mkdtempSync,
+  mkdtempDisposableSync,
   rmSync,
   rmdirSync,
   readdirSync,
@@ -32,6 +34,7 @@ strictEqual(typeof existsSync, 'function');
 strictEqual(typeof writeFileSync, 'function');
 strictEqual(typeof mkdirSync, 'function');
 strictEqual(typeof mkdtempSync, 'function');
+strictEqual(typeof mkdtempDisposableSync, 'function');
 strictEqual(typeof rmSync, 'function');
 strictEqual(typeof rmdirSync, 'function');
 strictEqual(typeof readdirSync, 'function');
@@ -44,6 +47,7 @@ strictEqual(typeof opendirSync, 'function');
 strictEqual(typeof opendir, 'function');
 strictEqual(typeof promises.mkdir, 'function');
 strictEqual(typeof promises.mkdtemp, 'function');
+strictEqual(typeof promises.mkdtempDisposable, 'function');
 strictEqual(typeof promises.rm, 'function');
 strictEqual(typeof promises.rmdir, 'function');
 strictEqual(typeof promises.readdir, 'function');
@@ -61,7 +65,7 @@ export const mkdirSyncTest = {
   test() {
     throws(() => mkdirSync(), kInvalidArgTypeError);
     throws(() => mkdirSync(123), kInvalidArgTypeError);
-    throws(() => mkdirSync('/tmp/testdir', 'hello'), kInvalidArgTypeError);
+    throws(() => mkdirSync('/tmp/testdir', 'hello'), kInvalidArgValueError);
     throws(
       () => mkdirSync('/tmp/testdir', { recursive: 123 }),
       kInvalidArgTypeError
@@ -104,7 +108,7 @@ export const mkdirAsyncCallbackTest = {
   async test() {
     throws(() => mkdir(), kInvalidArgTypeError);
     throws(() => mkdir(123), kInvalidArgTypeError);
-    throws(() => mkdir('/tmp/testdir', 'hello'), kInvalidArgTypeError);
+    throws(() => mkdir('/tmp/testdir', 'hello'), kInvalidArgValueError);
     throws(
       () => mkdir('/tmp/testdir', { recursive: 123 }),
       kInvalidArgTypeError
@@ -175,13 +179,46 @@ export const mkdirAsyncCallbackTest = {
   },
 };
 
+// Like Node.js, a mode passed in place of the options may be an octal
+// string, and is parsed the way chmod() parses it.
+export const mkdirStringModeTest = {
+  async test() {
+    strictEqual(mkdirSync('/tmp/sync', '755'), undefined);
+    ok(statSync('/tmp/sync').isDirectory());
+
+    // Node.js' test-fs-mkdir-mode-mask.js passes bits above 0o777.
+    mkdirSync('/tmp/sync-mask', '10644');
+    ok(existsSync('/tmp/sync-mask'));
+
+    await new Promise((resolve, reject) => {
+      mkdir('/tmp/callback', '755', (err) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+    ok(existsSync('/tmp/callback'));
+
+    strictEqual(await promises.mkdir('/tmp/promise', '755'), undefined);
+    ok(existsSync('/tmp/promise'));
+
+    // Strings that aren't octal, or are out of range, still throw.
+    throws(() => mkdirSync('/tmp/bad', '0o755'), kInvalidArgValueError);
+    throws(() => mkdirSync('/tmp/bad', '8'), kInvalidArgValueError);
+    throws(() => mkdirSync('/tmp/bad', ''), kInvalidArgValueError);
+    throws(() => mkdirSync('/tmp/bad', '77777777777'), {
+      code: 'ERR_OUT_OF_RANGE',
+    });
+    ok(!existsSync('/tmp/bad'));
+  },
+};
+
 export const mkdirAsyncPromiseTest = {
   async test() {
     await rejects(promises.mkdir(), kInvalidArgTypeError);
     await rejects(promises.mkdir(123), kInvalidArgTypeError);
     await rejects(
       promises.mkdir('/tmp/testdir', 'hello'),
-      kInvalidArgTypeError
+      kInvalidArgValueError
     );
     await rejects(
       promises.mkdir('/tmp/testdir', { recursive: 123 }),
@@ -231,6 +268,90 @@ export const mkdtempSyncTest = {
     ok(existsSync(ret1));
     ok(existsSync(ret2));
     throws(() => mkdtempSync('/bundle/testdir-'), kEPermError);
+  },
+};
+
+export const mkdtempDisposableSyncTest = {
+  test() {
+    throws(() => mkdtempDisposableSync(), kInvalidArgTypeError);
+    throws(() => mkdtempDisposableSync('/bundle/testdir-'), kEPermError);
+
+    const result = mkdtempDisposableSync('/tmp/disposable-');
+    deepStrictEqual(Object.keys(result), ['path', 'remove']);
+    strictEqual(Object.getPrototypeOf(result), Object.prototype);
+    match(result.path, /^\/tmp\/disposable-\d+$/);
+    ok(existsSync(result.path));
+
+    // remove() deletes the directory with everything in it.
+    mkdirSync(`${result.path}/sub`);
+    writeFileSync(`${result.path}/sub/file.txt`, 'hello');
+    strictEqual(result.remove(), undefined);
+    ok(!existsSync(result.path));
+    // A second removal does not throw.
+    result.remove();
+
+    let path;
+    {
+      using disposable = mkdtempDisposableSync('/tmp/disposable-');
+      path = disposable.path;
+      writeFileSync(`${path}/file.txt`, 'hello');
+      ok(existsSync(path));
+    }
+    ok(!existsSync(path));
+
+    const other = mkdtempDisposableSync('/tmp/disposable-');
+    other[Symbol.dispose]();
+    ok(!existsSync(other.path));
+    other[Symbol.dispose]();
+
+    // Removing a directory whose parent is already gone does not throw.
+    const base = mkdtempDisposableSync('/tmp/disposable-');
+    const child = mkdtempDisposableSync(`${base.path}/child-`);
+    base.remove();
+    ok(!existsSync(child.path));
+    child.remove();
+  },
+};
+
+export const mkdtempDisposableAsyncTest = {
+  async test() {
+    await rejects(promises.mkdtempDisposable(), kInvalidArgTypeError);
+    await rejects(promises.mkdtempDisposable('/bundle/testdir-'), kEPermError);
+
+    const result = await promises.mkdtempDisposable('/tmp/disposable-');
+    deepStrictEqual(Object.keys(result), ['path', 'remove']);
+    strictEqual(Object.getPrototypeOf(result).toString, undefined);
+    match(result.path, /^\/tmp\/disposable-\d+$/);
+    ok(existsSync(result.path));
+
+    mkdirSync(`${result.path}/sub`);
+    writeFileSync(`${result.path}/sub/file.txt`, 'hello');
+    const removed = result.remove();
+    ok(removed instanceof Promise);
+    strictEqual(await removed, undefined);
+    ok(!existsSync(result.path));
+    await result.remove();
+
+    let path;
+    {
+      await using disposable =
+        await promises.mkdtempDisposable('/tmp/disposable-');
+      path = disposable.path;
+      writeFileSync(`${path}/file.txt`, 'hello');
+      ok(existsSync(path));
+    }
+    ok(!existsSync(path));
+
+    const other = await promises.mkdtempDisposable('/tmp/disposable-');
+    await other[Symbol.asyncDispose]();
+    ok(!existsSync(other.path));
+    await other[Symbol.asyncDispose]();
+
+    const base = await promises.mkdtempDisposable('/tmp/disposable-');
+    const child = await promises.mkdtempDisposable(`${base.path}/child-`);
+    await base.remove();
+    ok(!existsSync(child.path));
+    await child.remove();
   },
 };
 

@@ -33,6 +33,12 @@ class TransformStreamDefaultController;
 
 using rpc::StreamEncoding;
 
+// Whether the TypeScript streams implementation replaces the C++ one: for the whole process
+// under the TS_WEB_STREAMS autogate, otherwise for a worker whose flags enable
+// typescript_implemented_streams. The second form reads the current worker's flags.
+bool isTypeScriptStreamsEnabled(CompatibilityFlags::Reader flags);
+bool isTypeScriptStreamsEnabled(jsg::Lock& js);
+
 enum class ReadAllTextOption : uint8_t {
   NONE = 0,
   NULL_TERMINATE = 1 << 0,
@@ -55,7 +61,7 @@ static constexpr kj::byte UTF8_BOM[] = {0xEF, 0xBB, 0xBF};
 static constexpr size_t UTF8_BOM_SIZE = sizeof(UTF8_BOM);
 
 inline bool hasUtf8Bom(kj::ArrayPtr<const kj::byte> data) {
-  return data.size() >= UTF8_BOM_SIZE && memcmp(data.begin(), UTF8_BOM, UTF8_BOM_SIZE) == 0;
+  return data.startsWith(kj::arrayPtr(UTF8_BOM));
 }
 
 struct ReadResult {
@@ -296,6 +302,9 @@ class WritableStreamSink: public kj::PtrTarget {
   }
 };
 
+// Bound the work a stream can do before yielding to the event loop.
+inline constexpr size_t kMaxSyncBytes = 256 * 1024;
+
 class ReadableStreamSource: public kj::PtrTarget {
  public:
   virtual kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) = 0;
@@ -319,6 +328,14 @@ class ReadableStreamSource: public kj::PtrTarget {
   // The default implementation always returns kj::none.
   virtual kj::Maybe<size_t> tryReadSync(
       kj::ArrayPtr<kj::byte> buffer, size_t minBytes) KJ_WARN_UNUSED_RESULT;
+
+  // For a consumer that has taken exclusive ownership of the source. Returns the entire
+  // remaining body, including the certainty of EOF, when already in memory. The view is
+  // borrowed from the source: copy before dropping the source or entering JavaScript.
+  // A length hint alone is not sufficient, since a stream can fail on the final read.
+  virtual kj::Maybe<kj::ArrayPtr<const kj::byte>> tryGetBufferedBody() const {
+    return kj::none;
+  }
 
   // The ReadableStreamSource version of pumpTo() has no `amount` parameter, since the Streams spec
   // only defines pumping everything.

@@ -70,7 +70,7 @@ IoChannelFactory::ActorChannel& LocalActorOutgoingFactory::getOrCreateActorChann
     actorChannel = context.getColoLocalActorChannel(channelId, actorId, kj::mv(parentSpan));
 
     // The ActorChannelImpl we just created holds a Cap'n Proto Pipeline::Client representing an
-    // open connection to the target DO's routing supervisor. Register external memory to pressure
+    // open connection toward the target DO. Register external memory to pressure
     // V8 into collecting this factory's owning stub promptly when it becomes unreachable,
     // preventing connection/FD accumulation from stubs that are created and discarded in a loop.
     jsg::Lock& js = context.getCurrentLock();
@@ -217,7 +217,7 @@ kj::Rc<IoChannelFactory::SubrequestChannel> ReplicaActorOutgoingFactory::getSubr
   return actorChannel.addRef();
 }
 
-jsg::Ref<Fetcher> ColoLocalActorNamespace::get(jsg::Lock& js, kj::String actorId) {
+ServiceStub ColoLocalActorNamespace::get(jsg::Lock& js, kj::String actorId) {
   JSG_REQUIRE(actorId.size() > 0 && actorId.size() <= 2048, TypeError,
       "Actor ID length must be in the range [1, 2048].");
 
@@ -227,9 +227,8 @@ jsg::Ref<Fetcher> ColoLocalActorNamespace::get(jsg::Lock& js, kj::String actorId
       kj::heap<LocalActorOutgoingFactory>(channel, kj::mv(actorId));
   auto outgoingFactory = context.addObject(kj::mv(factory));
 
-  bool isInHouse = true;
-  return js.alloc<Fetcher>(
-      kj::mv(outgoingFactory), Fetcher::RequiresHostAndProtocol::YES, isInHouse);
+  return newServiceStub(js,
+      ServiceTarget(kj::mv(outgoingFactory), Fetcher::RequiresHostAndProtocol::YES, InHouse::YES));
 }
 
 // =======================================================================================
@@ -323,8 +322,9 @@ jsg::Ref<DurableObject> DurableObjectNamespace::getImpl(jsg::Lock& js,
   auto requiresHost = FeatureFlags::get(js).getDurableObjectFetchRequiresSchemeAuthority()
       ? Fetcher::RequiresHostAndProtocol::YES
       : Fetcher::RequiresHostAndProtocol::NO;
-  return js.alloc<DurableObject>(
-      kj::mv(id), context.addObject(kj::mv(outgoingFactory)), requiresHost);
+  return newServiceStub(js,
+      ServiceTarget(context.addObject(kj::mv(outgoingFactory)), requiresHost, InHouse::YES),
+      stubkind::DurableObject{kj::mv(id)});
 }
 
 jsg::Ref<DurableObjectNamespace> DurableObjectNamespace::jurisdiction(

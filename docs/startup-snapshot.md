@@ -49,16 +49,14 @@ all of these hold:
 1. `makeIsolate(<name>-snapshot, InspectorPolicy::DISALLOW, MutableSnapshot{artifact})`. The
    `IsolateBase` constructor creates the isolate through a `v8::SnapshotCreator`, and every
    `registerExternalReference()` call from then on lands in `artifact.externalReferences`.
-2. `newContext()` (`jsg::Isolate::newContextWithWrapper`, `setup.h`) creates the context and
-   calls `installRestoreTimeGlobalsForZygote()`: V8 leaves some properties out of a context built
-   in a serializer-enabled isolate and adds them when the context is restored
+2. `newContext()` (`jsg::Isolate::newContextWithWrapper`, `setup.h`) creates the context. It has
+   the globals any context has. V8 by default leaves the ones that depend on its flags out of a
+   context built in a serializer-enabled isolate and adds them when the context is restored
    (`Error.stackTraceLimit`, `WebAssembly`, `SharedArrayBuffer`, the Iterator helpers behind
-   shipped flags, `Temporal` and `Date.prototype.toTemporalInstant`). The zygote installs
-   `Error.stackTraceLimit` as the data property V8 would, and the others as fail-closed accessors
-   that throw and record the use, so top-level code sees a normal context and cannot bake a wrong
-   feature test in, even when it catches the error. The Temporal names are fail-closed only in a
-   Worker with the `temporal` flag; without it they are absent, as in a normal context. See the
-   comment block above `RESTORE_TIME_GLOBALS` in `setup.h`.
+   shipped flags, `Temporal` and `Date.prototype.toTemporalInstant`); `V8System` sets
+   `--snapshot-flag-dependent-globals`, with which V8 installs them in the zygote's context too,
+   keeps them in the snapshot as the top level left them, and does not install them again on
+   restore. The zygote and the Workers restored from it run in one process, with the same flags.
 3. The zygote `Worker::Script` and `Worker` are built exactly as the real ones would be, with an
    `ErrorReporter` of their own, bindings included. A binding object is a description (a channel
    number and names) that every request resolves through its own IoContext, so creating it does
@@ -81,14 +79,9 @@ all of these hold:
      the last JavaScript the zygote runs: everything recorded from here on could otherwise be
      changed behind the record's back, and the live-object record below keys wrappers by a
      cppgc shim address that is unique only while nothing allocates;
-   - `removeRestoreTimeGlobalsBeforeSnapshot()` records what the top level left of
-     `Error.stackTraceLimit`, and which fail-closed properties it deleted, and removes every
-     restore-time property, so that V8 can add them back on restore. A fail-closed property the
-     top level used (whether or not it caught the error), a property it defined in their place,
-     or a holder it made non-extensible, fails the zygote here;
    - the global scope's event listeners are recorded (`EventTarget::forEachSnapshotListener()`)
      into `artifact.listenerRecords`: for each, its identity and the callback and receiver its
-     registration derived are pinned, with its `once` and `passive` options;
+     registration derived are pinned, with its `once`, `passive` and `capture` options;
    - the global scope's own state for its JavaScript, the `process` and `Buffer` values the top
      level resolved or assigned (`ServiceWorkerGlobalScope::getSnapshotState()`), is pinned
      (`artifact.globalScopeStateIndex`);
@@ -127,16 +120,21 @@ all of these hold:
       `artifact.constructorTemplateIndices`.
    6. Struct-type handles are reset.
    7. The default-context handle is reset. A heap that still holds a suspended generator, such
-      as an async function the top level left awaiting a promise, fails the zygote:
-      `CreateBlob(kClear)` discards the bytecode a generator resumes in, which is also why V8's
-      bytecode flushing never discards it. The V8 patch
+      as an async function the top level left awaiting a promise, fails the zygote: resuming one
+      in a restored Worker is untested. The V8 patch
       `Add-SnapshotCreator-HasSuspendedGenerators` adds
       `SnapshotCreator::HasSuspendedGenerators()`, which looks for one among the objects
-      `CreateBlob()` would serialize. Then `SnapshotCreator::CreateBlob()` runs. V8 calls
-      `serializeInternalFields()` for each wrapper's tag field and `serializeApiWrapperCallback()`
-      for each wrapper's shim pointer; the latter writes the object's `liveWrappables` index as
-      the payload. Afterwards `WrappablesSerializeMetadata::dropUnreachableWrappables()` raises
-      what the callbacks found (an unknown shim, a type with no transfer) and drops the clones of
+      `CreateBlob()` would serialize. Then `SnapshotCreator::CreateBlob(kKeep)` runs: the
+      snapshot keeps the bytecode the zygote compiled, so the restored Worker doesn't compile it
+      again (the V8 patch `Share-kept-bytecode-between-the-startup-and-context-snapshots` lets
+      the context snapshot share that bytecode with the startup snapshot, for instance through
+      an error's captured stack frames). V8 calls
+      `serializeApiWrapperCallback()` for each wrapper's shim pointer, which writes the object's
+      `liveWrappables` index as the payload. A wrapper's internal field holds undefined, which V8
+      serializes itself; `serializeInternalFields()` only counts aligned pointers, which the
+      snapshot doesn't carry. V8 reports only pointers stored with the default tag, so a pointer
+      stored with another tag is cleared from the snapshot without being counted. Afterwards
+      `WrappablesSerializeMetadata::dropUnreachableWrappables()` raises what the callbacks found (an unknown shim, a type with no transfer) and drops the clones of
       objects that were recorded but not reachable at `CreateBlob()`.
 7. Back in `factory_new_worker()`: if the zygote threw or reported errors, the artifact is
    discarded. Otherwise `extractSnapshotArtifact()` hands it over, the deferred console lines are
@@ -157,14 +155,12 @@ long as the isolate does. In order:
    builds the object the restored wrapper will be attached to (a stateless type's constructor,
    or a second `snapshotClone()` of the stored clone) and pre-allocates its CppgcShim, since the
    deserializer callback runs under V8's `DisallowGarbageCollection` and may not allocate.
-3. `v8::Context::New()` deserializes the context. `deserializeInternalFields()` restores the
-   wrapper-tag marker of every wrapper; `deserializeApiWrapperCallback()` links each wrapper to
-   the shim pre-allocated for its payload's slot (`HeapTracer::linkRestoredWrapper()`). Then
+3. `v8::Context::New()` deserializes the context. `deserializeApiWrapperCallback()` links each
+   wrapper to the shim pre-allocated for its payload's slot (`HeapTracer::linkRestoredWrapper()`). Then
    `relinkReferences()` hands each restored object that referred to other transferred objects
    (`Wrappable::snapshotReferences()`, such as `Crypto`'s `subtle`) their restored instances
-   (`snapshotRelink()`), `releaseSlotsWithChecks()` verifies every serialized slot was linked
-   exactly once, and `replayRestoreTimeGlobalsAfterLoad()` re-applies the recorded
-   `Error.stackTraceLimit` state and deletions on top of the defaults V8 just installed.
+   (`snapshotRelink()`), and `releaseSlotsWithChecks()` verifies every serialized slot was linked
+   exactly once.
 4. The `Worker::Script` constructor rebuilds the per-isolate bootstrap's C++ state from the
    pinned object instead of running the bootstrap scripts (`restoreBootstrapState()`), hands the
    fresh global scope the recorded `process`/`Buffer` state (`restoreSnapshotState()`),
@@ -200,7 +196,6 @@ long as the isolate does. In order:
 | Live JSG objects' native side                | tag only (stateless) or `snapshotClone()`; wrapper payload = slot index | `liveWrappables`      |
 | References between those objects             | slot indices, relinked after restore                        | `liveWrappables[].references`     |
 | Per-isolate bootstrap state                  | one pinned object                                           | `bootstrapStateIndex`             |
-| `Error.stackTraceLimit` as the top level left it, deleted fail-closed properties | pinned record, replayed after restore | `restoreTimeGlobalsIndex` |
 | `process`/`Buffer` values of the global scope | one pinned object                                          | `globalScopeStateIndex`           |
 | Materialized module-registry entries         | pinned handles, seeded into the new registry                | `moduleRecords`                   |
 | New module registry's resolutions            | pinned `v8::Module`s, rebuilt into the restored registry    | `newModuleRegistryRecords`        |
@@ -295,8 +290,7 @@ Two outcomes are possible for a Worker that qualifies:
   left unsettled (`jsg::Promise::thenImpl()` and `PromiseWrapper::wrap()`/`tryUnwrap()` register
   their callbacks as external references while a snapshot is prepared, so that the serializer
   reports the continuation's opaque data instead of aborting on an unknown address), a
-  restore-time global the top level
-  redefined, a listener registered with a `signal` option, FinalizationRegistry cleanups that
+  use of WebAssembly (see below), a listener registered with a `signal` option, FinalizationRegistry cleanups that
   keep dooming new objects or that become due only once the zygote's objects are destroyed, ...
   Or an error reported to the zygote's `ErrorReporter` without an exception (a module that does
   not transpile, for example). `factory_new_worker()` logs it at INFO (`startup snapshot
@@ -310,9 +304,19 @@ Two outcomes are possible for a Worker that qualifies:
   snapshot. These checks guard invariants the zygote established, so a failure here is a bug in
   the pipeline rather than in the Worker.
 
-V8 fatal errors (`CHECK` failures) abort the process and cannot be caught at either stage. The
-one known way for a Worker's top level to cause one, a duplicate of a property V8 adds on restore,
-is what the restore-time-globals handling exists to prevent.
+V8 fatal errors (`CHECK` failures) abort the process and cannot be caught at either stage.
+
+V8 cannot serialize a WebAssembly module, instance, memory, table, global, tag or exception, so a
+zygote cannot create one. The `WebAssembly` global is the real one, and travels in the snapshot:
+`typeof WebAssembly`, a reference the top level keeps to `WebAssembly.instantiate`, and
+`WebAssembly.validate()` behave as in any Worker. But with `--snapshot-flag-dependent-globals` V8
+asks `IsolateBase::allowWasmCallback()` before a serializer-enabled isolate creates any of those
+objects, and in a zygote it refuses and records the attempt. The top level gets a
+`WebAssembly.CompileError`, which it may catch; `createSnapshotBlob()` fails the zygote either
+way.
+V8 does not ask when C++ creates one through its API, and aborts if the zygote then
+instantiates it, so such code asks `IsolateBase::refuseWasmInZygote()` first, as
+`UnsafeEval.newWasmModule()` does.
 
 A typed array that keeps its bytes off the V8 heap, over a zero-length ArrayBuffer that is not
 detached (`new Uint8Array(new ArrayBuffer(0))`), neither fails the zygote nor restores soundly: V8
@@ -340,20 +344,29 @@ once.
   address was not passed to `registerExternalReference()`. JSG registers its own callbacks; a new
   `v8::Function::New`/`FunctionTemplate::New` call site with a native callback needs to register
   it too.
-- Without multiple pointer-compression cages every isolate shares one read-only heap, built from
-  the read-only snapshot of the isolate the group starts with. A zygote's read-only snapshot
-  differs from the built-in one only in the SharedFunctionInfo id it records; the V8 patch
-  `Leave-the-SharedFunctionInfo-id-out-of-the-read-only-heap-checksum` leaves that id out of the debug build's read-only-heap checksum and has a restored isolate continue
-  past it, so that isolates of both kinds can share the heap.
+- `--no-extensible-ro-snapshot`, set in every build, keeps the read-only heap sealed while a
+  zygote runs, so a zygote's read-only heap is the built-in snapshot's. What its blob holds
+  depends on the V8:
+  - Stock V8 still writes a read-only snapshot into the blob, differing from the built-in one
+    only in the SharedFunctionInfo id it records. Without multiple pointer-compression cages
+    every isolate shares one read-only heap, built from the read-only snapshot of the isolate
+    the group starts with; the V8 patch
+    `Leave-the-SharedFunctionInfo-id-out-of-the-read-only-heap-checksum` leaves that id out of
+    the debug build's read-only-heap checksum and has a restored isolate continue past it, so
+    that isolates of both kinds can share the heap.
+  - A V8 with `Snapshot::kOmitReadOnlySnapshot` leaves the read-only snapshot out of the blob,
+    and an isolate restored from it uses the built-in one. `CreateBlob()` and the restore must
+    then run against the same built-in snapshot: V8 compares the two read-only checksums and
+    aborts on a mismatch.
 
 ## Tests
 
 | Test                                                                 | Covers                                                                     |
 | -------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| `src/workerd/jsg/snapshot-test.c++`                                  | restore-time globals: install, removal, rejection cases; live-wrappable round trip (stateless, cloned, dropped and untransferable types), `dropUnreachableWrappables()` and `releaseSlotsWithChecks()` findings; FinalizationRegistry cleanups settled before the record, rejected after it |
+| `src/workerd/jsg/snapshot-test.c++`                                  | the flag-dependent globals in the zygote and across a round trip, WebAssembly use at the top level rejected; live-wrappable round trip (stateless, cloned, dropped and untransferable types), `dropUnreachableWrappables()` and `releaseSlotsWithChecks()` findings; FinalizationRegistry cleanups settled before the record, rejected after it |
 | `src/rust/jsg-test/tests/startup_snapshot.rs`                       | Rust resources: state, shared templates, relinked references, and a type without `SnapshotTransfer` |
-| `src/workerd/api/tests/startup-snapshot-globals-*-test`              | top-level code touching `Error.stackTraceLimit`, `WebAssembly`, `Iterator`, `Temporal` (with and without the flag), a frozen `Date.prototype`, deleted restore-time globals, the `process`/`Buffer` globals, and the lazy `MessageChannel`/`MessagePort` globals, read and unread at the top level |
-| `src/workerd/api/tests/startup-snapshot-listeners-test`              | top-level `addEventListener()` across the snapshot: `once`, `passive`, an object listener's `handleEvent`, a replaced global `addEventListener`; `signal` fallback |
+| `src/workerd/api/tests/startup-snapshot-globals-*-test`              | top-level code touching `Error.stackTraceLimit`, `WebAssembly`, `Iterator`, `Temporal` (with and without the flag), a frozen `Date.prototype`, deleted globals, WebAssembly use at the top level (falls back), the `process`/`Buffer` globals, and the lazy `MessageChannel`/`MessagePort` globals, read and unread at the top level |
+| `src/workerd/api/tests/startup-snapshot-listeners-test`              | top-level `addEventListener()` across the snapshot: `once`, `passive`, `capture`, an object listener's `handleEvent`, a replaced global `addEventListener`; `signal` fallback |
 | `src/workerd/api/tests/startup-snapshot-functions-test`              | a top-level `createRequire()` function across the snapshot; an `AsyncLocalStorage.bind()` function falls back |
 | `src/workerd/api/tests/startup-snapshot-modules-test`                | module identity across the snapshot (ESM, JSON, CJS, `node:buffer`)        |
 | `src/workerd/api/tests/startup-snapshot-new-module-registry-test`    | the same with the new module registry: re-importing modules the top level imported (also under a query or a fragment, and `import()` from inside those) and builtins, importing one it never loaded, and `import.meta`, including an `import.meta.resolve` the top level kept |

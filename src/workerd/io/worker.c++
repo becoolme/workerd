@@ -159,13 +159,18 @@ const capnp::JsonCodec& getCdpJsonCodec() {
   return *codec;
 }
 
-void maybePerIsolateBootstrap(
-    const Worker::Api& api, jsg::Lock& lock, v8::Local<v8::Context> context) {
+void perIsolateBootstrap(const Worker::Api& api, jsg::Lock& lock, v8::Local<v8::Context> context) {
   TRACE_EVENT("workerd", "Worker::perIsolateBootstrap");
   JSG_WITHIN_CONTEXT_SCOPE(lock, context, [&](jsg::Lock& js) {
-    runPerIsolateBootstrap(
-        js, api.getFeatureFlags(), api.getEmbedderBootstrap(), api.getModuleSource());
+    runPerIsolateBootstrap(js, api.getEmbedderBootstrap(), api.getModuleSource());
   });
+}
+
+void perIsolateBootstrapPostSnapshot(
+    const Worker::Api& api, jsg::Lock& lock, v8::Local<v8::Context> context) {
+  TRACE_EVENT("workerd", "Worker::perIsolateBootstrapPostSnapshot");
+  JSG_WITHIN_CONTEXT_SCOPE(
+      lock, context, [&](jsg::Lock& js) { runPostSnapshotBootstrap(js, api.getFeatureFlags()); });
 }
 
 }  // namespace
@@ -525,10 +530,6 @@ kj::Maybe<const Worker::Api&> Worker::Api::tryCurrent() {
   return kj::none;
 }
 
-jsg::Optional<jsg::Ref<api::CacheContext>> Worker::Api::getCtxCacheProperty(jsg::Lock& js) const {
-  return kj::none;
-}
-
 jsg::Optional<api::RustCacheContext> Worker::Api::getCtxCacheRustProperty(jsg::Lock& js) const {
   return kj::none;
 }
@@ -541,9 +542,10 @@ kj::Maybe<bool> Worker::Api::isCtxCacheRustInstance(
 api::exportedhandler::ExecutionContext Worker::Api::newExecutionContext(jsg::Lock& js,
     jsg::JsValue exports,
     jsg::JsValue props,
-    kj::Maybe<VersionInfo> versionInfo) const {
+    kj::Maybe<VersionInfo> versionInfo,
+    kj::Maybe<IncomingRequestAccess> access) const {
   return api::exportedhandler::ExecutionContext(
-      js.alloc<api::ExecutionContext>(js, exports, props, kj::mv(versionInfo)));
+      js.alloc<api::ExecutionContext>(js, exports, props, kj::mv(versionInfo), kj::mv(access)));
 }
 
 v8::Local<v8::Promise> Worker::Api::runBench(jsg::Lock& lock,
@@ -1229,7 +1231,7 @@ void consoleLabelDecorator(const v8::FunctionCallbackInfo<v8::Value>& info) {
     args[0] = label;
   }
   v8::Local<v8::Value> result;
-  if (info.DataV2()
+  if (jsg::callbackData(info)
           .As<v8::Value>()
           .As<v8::Function>()
           ->Call(context, info.This(), args.size(), args.data())
@@ -1239,6 +1241,10 @@ void consoleLabelDecorator(const v8::FunctionCallbackInfo<v8::Value>& info) {
 }
 
 }  // namespace
+
+// The callbacks of the WebAssembly shims, defined with them below.
+static void webAssemblyModuleHasInstance(const v8::FunctionCallbackInfo<v8::Value>& info);
+static void registerTrackedWasmInstanceCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
 
 Worker::Isolate::Isolate(kj::Own<Api> apiParam,
     kj::Own<IsolateObserver> metricsParam,
@@ -1309,6 +1315,10 @@ Worker::Isolate::Isolate(kj::Own<Api> apiParam,
     }
     jsg::isolateRegisterExternalReference(
         lock->v8Isolate, reinterpret_cast<intptr_t>(&consoleLabelDecorator));
+    jsg::isolateRegisterExternalReference(
+        lock->v8Isolate, reinterpret_cast<intptr_t>(&webAssemblyModuleHasInstance));
+    jsg::isolateRegisterExternalReference(
+        lock->v8Isolate, reinterpret_cast<intptr_t>(&registerTrackedWasmInstanceCallback));
     jsg::isolateRegisterExternalReference(lock->v8Isolate, jsg::getSyntheticModuleEvalRef());
     jsg::isolateRegisterExternalReference(
         lock->v8Isolate, jsg::modules::getSyntheticModuleEvaluationStepsRef());
@@ -1650,7 +1660,12 @@ Worker::Script::Script(kj::Own<const Isolate> isolateParam,
         context = mContext.getHandle(lock);
         recordedLock.setupContext(context);
 
-        maybePerIsolateBootstrap(isolate->getApi(), lock, context);
+        perIsolateBootstrap(isolate->getApi(), lock, context);
+        // TODO(soon): The post-snapshot call should be called only after
+        // the snapshot is restored to apply anything that is compat flagged.
+        // It's here, immediately after perIsolateBootstrap for now but needs
+        // to be correctly placed.
+        perIsolateBootstrapPostSnapshot(isolate->getApi(), lock, context);
 
         if (lock.isStartingFromSnapshot()) {
           auto& isolateBase = jsg::IsolateBase::from(lock.v8Isolate);
@@ -1666,10 +1681,10 @@ Worker::Script::Script(kj::Own<const Isolate> isolateParam,
 
           // Re-register the zygote's top-level event listeners on the fresh global scope, in
           // C++ and as they were registered: the callback and receiver the zygote's registration
-          // derived, with its once and passive options. Nothing here runs JavaScript or reads
-          // the global's (possibly replaced) addEventListener. The identities and callbacks live
-          // in the snapshot heap, so their closures and module state stay shared with the baked
-          // module graph.
+          // derived, with its once, passive and capture options. Nothing here runs JavaScript or
+          // reads the global's (possibly replaced) addEventListener. The identities and callbacks
+          // live in the snapshot heap, so their closures and module state stay shared with the
+          // baked module graph.
           if (!artifact.listenerRecords.empty()) {
             auto& callbackHandler = KJ_ASSERT_NONNULL(
                 isolate->getApi().tryGetEventListenerCallbackTypeHandler(lock),
@@ -1686,7 +1701,7 @@ Worker::Script::Script(kj::Own<const Isolate> isolateParam,
                     rec.type);
                 callback.setReceiver(js.v8Ref(receiver));
                 mContext->restoreSnapshotListener(js, rec.type, identity, kj::mv(callback),
-                    {.once = rec.once, .passive = rec.passive});
+                    {.once = rec.once, .passive = rec.passive, .capture = rec.capture});
               }
             }));
           }
@@ -1816,7 +1831,19 @@ Worker::Script::Script(kj::Own<const Isolate> isolateParam,
                     });
                   }
                 }
-                impl->unboundScriptOrMainModule = kj::Path::parse(modulesSource.mainModule);
+                // The main module name comes from the uploaded bundle, so a name that is not a
+                // relative path is the user's error rather than an internal one.
+                KJ_TRY {
+                  impl->unboundScriptOrMainModule = kj::Path::parse(modulesSource.mainModule);
+                }
+                KJ_CATCH(e) {
+                  // The parse error is about kj::Path, so it would not help the user.
+                  (void)e;
+                  JSG_FAIL_REQUIRE(TypeError, "Invalid main module name \"",
+                      kj::encodeCEscape(modulesSource.mainModule),
+                      "\": it must be a relative path that stays within the bundle and contains "
+                      "no NUL characters.");
+                }
               }
             }
 
@@ -1902,6 +1929,11 @@ Worker::Isolate::~Isolate() noexcept(false) {
     // shared_ptr<v8::BackingStore> whose destructor who needs the isolate to still be alive.
     // This is analogous to the cpuTimeLimitNearlyExceededCallback detaching above ^^^
     limitEnforcer->getTrackedWasmInstances().clear(*recordedLock.lock);
+
+    // V8 can't dispose of an isolate whose sampling heap profiler is running: its heap teardown
+    // destroys the heap's spaces before the profiler, whose destructor then removes its allocation
+    // observers from them. Stopping it when none is running does nothing.
+    recordedLock.lock->v8Isolate->GetHeapProfiler()->StopSamplingHeapProfiler();
   });
 }
 
@@ -1983,14 +2015,16 @@ void Worker::Isolate::registerTrackedWasmInstance(jsg::Lock& js,
 //
 // The instanceof operator can be changed by setting the @@HasInstance method
 // on the object, https://tc39.es/ecma262/#sec-instanceofoperator.
+static void webAssemblyModuleHasInstance(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  jsg::Lock::from(info.GetIsolate()).withinHandleScope([&] {
+    info.GetReturnValue().Set(info[0]->IsWasmModuleObject());
+  });
+}
+
 void setWebAssemblyModuleHasInstance(jsg::Lock& lock, v8::Local<v8::Context> context) {
   JSG_WITHIN_CONTEXT_SCOPE(lock, context, [&](jsg::Lock& lock) {
-    auto instanceof = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
-      jsg::Lock::from(info.GetIsolate()).withinHandleScope([&] {
-        info.GetReturnValue().Set(info[0]->IsWasmModuleObject());
-      });
-    };
-    v8::Local<v8::Function> function = jsg::check(v8::Function::New(context, instanceof));
+    v8::Local<v8::Function> function =
+        jsg::check(v8::Function::New(context, &webAssemblyModuleHasInstance));
 
     auto webAssembly =
         KJ_ASSERT_NONNULL(lock.global().get(lock, "WebAssembly").tryCast<jsg::JsObject>());
@@ -1998,6 +2032,105 @@ void setWebAssemblyModuleHasInstance(jsg::Lock& lock, v8::Local<v8::Context> con
 
     jsg::check(v8::Local<v8::Object>(module)->DefineOwnProperty(
         context, v8::Symbol::GetHasInstance(lock.v8Isolate), function));
+  });
+}
+
+// Where a zygote's global object keeps the {instance, memory, signalOffset, terminatedOffset}
+// tuples of the tracked instances its top-level code created: the zygote's C++ state doesn't
+// survive the startup snapshot, so a context restored from it registers them
+// (registerPendingTrackedWasmInstances()).
+static v8::Local<v8::Private> pendingTrackedWasmInstancesKey(v8::Isolate* isolate) {
+  return v8::Private::ForApi(
+      isolate, jsg::v8StrIntern(isolate, "workerd:pendingTrackedWasmInstances"_kj));
+}
+
+static void registerTrackedWasmInstanceImpl(jsg::Lock& js,
+    v8::Local<v8::Object> instance,
+    v8::Local<v8::WasmMemoryObject> memory,
+    double signalRaw,
+    double terminatedRaw) {
+  // signalOffset is -1 when __instance_signal was not exported.
+  kj::Maybe<uint32_t> signalOffset;
+  if (signalRaw >= 0) {
+    signalOffset = static_cast<uint32_t>(signalRaw);
+  }
+  // terminatedOffset is -1 when __instance_terminated was not exported.
+  kj::Maybe<uint32_t> terminatedOffset;
+  if (terminatedRaw >= 0) {
+    terminatedOffset = static_cast<uint32_t>(terminatedRaw);
+  }
+  auto backingStore = memory->GetBuffer()->GetBackingStore();
+  auto wasmMemory =
+      kj::arrayPtr(static_cast<kj::byte*>(backingStore->Data()), backingStore->ByteLength())
+          .attach(kj::mv(backingStore));
+  KJ_IF_SOME(e, kj::runCatchingExceptions([&] {
+    Worker::Isolate::from(js).registerTrackedWasmInstance(
+        js, instance, kj::mv(wasmMemory), signalOffset, terminatedOffset);
+  })) {
+    js.v8Isolate->ThrowException(js.exceptionToJs(kj::mv(e)).getHandle(js));
+  }
+}
+
+// Top-level code in a zygote whose snapshot can hold wasm objects: records the tuple for the
+// restored context.
+static void recordPendingTrackedWasmInstance(
+    jsg::Lock& js, const v8::FunctionCallbackInfo<v8::Value>& info) {
+  auto context = js.v8Context();
+  auto global = context->Global();
+  auto key = pendingTrackedWasmInstancesKey(js.v8Isolate);
+  v8::Local<v8::Value> pending = jsg::check(global->GetPrivate(context, key));
+  if (!pending->IsArray()) {
+    pending = v8::Array::New(js.v8Isolate);
+    jsg::check(global->SetPrivate(context, key, pending));
+  }
+  v8::Local<v8::Value> tuple[] = {info[0], info[1], info[2], info[3]};
+  auto array = pending.As<v8::Array>();
+  jsg::check(
+      array->Set(context, array->Length(), v8::Array::New(js.v8Isolate, tuple, kj::size(tuple))));
+}
+
+// The C++ callback the JS shims call to register a {instance, memory, signalOffset,
+// terminatedOffset} tuple.
+// __registerTrackedWasmInstance(instance: WebAssembly.Instance,
+//                              memory: WebAssembly.Memory, signalOffset: number,
+//                              terminatedOffset: number)
+// signalOffset or terminatedOffset may be -1, indicating the corresponding export is absent.
+static void registerTrackedWasmInstanceCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  auto& js = jsg::Lock::from(info.GetIsolate());
+  js.withinHandleScope([&] {
+    if (info.Length() < 4 || !info[0]->IsObject() || !info[1]->IsWasmMemoryObject() ||
+        !info[2]->IsNumber() || !info[3]->IsNumber()) {
+      js.v8Isolate->ThrowException(
+          js.str("registerTrackedWasmInstance: expected "
+                 "(WebAssembly.Instance, WebAssembly.Memory, number, number)"_kj));
+      return;
+    }
+    if (js.isPreparingSnapshot()) {
+      recordPendingTrackedWasmInstance(js, info);
+      return;
+    }
+    registerTrackedWasmInstanceImpl(js, info[0].As<v8::Object>(),
+        info[1].As<v8::WasmMemoryObject>(), info[2].As<v8::Number>()->Value(),
+        info[3].As<v8::Number>()->Value());
+  });
+}
+
+// Registers, in a context restored from a startup snapshot, the tracked instances that the
+// zygote's top-level code created.
+static void registerPendingTrackedWasmInstances(jsg::Lock& lock, v8::Local<v8::Context> context) {
+  JSG_WITHIN_CONTEXT_SCOPE(lock, context, [&](jsg::Lock& js) {
+    auto global = context->Global();
+    auto key = pendingTrackedWasmInstancesKey(js.v8Isolate);
+    v8::Local<v8::Value> pending = jsg::check(global->GetPrivate(context, key));
+    if (!pending->IsArray()) return;
+    jsg::check(global->DeletePrivate(context, key));
+    auto array = pending.As<v8::Array>();
+    for (uint32_t i = 0; i < array->Length(); ++i) {
+      auto tuple = jsg::check(array->Get(context, i)).As<v8::Array>();
+      auto at = [&](uint32_t j) { return jsg::check(tuple->Get(context, j)); };
+      registerTrackedWasmInstanceImpl(js, at(0).As<v8::Object>(), at(1).As<v8::WasmMemoryObject>(),
+          at(2).As<v8::Number>()->Value(), at(3).As<v8::Number>()->Value());
+    }
   });
 }
 
@@ -2009,49 +2142,7 @@ void shimWebAssemblyInstantiate(jsg::Lock& lock, v8::Local<v8::Context> context)
   // context is not yet entered at this point.
   v8::Context::Scope contextScope(context);
 
-  // Create a C++ callback that the JS shims call to register a {instance, memory, signalOffset,
-  // terminatedOffset} tuple.
-  // __registerTrackedWasmInstance(instance: WebAssembly.Instance,
-  //                              memory: WebAssembly.Memory, signalOffset: number,
-  //                              terminatedOffset: number)
-  // signalOffset or terminatedOffset may be -1, indicating the corresponding export is absent.
-  auto registerCb = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
-    auto& js = jsg::Lock::from(info.GetIsolate());
-    js.withinHandleScope([&] {
-      if (info.Length() < 4 || !info[0]->IsObject() || !info[1]->IsWasmMemoryObject() ||
-          !info[2]->IsNumber() || !info[3]->IsNumber()) {
-        js.v8Isolate->ThrowException(
-            js.str("registerTrackedWasmInstance: expected "
-                   "(WebAssembly.Instance, WebAssembly.Memory, number, number)"_kj));
-        return;
-      }
-      auto instance = info[0].As<v8::Object>();
-      auto memory = info[1].As<v8::WasmMemoryObject>();
-      // signalOffset is -1 when __instance_signal was not exported.
-      auto signalRaw = info[2].As<v8::Number>()->Value();
-      kj::Maybe<uint32_t> signalOffset;
-      if (signalRaw >= 0) {
-        signalOffset = static_cast<uint32_t>(signalRaw);
-      }
-      // terminatedOffset is -1 when __instance_terminated was not exported.
-      auto terminatedRaw = info[3].As<v8::Number>()->Value();
-      kj::Maybe<uint32_t> terminatedOffset;
-      if (terminatedRaw >= 0) {
-        terminatedOffset = static_cast<uint32_t>(terminatedRaw);
-      }
-      auto backingStore = memory->GetBuffer()->GetBackingStore();
-      auto wasmMemory =
-          kj::arrayPtr(static_cast<kj::byte*>(backingStore->Data()), backingStore->ByteLength())
-              .attach(kj::mv(backingStore));
-      KJ_IF_SOME(e, kj::runCatchingExceptions([&] {
-        Worker::Isolate::from(js).registerTrackedWasmInstance(
-            js, instance, kj::mv(wasmMemory), signalOffset, terminatedOffset);
-      })) {
-        js.v8Isolate->ThrowException(js.exceptionToJs(kj::mv(e)).getHandle(js));
-      }
-    });
-  };
-  auto registerFn = jsg::check(v8::Function::New(context, registerCb));
+  auto registerFn = jsg::check(v8::Function::New(context, &registerTrackedWasmInstanceCallback));
 
   // Build the shim in JavaScript. It wraps both WebAssembly.instantiate (async) and
   // WebAssembly.Instance (sync constructor).
@@ -2332,12 +2423,10 @@ void Worker::setupContext(jsg::Lock& lock, v8::Local<v8::Context> context) {
 }
 
 void Worker::setupContextInternalScripts(jsg::Lock& lock, v8::Local<v8::Context> context) {
-  // The zygote has no `WebAssembly` global to shim: V8's bootstrapper skips
-  // InstallSpecialObjects() in a SnapshotCreator isolate, and IsolateBase installs the name as a
-  // fail-closed accessor (RESTORE_TIME_GLOBALS in jsg/setup.h) that throws on any read, the probe
-  // below included. Wasm modules aren't captured in the snapshot anyway, and this runs again on
-  // the context restored from it, installing the shims then.
-  if (lock.isPreparingSnapshot()) {
+  // A context restored from a startup snapshot has the shims the zygote installed. Only the
+  // tracked instances that the zygote's top-level code created are left to register.
+  if (lock.isStartingFromSnapshot()) {
+    registerPendingTrackedWasmInstances(lock, context);
     return;
   }
 
@@ -2394,7 +2483,8 @@ kj::Maybe<jsg::JsObject> tryResolveMainModule(jsg::Lock& js,
         Error, "Failed to initialize node-internal:internal_timers_global_override module");
   }
 
-  return js.resolveModule(mainModule.toString(false), jsg::RequireEsm::YES);
+  return js.resolveModule(
+      mainModule.toString(false), jsg::RequireEsm::YES, jsg::SettleTopLevelAwait::YES);
 }
 }  // anonymous namespace
 
@@ -2448,7 +2538,7 @@ Worker::Worker(kj::Own<const Script> scriptParam,
     // the handle scope below because createSnapshotBlob() checks them after that scope closes.
     // Unused unless the isolate is preparing a snapshot.
     // * The counter serializeInternalFields() writes through while V8 runs CreateBlob().
-    uint32_t snapshotBadTagFieldsCount = 0;
+    uint32_t snapshotUnexpectedFieldsCount = 0;
     // * The API-wrapper serializer's metadata.
     jsg::WrappablesSerializeMetadata wrappablesMetadata;
 
@@ -2483,13 +2573,18 @@ Worker::Worker(kj::Own<const Script> scriptParam,
       if (auto& isolateBase = jsg::IsolateBase::from(lock.v8Isolate);
           isolateBase.isPreparingSnapshot()) {
         isolateBase.setSnapshotDefaultContext(
-            context, &snapshotBadTagFieldsCount, &wrappablesMetadata);
+            context, &snapshotUnexpectedFieldsCount, &wrappablesMetadata);
       }
 
       // Run per-isolate bootstrap for freshly created service worker contexts.
       // (Modular worker contexts already ran bootstrap in the Script constructor.)
       if (freshContext) {
-        maybePerIsolateBootstrap(script->isolate->getApi(), lock, context);
+        perIsolateBootstrap(script->isolate->getApi(), lock, context);
+        // TODO(soon): The post-snapshot call should be called only after
+        // the snapshot is restored to apply anything that is compat flagged.
+        // It's here, immediately after perIsolateBootstrap for now but needs
+        // to be correctly placed.
+        perIsolateBootstrapPostSnapshot(script->isolate->getApi(), lock, context);
       }
 
       // Install the virtual file system on the context. Keep in mind that for service
@@ -2635,8 +2730,8 @@ Worker::Worker(kj::Own<const Script> scriptParam,
                         // Historically, non-class-based handlers reused the same ctx object for all requests.
                         // This was an accident, but some Workers depend on it.
                         // Newer worker with the unique_ctx_per_invocation will allocate a new ctx for every request.
-                        obj.ctx = api.newExecutionContext(
-                            lock, jsg::JsValue(ctxExports), js.obj(), kj::none);
+                        obj.ctx = api.newExecutionContext(lock, jsg::JsValue(ctxExports), js.obj(),
+                            kj::none, /*access=*/kj::none);
 
                         // Python Workers append all durable objects, worker entrypoint and workflow
                         // entrypoint classes in the pythonEntrypoints named export.
@@ -2731,11 +2826,7 @@ Worker::Worker(kj::Own<const Script> scriptParam,
         // The zygote's top level has run to completion: record what it left for the snapshot.
         // A top level that failed is recorded nowhere; the check after this handle scope ends
         // the zygote instead.
-
-        // Record what the top level left of the properties V8 adds when the snapshot is
-        // restored, and remove them so that V8 can add them.
         auto& isolateBase = jsg::IsolateBase::from(lock.v8Isolate);
-        isolateBase.removeRestoreTimeGlobalsBeforeSnapshot(lock, context);
 
         // Record the context global's JS event listeners. newContext() on load attaches a
         // *fresh* ServiceWorkerGlobalScope to the deserialized global proxy, discarding the
@@ -2758,6 +2849,7 @@ Worker::Worker(kj::Own<const Script> scriptParam,
             .receiverIndex = isolateBase.pinIntoSnapshot(context, listener.receiver),
             .once = listener.once,
             .passive = listener.passive,
+            .capture = listener.capture,
           });
         });
 
@@ -2802,7 +2894,7 @@ Worker::Worker(kj::Own<const Script> scriptParam,
       const_cast<Script&>(*script).impl->moduleContext = kj::none;
       impl->context = kj::none;
       isolateBase.createSnapshotBlob(kj::mv(contextGlobal), kj::mv(rustTemplateHandles),
-          &snapshotBadTagFieldsCount, &wrappablesMetadata, kj::mv(listenerRecords));
+          &snapshotUnexpectedFieldsCount, &wrappablesMetadata, kj::mv(listenerRecords));
     }
   });
 }
@@ -2935,6 +3027,7 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
     kj::Maybe<VersionInfo> versionInfo,
     Frankenvalue props,
     kj::Maybe<Worker::Actor&> actor,
+    kj::Maybe<IncomingRequestAccess> access,
     bool isDynamicDispatch) {
   KJ_IF_SOME(a, actor) {
     KJ_IF_SOME(h, a.getHandler()) {
@@ -2951,7 +3044,7 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
     auto handler = kj::heap(cls(js,
         worker.getIsolate().getApi().newExecutionContext(js,
             jsg::JsValue(KJ_ASSERT_NONNULL(worker.impl->ctxExports).getHandle(js)), props.toJs(js),
-            kj::mv(versionInfo)),
+            kj::mv(versionInfo), kj::mv(access)),
         KJ_ASSERT_NONNULL(worker.impl->env).addRef(js)));
 
     // HACK: We set handler.env and handler.ctx to undefined because we already passed the real
@@ -2971,7 +3064,7 @@ kj::Maybe<kj::Own<api::ExportedHandler>> Worker::Lock::getExportedHandler(
       api::ExportedHandler constructedHandler = h.clone(js);
       constructedHandler.ctx = worker.getIsolate().getApi().newExecutionContext(js,
           jsg::JsValue(KJ_ASSERT_NONNULL(worker.impl->ctxExports).getHandle(js)), props.toJs(js),
-          kj::mv(versionInfo));
+          kj::mv(versionInfo), kj::mv(access));
       ioctx.setEntrypointHandler(js, jsg::JsObject(constructedHandler.self.getHandle(js)));
       return kj::heap(kj::mv(constructedHandler));
     }
@@ -4624,7 +4717,8 @@ kj::Promise<void> Worker::Actor::ensureConstructedImpl(IoContext& context, Actor
 
       impl->classInstance = kj::mv(handler);
 
-      impl->metrics->constructorCompleted();
+      impl->metrics->constructorCompleted(
+          HasOnHibernateHandler(impl->onHibernateHandler != kj::none));
     }, inputLock.addRef(context.getCurrentTraceSpan()));
     // We addRef() the inputLock above rather than kj::mv() it so that the lock remains held
     // through the catch block below, if an exception is thrown. This is important since we
@@ -5131,6 +5225,10 @@ kj::Own<Worker::Actor> Worker::Actor::addRef() {
 
 namespace {
 
+// Best-effort bound on draining queued WebSocket outgoing pumps after `onHibernate` finishes and
+// storage writes flush, so a stalled peer cannot hold up hibernation or waiting requests.
+constexpr kj::Duration ON_HIBERNATE_WS_DRAIN_TIMEOUT = 2 * kj::SECONDS;
+
 // Calls the actor's onHibernate handler and waits for it to settle, up to the handler's budget.
 kj::Promise<EventOutcome> callOnHibernateHandler(Worker::Lock& lock,
     IoContext& context,
@@ -5175,103 +5273,101 @@ EventOutcome onHibernateFailureOutcome(
 }  // namespace
 
 bool Worker::Actor::hasOnHibernateHandler() {
-  return impl->onHibernateHandler != kj::none;
-}
-
-kj::Promise<void> Worker::Actor::runOnHibernate(HibernationReason reason,
-    kj::Rc<IoChannelFactory> ioChannelFactory,
-    kj::Own<RequestObserver> observer,
-    kj::Maybe<kj::Rc<BaseTracer>> workerTracer,
-    kj::Maybe<tracing::InvocationSpanContext> triggerContext,
-    kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory) {
-  // abort() relies on this canceler to destroy every IncomingRequest, including the handler's.
-  return impl->abortCanceler.wrap(runOnHibernateImpl(reason, kj::mv(ioChannelFactory),
-      kj::mv(observer), kj::mv(workerTracer), kj::mv(triggerContext), kj::mv(selfTokenFactory)));
-}
-
-kj::Promise<void> Worker::Actor::runOnHibernateImpl(HibernationReason reason,
-    kj::Rc<IoChannelFactory> ioChannelFactory,
-    kj::Own<RequestObserver> observer,
-    kj::Maybe<kj::Rc<BaseTracer>> workerTracer,
-    kj::Maybe<tracing::InvocationSpanContext> triggerContext,
-    kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory) {
-  // The embedder can drop its reference to the actor while the handler runs. This keeps it alive,
-  // without the request tracking that addRef() adds.
-  auto self = kj::addRef(*this);
-
   // A handler implies the instance was constructed in an IoContext, so if there is none, the
   // actor has already been shut down, e.g. by an abort.
-  IoContext& context = KJ_UNWRAP_OR(getIoContext(), {
-    observer->reportOnHibernateOutcome(EventOutcome::CANCELED);
-    impl->metrics->onHibernateFinished(EventOutcome::CANCELED);
-    kj::throwFatalException(
-        KJ_EXCEPTION(DISCONNECTED, "actor was shut down before its onHibernate handler could run"));
-  });
+  return impl->onHibernateHandler != kj::none && impl->ioContext != kj::none;
+}
 
-  RequestObserver& observerRef = *observer;
-  auto incomingRequest = kj::heap<IoContext::IncomingRequest>(kj::addRef(context),
-      kj::mv(ioChannelFactory), kj::mv(observer), kj::mv(workerTracer), kj::mv(triggerContext),
-      kj::none /* accessInfo */, kj::mv(selfTokenFactory));
-  KJ_IF_SOME(t, incomingRequest->getWorkerTracer()) {
-    t.setEventInfo(*incomingRequest, tracing::OnHibernateEventInfo(reason));
-  }
+kj::Promise<EventOutcome> Worker::Actor::runOnHibernate(
+    kj::Own<IoContext::IncomingRequest> incomingRequest, HibernationReason reason) {
+  IoContext& context = incomingRequest->getContext();
   // Cross-context actions queued while the actor was idle are dropped rather than run with the
   // handler: they would use up its CPU budget, and the cleanup below would cancel whatever they
   // start. Those queued once its request is current still run, since the handler may await them.
   incomingRequest->delivered("onHibernate"_kj, DropQueuedCrossContextActions::YES);
   context.getLimitEnforcer().limitOnHibernateCpu();
 
-  // A call canceled before the handler settles, e.g. by abort(), never reaches the reports below.
+  // An event canceled before the handler settles, e.g. by abort(), never reaches the report below.
   bool reported = false;
   KJ_DEFER(if (!reported) {
-    observerRef.reportOnHibernateOutcome(EventOutcome::CANCELED);
+    incomingRequest->getMetrics().reportCanceled();
     impl->metrics->onHibernateFinished(EventOutcome::CANCELED);
   });
 
-  {
-    // Nothing may run in the actor after its handler, including during the flush below. The
-    // cleanup also runs if the caller cancels this call while the handler is pending.
-    KJ_DEFER(incomingRequest->cancelPendingWorkForHibernation());
+  // Nothing may run in the actor after its handler. The cleanup also runs if the event is canceled
+  // while the handler is pending.
+  KJ_DEFER(incomingRequest->cancelPendingWorkForHibernation());
 
-    EventOutcome outcome;
-    KJ_TRY {
-      outcome = co_await context.run(
-          [reason](Worker::Lock& lock, IoContext& context) -> kj::Promise<EventOutcome> {
-        auto traceScope = context.makeRequestTraceScope(lock);
-        jsg::Lock& js = lock;
-        auto& actor = KJ_ASSERT_NONNULL(context.getActor());
-        auto& handler = KJ_ASSERT_NONNULL(actor.impl->onHibernateHandler);
-        auto& instance =
-            KJ_ASSERT_NONNULL(actor.impl->classInstance.tryGet<api::ExportedHandler>());
-        return callOnHibernateHandler(lock, context, handler.getHandle(js),
-            jsg::JsValue(instance.self.getHandle(js)), reason);
-      });
-    }
-    KJ_CATCH(e) {
-      outcome = onHibernateFailureOutcome(context, *incomingRequest, kj::mv(e));
-    }
-    observerRef.reportOnHibernateOutcome(outcome);
-    impl->metrics->onHibernateFinished(outcome);
-    reported = true;
-    KJ_IF_SOME(t, incomingRequest->getWorkerTracer()) {
-      t.setReturn(context.now());
-    }
-  }
-
-  // The writes the handler made must be flushed before a successor can read storage. A failed
-  // flush rejects, as does a broken output gate or an aborted IoContext: each leaves the actor
-  // broken. The IncomingRequest is destroyed on the way out, before `self` releases the actor.
-  KJ_IF_SOME(persistent, getPersistent()) {
-    KJ_IF_SOME(flush, persistent.onNoPendingFlush(SpanParent(nullptr))) {
-      co_await flush;
-    }
-  }
-  if (impl->outputGate.isBroken()) {
-    co_await impl->outputGate.onBroken();
-  }
+  // An abort between the event's dispatch and here cancels it too. One the handler causes, e.g.
+  // with ctx.abort(), is a failure of the handler.
   KJ_IF_SOME(e, context.getAbortReason()) {
     kj::throwFatalException(kj::mv(e));
   }
+
+  EventOutcome outcome;
+  KJ_TRY {
+    outcome = co_await context.run(
+        [reason](Worker::Lock& lock, IoContext& context) -> kj::Promise<EventOutcome> {
+      auto traceScope = context.makeRequestTraceScope(lock);
+      jsg::Lock& js = lock;
+      auto& actor = KJ_ASSERT_NONNULL(context.getActor());
+      auto& handler = KJ_ASSERT_NONNULL(actor.impl->onHibernateHandler);
+      auto& instance = KJ_ASSERT_NONNULL(actor.impl->classInstance.tryGet<api::ExportedHandler>());
+      return callOnHibernateHandler(
+          lock, context, handler.getHandle(js), jsg::JsValue(instance.self.getHandle(js)), reason);
+    });
+  }
+  KJ_CATCH(e) {
+    outcome = onHibernateFailureOutcome(context, *incomingRequest, kj::mv(e));
+  }
+  impl->metrics->onHibernateFinished(outcome);
+  reported = true;
+  KJ_IF_SOME(t, incomingRequest->getWorkerTracer()) {
+    t.setReturn(context.now());
+  }
+  co_return outcome;
+}
+
+kj::Promise<void> Worker::Actor::flushAfterOnHibernate() {
+  // The writes the handler made must be flushed before a successor can read storage. A failed
+  // flush rejects, as does a broken output gate or an aborted IoContext: each leaves the actor
+  // broken. `self` keeps the actor alive without the request tracking that addRef() adds.
+  return impl->abortCanceler.wrap(
+      kj::coCapture([self = kj::addRef(*this)]() mutable -> kj::Promise<void> {
+    auto requireNotAborted = [&self]() -> IoContext& {
+      IoContext& context = KJ_UNWRAP_OR(self->getIoContext(), {
+        kj::throwFatalException(
+            KJ_EXCEPTION(DISCONNECTED, "actor was shut down after its onHibernate handler ran"));
+      });
+      KJ_IF_SOME(e, context.getAbortReason()) {
+        kj::throwFatalException(kj::mv(e));
+      }
+      return context;
+    };
+    // The canceler doesn't cancel this for an abort() that came before it. An in-flight flush
+    // outlives the abort, and might never complete.
+    requireNotAborted();
+    KJ_IF_SOME(persistent, self->getPersistent()) {
+      KJ_IF_SOME(flush, persistent.onNoPendingFlush(SpanParent(nullptr))) {
+        co_await flush;
+      }
+    }
+    if (self->impl->outputGate.isBroken()) {
+      co_await self->impl->outputGate.onBroken();
+    }
+    IoContext& context = requireNotAborted();
+    if (context.hasPendingWebSocketPumps()) {
+      // Storage flush above released the output gate, so any ws.send() / ws.close() queued by
+      // onHibernate can now write to the wire. Drain them best-effort so a stalled peer cannot
+      // hold up hibernation or waiting requests indefinitely.
+      auto timeout =
+          self->impl->timerChannel.afterLimitTimeout(ON_HIBERNATE_WS_DRAIN_TIMEOUT).then([]() {
+        LOG_NOSENTRY(WARNING, "onHibernate WebSocket drain exceeded its allowed time");
+      });
+      co_await context.drainWebSocketPumps().exclusiveJoin(kj::mv(timeout));
+      requireNotAborted();
+    }
+  })());
 }
 
 // =======================================================================================

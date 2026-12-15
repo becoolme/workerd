@@ -16,6 +16,7 @@ mod dict;
 mod external_memory;
 pub mod fast_api;
 pub mod feature_flags;
+mod function;
 mod isolate_state;
 pub mod json;
 pub mod lenient;
@@ -43,14 +44,20 @@ mod wrappable;
 pub use arguments::Arguments;
 pub use async_context::AsyncContextFrame;
 pub use async_context::TracedAsyncContextFrame;
+pub use buffer::Bytes;
 pub use buffer::ToJsArrayBuffer;
 pub use buffer::ToJsTypedArray;
 pub use cell::Cell;
 pub use cell::RefCell;
 pub use dict::Dict;
+pub use dict::DictKey;
 pub use external_memory::ExternalMemoryAdjustment;
 pub use external_memory::ExternalMemoryTarget;
 pub use feature_flags::FeatureFlags;
+pub use function::Function;
+pub use function::FunctionArgument;
+pub use function::FunctionResult;
+pub use function::Signature;
 use isolate_state::IsolateState;
 pub use lenient::LenientOption;
 pub use lock_guarded::LockGuarded;
@@ -98,6 +105,8 @@ pub use scope::RawSetterCallback;
 pub use scope::RawWildcardGetterCallback;
 pub use scope::RawWildcardQueryCallback;
 pub use scope::UnitType;
+pub use scope::WildcardLookup;
+pub use scope::WildcardName;
 pub use scope::allow_scopes_of_another_isolate;
 pub use scope::function_callback;
 pub use scope::getter_callback;
@@ -110,6 +119,7 @@ pub use snapshot::SnapshotCopy;
 pub use snapshot::SnapshotReferences;
 pub use snapshot::SnapshotTransfer;
 pub use string::JsString;
+pub use string::Wtf8String;
 #[doc(hidden)]
 pub use structs::StructShape;
 pub use tunnel::TunneledException;
@@ -204,6 +214,9 @@ mod ffi {
         /// Stores `realm` in the isolate's data slot and installs the deferred action hook
         /// that calls `realm_drain_awaiting_lock`.
         pub unsafe fn realm_attach(isolate: *mut Isolate, realm: &mut Realm);
+        /// Whether a C++ type registered with the isolate's TypeWrapper reads `tag`, as
+        /// `IsolateBase::hasDeserializer()` says.
+        unsafe fn isolate_has_cpp_deserializer(isolate: *mut Isolate, tag: u32) -> bool;
         /// Undoes `realm_attach`, and sets the `IsolateBase` dispose hook to one that passes
         /// `state`, a reference to the state from `Arc::into_raw`, to `isolate_disposing` just
         /// before the isolate is disposed, then hands it to `isolate_disposed` once it is.
@@ -761,6 +774,10 @@ impl Error {
                 "Incorrect type for map entry '{name}': the provided value is not of type \
                  '{expected}'."
             ),
+            // C++ JSG ends this message without a period.
+            TypeErrorContext::CallbackReturn => {
+                format!("Callback returned incorrect type; expected '{expected}'")
+            }
         };
         Self::new_type_error(message)
     }
@@ -784,6 +801,8 @@ pub enum TypeErrorContext<'a> {
     ArrayElement(usize),
     /// The value of a `Dict` entry, by its key.
     DictField(&'a str),
+    /// What a [`Function`](crate::Function) returned.
+    CallbackReturn,
 }
 
 /// A wrapper type that prevents automatic type coercion when unwrapping from JavaScript.
@@ -865,14 +884,15 @@ impl<T> Deref for NonCoercible<T> {
 
 /// A type that [`NonCoercible<T>`] can wrap: one that JavaScript values are coerced to.
 ///
-/// These are `String`, `bool` and `f64`, as C++ JSG's `CoercibleType` (jsg/jsg.h) is
-/// `kj::String`, `bool` and `double`.
+/// These are `String`, `Wtf8String`, `bool` and `f64`, as C++ JSG's `CoercibleType`
+/// (jsg/jsg.h) is `kj::String`, `bool` and `double`. A `Wtf8String` keeps a lone surrogate as
+/// C++ JSG's `NonCoercible<kj::String>` does, where a `String` has U+FFFD.
 ///
 /// Other types, such as resources and unions, have no coercion of their own to disable. The
 /// trait is sealed.
 #[diagnostic::on_unimplemented(
     message = "`NonCoercible<{Self}>` is not supported",
-    note = "`NonCoercible<T>` takes only `String`, `bool` or `f64`. For a non-coercing JavaScript string handle, use `v8::Local<'_, v8::String>`."
+    note = "`NonCoercible<T>` takes only `String`, `Wtf8String`, `bool` or `f64`. For a non-coercing JavaScript string handle, use `v8::Local<'_, v8::String>`."
 )]
 pub trait Coercible: Type + coercible::Sealed {
     /// Whether `value` is of exactly this type, so that converting it coerces nothing.
@@ -894,7 +914,12 @@ macro_rules! impl_coercible {
     };
 }
 
-impl_coercible!(String: is_string, bool: is_boolean, f64: is_number);
+impl_coercible!(
+    String: is_string,
+    Wtf8String: is_string,
+    bool: is_boolean,
+    f64: is_number,
+);
 
 #[expect(
     unsafe_code,
@@ -1774,6 +1799,13 @@ pub trait GarbageCollected: Traced {
     fn snapshot_transfer(&self) -> Option<&dyn ErasedSnapshotTransfer> {
         None
     }
+
+    /// The resource as a [`ser::Serializable`], if its type implements it; `None` otherwise,
+    /// which makes serializing it throw a `DataCloneError`. `#[jsg_resource]` implements it.
+    #[doc(hidden)]
+    fn serializable(&self) -> Option<&dyn ser::ErasedSerializable> {
+        None
+    }
 }
 
 /// Rust types that are deep-copied into JavaScript as value types.
@@ -1877,6 +1909,8 @@ unsafe fn realm_create(isolate: *mut v8::ffi::Isolate, feature_flags_data: &[u8]
     // SAFETY: as above; the Realm keeps its address for as long as it is attached, as it
     // lives in the `Box` until `Realm::drop` detaches it.
     unsafe { ffi::realm_attach(isolate, &mut realm) };
+    // SAFETY: as above.
+    ser::check_cpp_readers(|tag| unsafe { ffi::isolate_has_cpp_deserializer(isolate, tag) });
     realm
 }
 

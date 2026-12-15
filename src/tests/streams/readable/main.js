@@ -9,11 +9,16 @@
 // tests: it echoes the request body back, letting tests round-trip a
 // ReadableStream through the fetch machinery in both directions, and
 // reports the Content-Length the request carried. /gzip and /short serve
-// expected-length.js's compressed and short responses, and /strings
-// string-chunks.js's response, instead.
+// expected-length.js's compressed and short responses, /strings
+// string-chunks.js's response, /cancel-body the receiver
+// integration-body-failures.js uploads to, which cancels the body, and
+// /cross-request/ the two requests of each cross-request-reentry.js test,
+// instead.
 
 import { compressedResponse, shortResponse } from 'expected-length';
 import { stringsResponse } from 'string-chunks';
+import { cancelBodyResponse } from 'integration-body-failures';
+import { crossRequestResponse } from 'cross-request-reentry';
 
 export default {
   async fetch(request) {
@@ -26,6 +31,12 @@ export default {
     }
     if (url.pathname === '/strings') {
       return stringsResponse();
+    }
+    if (url.pathname === '/cancel-body') {
+      return cancelBodyResponse(request);
+    }
+    if (url.pathname.startsWith('/cross-request/')) {
+      return crossRequestResponse(url);
     }
     return new Response(request.body, {
       headers: {
@@ -45,6 +56,7 @@ export {
   defaultStreamNoByobReader,
   getReaderOptionsShapes,
   lockedLifecycle,
+  runtimeClassMark,
 } from 'api-surface';
 
 export {
@@ -52,6 +64,7 @@ export {
   invalidTypeValidation,
   argumentConversionOrder,
   proxyArgumentsSeeOnlyMemberReads,
+  proxyArgumentsRunNoPrototypeTrap,
   strategyArgumentShapes,
   conversionErrorPrecedence,
   byteMembersOnDefaultSource,
@@ -216,6 +229,12 @@ export {
 } from 'integration-body';
 
 export {
+  bodyTextStripsLeadingBom,
+  bodyTextKeepsLaterBom,
+  bodyTextBomSplitAcrossChunks,
+} from 'integration-body-bom';
+
+export {
   nonBytesChunkCancelsSource,
   everyConsumerCancelsOnNonBytes,
   nonBytesCancelRejectionReplacesFailure,
@@ -224,6 +243,7 @@ export {
   transformExpectedLengthMet,
   sourceExpectedLengthOverflow,
   expectedLengthUnderflow,
+  goneDestinationCancelsSource,
 } from 'integration-body-failures';
 
 export {
@@ -261,6 +281,9 @@ export {
   teeCollectedBranchReleasesWhatSiblingRead,
   teeBranchesCollectedPullStops,
   sourceReleasedOnceEnded,
+  pendingReadRejectsOnErrorAfterGc,
+  pendingReadSettlesOnCancelAfterGc,
+  responseTextRejectsOnErrorAfterGc,
 } from 'gc';
 
 export {
@@ -273,10 +296,21 @@ export {
   thenGetterCancelsBranchDuringEnqueue,
   thenGetterCancelsBranchDuringEnqueueBacklog,
   thenGetterCancelsBranchDuringClose,
+  thenGetterErrorsSourceDuringClose,
+  thenGetterErrorsSourceDuringPartialClose,
   thenGetterCancelsTwoBranchesDuringEnqueue,
   thenGetterReleasesReaderWhileReadsSettle,
   thenPatchOnlyInterceptsConsumptionResult,
 } from 'then-interceptors';
+
+export {
+  releaseReentryKeepsReplacementPipe,
+  closeReentryFindsSourceClosed,
+  errorReentryFindsSourceErrored,
+  partialCloseReentryKeepsDrainedBranchesClosed,
+  errorReentryTeesBranch,
+  closeReentryReleasesReader,
+} from 'cross-request-reentry';
 
 export {
   drainingReaderSweepsQueuedBacklog,

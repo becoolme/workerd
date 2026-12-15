@@ -13,6 +13,7 @@
 #include <workerd/util/strong-bool.h>
 
 #include <kj/compat/http.h>
+#include <kj/debug.h>
 #include <kj/refcount.h>
 
 #include <cstdlib>
@@ -146,7 +147,7 @@ class WebSocket: public EventTarget {
     // stored in the HibernationManager.
     kj::Maybe<kj::Array<kj::String>> maybeTags;
 
-    // True forever once the JS WebSocket calls `close()`.
+    // True once the WebSocket has queued a local Close frame.
     bool closedOutgoingConnection = false;
 
     // Whether the WebSocket allows half-open close state.
@@ -747,15 +748,44 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
       kj::OneOf<AwaitingConnection, AwaitingAcceptanceOrCoupling, Accepted, Released>;
   friend kj::StringPtr KJ_STRINGIFY(const NativeState&);
 
-  struct Native {
-    NativeState state;
+  // Tracks the local Close frame queued by close() or by an automatic reply to the peer.
+  // Once it is queued, send() rejects new messages and neither path can queue another Close.
+  class OutgoingClose {
+   public:
+    OutgoingClose() = default;
+    KJ_DISALLOW_COPY_AND_MOVE(OutgoingClose);
 
+    bool hasStarted() const {
+      return state != State::NONE;
+    }
+    bool wasSent() const {
+      return state == State::SENT;
+    }
+    void markQueued() {
+      KJ_ASSERT(state == State::NONE);
+      state = State::QUEUED;
+    }
+    void markSent() {
+      KJ_ASSERT(state == State::QUEUED);
+      state = State::SENT;
+    }
+
+   private:
+    enum class State : uint8_t { NONE, QUEUED, SENT };
+    State state = State::NONE;
+  };
+
+  struct Native {
     // Is there currently a task running to pump outgoing messages?
     bool isPumping = false;
 
-    // Has a Close message been enqueued for send? (It may still be in outgoingMessages.
-    // Check closedOutgoing && !isPumping to check if it has gone out.)
-    bool closedOutgoing = false;
+    OutgoingClose outgoingClose;
+
+    // Both close() and an automatic reply are no-ops if a Close is already queued or the
+    // transport can no longer send one.
+    bool shouldIgnoreClose() const {
+      return outgoingClose.hasStarted() || outgoingAborted || state.is<Released>();
+    }
 
     // Has a Close message been received, or has a premature disconnection occurred?
     bool closedIncoming = false;
@@ -776,6 +806,14 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
     //   type alone cannot, since JSG converts a retryable Error to DISCONNECTED.) The request would
     //   then fail with the listener's own exception rather than the pipe's DISCONNECTED.
     kj::Pin<bool> dispatchFailed;
+
+    // Lives inside `IoOwn<Native>` so `pump()` has no references into the V8-heap adapter when it
+    // continues draining after `cancelPendingWorkForHibernation()`.
+    kj::Maybe<kj::Own<WebSocketObserver>> observer;
+
+    // Declared last so `Accepted::canceler` cancels any active `pump()` / `receive()` before the
+    // fields above are destroyed.
+    NativeState state;
   };
 
   struct GatedMessage {
@@ -802,7 +840,6 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
     workerd::util::Queue<Pending> pendingAutoResponseDeque;
     size_t queuedAutoResponses = 0;
     bool isPumping = false;
-    bool isClosed = false;
   };
 
   // Maximum allowed size for WebSocket messages
@@ -823,6 +860,7 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
       bool closedOutgoingConn);
 
   void dispatchOpen(jsg::Lock& js);
+  void enqueueClose(jsg::Lock& js, kj::WebSocket::Close close);
   void ensurePumping(jsg::Lock& js);
 
   // Defers to readLoop; broken out separately so that both `accept(opts)` and
@@ -839,15 +877,13 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
   // Drains queued outgoing messages (and any auto-responses) onto the wire. Runs without
   // an isolate lock on the IoContext's thread. Started via `Accepted::wrapIo()`, which supplies
   // `ws` and cancels the pump when the active state is torn down. The function is `static`
-  // (taking `outgoingMessages`/`autoResponse`/`observer`/`native` by reference) to make
+  // (taking `outgoingMessages`/`autoResponse`/`native` by reference, all `IoOwn`-backed) to make
   // it explicit that the pump must not touch JSG-owned state without the isolate lock.
   static kj::Promise<void> pump(IoContext& context,
       OutgoingMessagesMap& outgoingMessages,
       kj::Rc<kj::WebSocket> ws,
       Native& native,
-      AutoResponse& autoResponse,
-      kj::Maybe<kj::Own<WebSocketObserver>>& observer,
-      kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> pumpCompletion);
+      AutoResponse& autoResponse);
 
   kj::Promise<kj::Maybe<kj::Exception>> readLoop(
       kj::Maybe<kj::Rc<InputGate::CriticalSection>> cs, size_t maxMessageSize);
@@ -888,9 +924,8 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
   // limit.
   kj::Maybe<kj::Array<byte>> serializedAttachment;
 
-  // Tracks farNative->closedOutgoing, but we need to access it when we trigger Hibernation
-  // so it cannot be `IoOwn`ed as `farNative` is. Informs the HibernatableWebSocket if we
-  // called `close()`, preventing send() after revival.
+  // True once close() or an automatic reply queues a Close. The hibernation manager needs
+  // this even after the IoContext that owns farNative is gone.
   bool closedOutgoingForHib = false;
 
   // When YES, a server-initiated close does NOT automatically send a reciprocal close
@@ -899,21 +934,6 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
   // close reply is sent automatically and readyState is CLOSED (3) when the close event
   // fires.
   AllowHalfOpen allowHalfOpen = AllowHalfOpen::YES;
-
-  // The underlying native WebSocket (or a promise that will emplace one). State
-  // transition diagram:
-  //   - Starts as AwaitingConnection if the `WebSocket(url)` ctor is used.
-  //   - Starts as AwaitingAcceptanceOrCoupling if the `WebSocket(native)` ctor is used.
-  //   - Transitions from AwaitingConnection to AwaitingAcceptanceOrCoupling when the
-  //     native connection is established and to Accepted once the read loop starts.
-  //   - Transitions from AwaitingConnection to Released when connection establishment
-  //     fails.
-  //   - Transitions from AwaitingAcceptanceOrCoupling to Accepted when it is accepted.
-  //   - Transitions from AwaitingAcceptanceOrCoupling to Released when it is coupled to
-  //     another web socket.
-  //   - Transitions from Accepted to Released when outgoing pump is done and either both
-  //     directions have seen "close" messages or an error has occurred.
-  IoOwn<Native> farNative;
 
   // If any error has occurred.
   kj::Maybe<jsg::JsRef<jsg::JsValue>> error;
@@ -931,7 +951,21 @@ class LegacyWebSocketAdapter final: public WebSocketAdapter {
   // must use `tryGetWithoutCurrentContext()`.
   IoOwn<AutoResponse> autoResponseStatus;
 
-  kj::Maybe<kj::Own<WebSocketObserver>> observer;
+  // The underlying native WebSocket (or a promise that will emplace one). Declared after
+  // `outgoingMessages` and `autoResponseStatus` so destroying `farNative` cancels `pump()` via
+  // `Accepted::canceler` before those `IoOwn`s are released. State transition diagram:
+  //   - Starts as AwaitingConnection if the `WebSocket(url)` ctor is used.
+  //   - Starts as AwaitingAcceptanceOrCoupling if the `WebSocket(native)` ctor is used.
+  //   - Transitions from AwaitingConnection to AwaitingAcceptanceOrCoupling when the
+  //     native connection is established and to Accepted once the read loop starts.
+  //   - Transitions from AwaitingConnection to Released when connection establishment
+  //     fails.
+  //   - Transitions from AwaitingAcceptanceOrCoupling to Accepted when it is accepted.
+  //   - Transitions from AwaitingAcceptanceOrCoupling to Released when it is coupled to
+  //     another web socket.
+  //   - Transitions from Accepted to Released when outgoing pump is done and either both
+  //     directions have seen "close" messages or an error has occurred.
+  IoOwn<Native> farNative;
 
   // The other end of a WebSocketPair, when applicable. Held as a WeakRef to avoid a
   // strong-ref cycle that would prevent GC of either end.

@@ -25,14 +25,21 @@ import unsafe from 'workerd:unsafe';
 const MODE = env.MODE;
 
 // Top-level state every case creates. Each object is a JSG resource whose C++ side the snapshot
-// carries either as a snapshotClone() (Headers, URL, TextDecoder) or by recreating a stateless
-// type (TextEncoder, Crypto, SubtleCrypto, Navigator).
+// carries either as a snapshotClone() (Headers, URL) or by recreating a stateless type (Crypto,
+// SubtleCrypto, Navigator), except TextEncoder and TextDecoder: only @all-autogates runs the
+// pipeline, and the TS_TEXT_ENCODER / TS_TEXT_DECODER autogates make them the bootstrap's
+// TypeScript classes there (an idle TextDecoder holds no native state or a flushed
+// TextDecoderState whose SnapshotTransfer clones it, while a mid-stream one refuses).
 const headers = new Headers({ 'x-a': '1', 'content-type': 'text/plain' });
 headers.append('x-a', '2');
 const url = new URL('https://example.com/p/a/t/h?query=string&x=1#hash');
 const encoder = new TextEncoder();
-// An ICU decoder, and a windows-1252 one (a LegacyDecoder).
+// Without TS_TEXT_DECODER these are ICU/LegacyDecoders; under it, they are TypeScript
+// TextDecoders (flushedDecoder also retains an idle TextDecoderState across the snapshot).
 const decoder = new TextDecoder('utf-8', { fatal: true });
+const flushedDecoder = new TextDecoder('utf-8', { fatal: true });
+flushedDecoder.decode(new Uint8Array([0xc3]), { stream: true });
+flushedDecoder.decode(new Uint8Array([0xa9]));
 const legacyDecoder = new TextDecoder('windows-1252');
 const cryptoAtTopLevel = crypto;
 const subtle = crypto.subtle;
@@ -71,6 +78,18 @@ switch (MODE) {
     // A decoder with the first byte of a two-byte character pending.
     kept = new TextDecoder();
     kept.decode(new Uint8Array([0xc3]), { stream: true });
+    break;
+  case 'cjk-legacy-decoder':
+    // A CJK decoder with disable_text_decoder_cjk_decoder: under @all-autogates (which enables
+    // TS_TEXT_DECODER and the snapshot pipeline), an idle legacy CJK decoder has no native #state
+    // and crosses snapshots as a pure JS object.
+    kept = new TextDecoder('shift_jis');
+    break;
+  case 'midstream-cjk-legacy-decoder':
+    // Same CJK decoder left mid-stream: under @all-autogates its Rust TextDecoderState refuses
+    // the snapshot via can_snapshot() returning false while mid_stream.
+    kept = new TextDecoder('shift_jis');
+    kept.decode(new Uint8Array([0x82]), { stream: true });
     break;
   case 'searchparams':
     // The C++ URLSearchParams is not transferable either. URL::snapshotClone() drops the one it
@@ -189,6 +208,10 @@ async function checks() {
     encoder: encoder.encode('héllo').length === 6,
     decoder:
       decoder.fatal && decoder.decode(encoder.encode('héllo')) === 'héllo',
+    flushedDecoder:
+      flushedDecoder.fatal &&
+      flushedDecoder.decode(new Uint8Array([0xc3]), { stream: true }) === '' &&
+      flushedDecoder.decode(new Uint8Array([0xa9])) === 'é',
     legacyDecoder:
       legacyDecoder.encoding === 'windows-1252' &&
       legacyDecoder.decode(new Uint8Array([0x80])) === '€',
@@ -223,6 +246,15 @@ async function checks() {
       break;
     case 'midstream-decoder':
       result.midStreamDecoder = kept.decode(new Uint8Array([0xa9])) === 'é';
+      break;
+    case 'cjk-legacy-decoder':
+      result.cjkLegacyDecoder =
+        kept.encoding === 'shift_jis' &&
+        kept.decode(new Uint8Array([0x82, 0xa0])) === 'あ';
+      break;
+    case 'midstream-cjk-legacy-decoder':
+      result.midStreamCjkLegacyDecoder =
+        kept.decode(new Uint8Array([0xa0])) === 'あ';
       break;
     case 'abort':
       result.abortSignalIdentity = controller.signal === kept;
@@ -319,6 +351,12 @@ export async function report(extraChecks = {}) {
   return {
     mode: MODE,
     snapshotUsed: unsafe.startedFromStartupSnapshot(),
+    // Whether this Worker's streams are the TypeScript implementation: under the TS_WEB_STREAMS
+    // autogate they are for every Worker, the cpp-streams cases included. User code cannot read
+    // an autogate, but unlike a JSG class, a TypeScript class's source text is not [native code].
+    tsStreams: !Function.prototype.toString
+      .call(ReadableStream)
+      .includes('[native code]'),
     envKeys: Object.keys(env),
     checks: { ...(await checks()), ...extraChecks },
   };
@@ -341,9 +379,16 @@ export class Counter extends DurableObject {
 }
 
 async function test(ctrl, env) {
-  // The runner went through the same pipeline as the cases: whether it was started from a
-  // snapshot says whether the pipeline is on in this variant.
-  const pipelineOn = unsafe.startedFromStartupSnapshot();
+  // Only the @all-autogates variant runs the pipeline, and TEST_WORKERD is on exactly there. The
+  // runner went through the same pipeline as the cases, so it must have started from the
+  // snapshot exactly when the pipeline is on; otherwise its top level is not transferable, and
+  // every case would be checked against a pipeline that is off.
+  const pipelineOn = unsafe.isTestAutogateEnabled();
+  strictEqual(
+    unsafe.startedFromStartupSnapshot(),
+    pipelineOn,
+    'runner: snapshotUsed'
+  );
   // Whether URL is the TypeScript implementation (the TS_URL autogate), which decides whether the
   // searchparams case can be carried. User code cannot read an autogate, but unlike a JSG class,
   // a TypeScript class's source text is not [native code].
@@ -373,6 +418,7 @@ async function test(ctrl, env) {
     // node:fs and node:url: the module scope reaches UrlUtil, a Rust JSG resource
     // (src/rust/api/url.rs) marked snapshot_stateless.
     'fs',
+    'cjk-legacy-decoder',
     ...(tsUrl ? ['searchparams'] : []),
   ];
   // Cases that fail the zygote: always plain Workers.
@@ -380,18 +426,31 @@ async function test(ctrl, env) {
     'unclonable',
     ...(tsUrl ? [] : ['searchparams']),
     'midstream-decoder',
-    // C++ streams left awaiting a promise: a C++ continuation the snapshot cannot carry.
-    'cpp-streams-pending-pull',
-    'cpp-streams-pending-cancel',
+    'midstream-cjk-legacy-decoder',
     // A recorded performance entry is JavaScript state the clone cannot carry.
     'performance-entries',
   ];
+  // Streams the top level leaves awaiting a promise. A C++ stream chains a C++ continuation onto
+  // it, which the snapshot cannot carry, so the case is a plain Worker. Under the TS_WEB_STREAMS
+  // autogate the case gets TypeScript streams, whose continuations are JavaScript reactions the
+  // snapshot carries; the case's report says which it got.
+  const pendingStreams = [
+    'cpp-streams-pending-pull',
+    'cpp-streams-pending-cancel',
+  ];
 
+  // expectedSnapshotUsed is a boolean, or a function of the case's report.
   const run = async (name, expectedSnapshotUsed) => {
     const response = await env[name].fetch('http://case/');
     const r = await response.json();
     strictEqual(r.mode, name);
-    strictEqual(r.snapshotUsed, expectedSnapshotUsed, `${name}: snapshotUsed`);
+    strictEqual(
+      r.snapshotUsed,
+      typeof expectedSnapshotUsed === 'function'
+        ? expectedSnapshotUsed(r)
+        : expectedSnapshotUsed,
+      `${name}: snapshotUsed`
+    );
     for (const [check, value] of Object.entries(r.checks)) {
       strictEqual(value, true, `${name}: ${check}`);
     }
@@ -410,6 +469,9 @@ async function test(ctrl, env) {
   }
   for (const name of fallback) {
     await run(name, false);
+  }
+  for (const name of pendingStreams) {
+    await run(name, (r) => pipelineOn && r.tsStreams);
   }
 }
 

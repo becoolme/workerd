@@ -55,6 +55,7 @@ ActorSqlite::ActorSqlite(kj::Own<SqliteDatabase> dbParam,
       debugAlarmSync(debugAlarmSyncParam) {
   db->onWrite(KJ_BIND_METHOD(*this, onWrite));
   db->onCriticalError(KJ_BIND_METHOD(*this, onCriticalError));
+  committedAlarm = metadata.getAlarm();
   lastConfirmedAlarmDbState = metadata.getAlarm();
 
   // Because we preserve an invariant that scheduled alarms are always at or earlier than
@@ -89,6 +90,7 @@ void ActorSqlite::ImplicitTxn::commit() {
   if (!committed) {
     parent.commitTxn.run();
     committed = true;
+    parent.recordCommittedAlarm();
   }
 }
 
@@ -151,6 +153,9 @@ ActorSqlite::ExplicitTxn::ExplicitTxn(ActorSqlite& actorSqlite): actorSqlite(act
       {.regulator = SqliteDatabase::TRUSTED}, kj::str("SAVEPOINT _cf_savepoint_", depth));
 }
 ActorSqlite::ExplicitTxn::~ExplicitTxn() noexcept(false) {
+  // Declared first so that it runs last, once `currentTxn` no longer refers to this transaction.
+  KJ_DEFER(if (parent == kj::none) { actorSqlite.commitIfStillScheduled(); });
+
   KJ_DEFER([&]() noexcept {
     // We'd better crash if any of this state update fails, otherwise dangling pointers.
 
@@ -221,7 +226,8 @@ void ActorSqlite::ExplicitTxn::commitImpl() {
   // Start the schedule request before root transaction commit(), for correctness in workerd.
   kj::Maybe<PrecommitAlarmState> precommitAlarmState;
   if (parent == kj::none) {
-    precommitAlarmState = actorSqlite.startPrecommitAlarmScheduling();
+    precommitAlarmState =
+        actorSqlite.startPrecommitAlarmScheduling(actorSqlite.metadata.getAlarm());
   }
 
   actorSqlite.db->run(
@@ -236,8 +242,14 @@ void ActorSqlite::ExplicitTxn::commitImpl() {
       p->someWriteConfirmed = true;
     }
   } else {
+    actorSqlite.recordCommittedAlarm();
     if (alarmDirty) {
       actorSqlite.haveDeferredDelete = false;
+    }
+    if (actorSqlite.commitScheduledInExplicitTxn) {
+      // This is the commit that scheduleCommit() asked for.
+      actorSqlite.commitScheduledInExplicitTxn = false;
+      someWriteConfirmed = true;
     }
 
     // We committed the root transaction, so it's time to signal any replication layer and lock
@@ -333,6 +345,30 @@ void ActorSqlite::blockTransaction(kj::Promise<void> promise) {
   }));
 }
 
+kj::Promise<void> ActorSqlite::scheduleCommit(SpanParent traceSpan) {
+  requireNotBroken();
+  // Capture trace span for the output gate lock hold trace.
+  currentCommitSpan = kj::mv(traceSpan);
+  if (currentTxn.is<ExplicitTxn*>()) {
+    commitScheduledInExplicitTxn = true;
+    return kj::READY_NOW;
+  }
+  onWrite(/*allowUnconfirmed=*/false);
+  return lastCommit.addBranch();
+}
+
+void ActorSqlite::commitIfStillScheduled() {
+  if (!commitScheduledInExplicitTxn) return;
+  commitScheduledInExplicitTxn = false;
+
+  // This runs in a destructor, so a failure to schedule the commit breaks the output gate instead
+  // of propagating. That includes an actor that broke during the transaction: scheduleCommit()
+  // already accepted the request, so there is no caller left to tell.
+  KJ_IF_SOME(e, kj::runCatchingExceptions([this]() { onWrite(/*allowUnconfirmed=*/false); })) {
+    commitTasks.add(outputGate.lockWhile(kj::Promise<void>(kj::mv(e)), nullptr));
+  }
+}
+
 void ActorSqlite::startImplicitTxn() {
   auto txn = kj::heap<ImplicitTxn>(*this);
 
@@ -368,7 +404,7 @@ kj::Promise<void> ActorSqlite::startImplicitTxnImpl(kj::Own<ImplicitTxn> txn) {
   requireNotBroken();
 
   // Start the schedule request before commit(), for correctness in workerd.
-  auto precommitAlarmState = startPrecommitAlarmScheduling();
+  auto precommitAlarmState = startPrecommitAlarmScheduling(metadata.getAlarm());
 
   try {
     txn->commit();
@@ -447,6 +483,41 @@ kj::Promise<void> ActorSqlite::requestScheduledAlarm(
   });
 }
 
+void ActorSqlite::trackLaterAlarmRequest(kj::Promise<void> settled) {
+  ++laterAlarmRequestsStarted;
+  // Wait for any earlier tracked request too, so `alarmLaterInFlight` resolves only once both
+  // finish, even if a scheduler completes a later request before an earlier one.
+  auto done = laterAlarmRequestsFinished < laterAlarmRequestsStarted - 1
+      ? kj::joinPromises(kj::arr(alarmLaterInFlight.addBranch(), kj::mv(settled)))
+      : kj::mv(settled);
+  alarmLaterInFlight = kj::mv(done)
+                           .then([weakThis = addWeakToThis()]() {
+    // Counted before the fork resolves, so that every branch sees it.
+    KJ_IF_SOME(self, weakThis.tryGet()) {
+      ++self.laterAlarmRequestsFinished;
+    }
+  }).fork();
+}
+
+kj::Promise<void> ActorSqlite::rescheduleTrackedAlarm(kj::Maybe<kj::Date> targetTime) {
+  // Issue a single requestScheduledAlarm call, fork it, and use one branch for tracking (with
+  // error catching so the chain remains usable) and the other for the caller (which propagates
+  // errors). We track it directly here rather than using scheduleLaterAlarm() because callers
+  // need that separate uncaught branch.
+  auto schedulingPromise = requestScheduledAlarm(targetTime, alarmLaterInFlight.addBranch()).fork();
+  // Clear any stale pending time so that when the existing completion handler fires it does not
+  // start a redundant scheduleLaterAlarm for the same time that we are already scheduling.
+  pendingLaterAlarmTime = kj::none;
+  trackLaterAlarmRequest(schedulingPromise.addBranch().catch_([](kj::Exception&& e) {
+    // If an exception occurs when scheduling the alarm later, it's OK -- the alarm will
+    // eventually fire at the earlier time, and the rescheduling will be retried.
+    // We catch here to prevent the chain from breaking on errors.
+    LOG_WARNING_PERIODICALLY("NOSENTRY SQLite reschedule later alarm failed", e);
+  }));
+  commitTasks.add(alarmLaterInFlight.addBranch());
+  return schedulingPromise.addBranch();
+}
+
 void ActorSqlite::scheduleLaterAlarm(kj::Maybe<kj::Date> newAlarmTime, SpanParent parentSpan) {
   if (alarmLaterIsInFlight) {
     // There's already a move-later request in-flight. Just store the desired time; the in-flight
@@ -456,21 +527,25 @@ void ActorSqlite::scheduleLaterAlarm(kj::Maybe<kj::Date> newAlarmTime, SpanParen
     return;
   }
 
+  // Requested before the state below changes, so that if scheduleRun() throws synchronously, no
+  // request is left in flight that later commits and sync() would wait on forever.
+  auto request = requestScheduledAlarm(newAlarmTime, alarmLaterInFlight.addBranch());
   alarmLaterIsInFlight = true;
-  alarmLaterInFlight = requestScheduledAlarm(newAlarmTime, alarmLaterInFlight.addBranch())
-                           .attach(parentSpan.newChild("actor_sqlite_alarm_sync"_kjc))
-                           .catch_([](kj::Exception&& e) {
+  auto settled = kj::mv(request)
+                     .attach(parentSpan.newChild("actor_sqlite_alarm_sync"_kjc))
+                     .catch_([](kj::Exception&& e) {
     // If an exception occurs when scheduling the alarm later, it's OK -- the alarm will
     // eventually fire at the earlier time, and the rescheduling will be retried.
     // We catch here to prevent the chain from breaking on errors.
     LOG_WARNING_PERIODICALLY("NOSENTRY SQLite reschedule later alarm failed", e);
-  }).fork();
+  });
+  trackLaterAlarmRequest(kj::mv(settled));
 
   commitTasks.add(alarmLaterInFlight.addBranch()
                       .then([this]() {
     alarmLaterIsInFlight = false;
     KJ_IF_SOME(nextTime, kj::mv(pendingLaterAlarmTime)) {
-      if (!willFireEarlier(metadata.getAlarm(), nextTime)) {
+      if (!willFireEarlier(committedAlarm, nextTime)) {
         scheduleLaterAlarm(nextTime, nullptr);
       }
     }
@@ -481,10 +556,33 @@ void ActorSqlite::scheduleLaterAlarm(kj::Maybe<kj::Date> newAlarmTime, SpanParen
   }));
 }
 
-ActorSqlite::PrecommitAlarmState ActorSqlite::startPrecommitAlarmScheduling() {
+kj::Promise<void> ActorSqlite::whenCurrentLaterAlarmRequestsFinished() {
+  // A commit either started a request, or, if one was in flight, left its time in
+  // pendingLaterAlarmTime for the request that starts once that one finishes.
+  return whenLaterAlarmRequestsFinished(
+      laterAlarmRequestsStarted + (pendingLaterAlarmTime == kj::none ? 0 : 1));
+}
+
+kj::Promise<void> ActorSqlite::whenLaterAlarmRequestsFinished(uint64_t count) {
+  // The request counted on may never start, e.g. when a commit that moves the alarm earlier drops
+  // the pending time. That commit requests its own alarm before it commits.
+  if (laterAlarmRequestsFinished >= count ||
+      (laterAlarmRequestsFinished == laterAlarmRequestsStarted && !alarmLaterIsInFlight)) {
+    return kj::READY_NOW;
+  }
+  return alarmLaterInFlight.addBranch().then(
+      [weakThis = addWeakToThis(), count]() -> kj::Promise<void> {
+    KJ_IF_SOME(self, weakThis.tryGet()) {
+      return self.whenLaterAlarmRequestsFinished(count);
+    }
+    return kj::READY_NOW;
+  });
+}
+
+ActorSqlite::PrecommitAlarmState ActorSqlite::startPrecommitAlarmScheduling(
+    kj::Maybe<kj::Date> alarmToCommit) {
   PrecommitAlarmState state;
-  if (pendingCommit == kj::none &&
-      willFireEarlier(metadata.getAlarm(), alarmScheduledNoLaterThan)) {
+  if (pendingCommit == kj::none && willFireEarlier(alarmToCommit, alarmScheduledNoLaterThan)) {
     // We must wait on the `alarmLaterInFlight` promise here, otherwise, if there is an in-flight
     // "move later" alarm task and it fails, our "move earlier" alarm might interleave, succeed,
     // and be followed by a retry of the in-flight "move later" alarm. This happens because "move later"
@@ -497,10 +595,21 @@ ActorSqlite::PrecommitAlarmState ActorSqlite::startPrecommitAlarmScheduling() {
     // scheduleLaterAlarm completion handler from starting a concurrent scheduleRun
     // when it drains pendingLaterAlarmTime after the current in-flight request resolves.
     pendingLaterAlarmTime = kj::none;
-    state.schedulingPromise =
-        requestScheduledAlarm(metadata.getAlarm(), alarmLaterInFlight.addBranch());
+    state.schedulingPromise = requestScheduledAlarm(alarmToCommit, alarmLaterInFlight.addBranch());
   }
   return kj::mv(state);
+}
+
+void ActorSqlite::recordCommittedAlarm() {
+  auto newAlarm = metadata.getAlarm();
+  if (newAlarm != committedAlarm) {
+    committedAlarm = kj::mv(newAlarm);
+    ++alarmVersion;
+    if (debugAlarmSync) {
+      KJ_LOG(WARNING, "NOSENTRY DEBUG_ALARM: committed alarm changed", logDate(committedAlarm),
+          alarmVersion);
+    }
+  }
 }
 
 kj::Promise<void> ActorSqlite::commitImpl(
@@ -521,6 +630,10 @@ kj::Promise<void> ActorSqlite::commitImpl(
     // If an earlier commitImpl() invocation is already in the process of updating precommit
     // alarms but has not yet made the commitCallback() call, it should be OK to wait on it to
     // perform the precommit alarm update and db commit for this invocation, too.
+    //
+    // scheduleCommit() depends on that callback not having started yet: it promises a callback
+    // that starts after the call. `pendingCommit` is cleared in the same turn that invokes the
+    // callback, so a commit never merges with one whose callback is already in flight.
     kj::Maybe<kj::Date> alarmBeforeMerge;
     if (debugAlarmSync) {
       alarmBeforeMerge = metadata.getAlarm();
@@ -560,12 +673,12 @@ kj::Promise<void> ActorSqlite::commitImpl(
   // that the successfully scheduled alarm time is always earlier or equal to the alarm state in
   // the successfully persisted db.
   int syncIterations = 0;
-  auto startAlarmState = metadata.getAlarm();
-  while (willFireEarlier(metadata.getAlarm(), alarmScheduledNoLaterThan)) {
+  auto startAlarmState = committedAlarm;
+  while (willFireEarlier(committedAlarm, alarmScheduledNoLaterThan)) {
     auto alarmSpan = commitSpan.newChild("actor_sqlite_alarm_sync"_kjc);
     if (debugAlarmSync) {
       haveAlarmForDebug = true;
-      auto currentAlarmState = metadata.getAlarm();
+      auto currentAlarmState = committedAlarm;
       KJ_LOG(WARNING, "NOSENTRY DEBUG_ALARM: Move earlier loop iteration", syncIterations,
           logDate(currentAlarmState), logDate(alarmScheduledNoLaterThan), alarmVersion);
     }
@@ -581,18 +694,18 @@ kj::Promise<void> ActorSqlite::commitImpl(
     // calling addBranch() on a resolved ForkedPromise, the continuation would be evaluated on a
     // future turn of the event loop. That means we're going to suspend, even if the promise is
     // ready, which means we'd take a performance hit.
-    co_await requestScheduledAlarm(metadata.getAlarm(), kj::READY_NOW);
+    co_await requestScheduledAlarm(committedAlarm, kj::READY_NOW);
     syncIterations++;
   }
   if (debugAlarmSync && syncIterations > 0) {
     KJ_LOG(WARNING, "NOSENTRY DEBUG_ALARM: Move earlier loop complete", logDate(startAlarmState),
-        "ended_with", logDate(metadata.getAlarm()), "iterations", syncIterations, alarmVersion);
+        "ended_with", logDate(committedAlarm), "iterations", syncIterations, alarmVersion);
   }
 
   // Issue the commitCallback() request to persist the db state, then synchronously clear the
   // pending commit so that the next commitImpl() invocation starts its own set of precommit alarm
   // updates and db commit.
-  auto alarmStateForCommit = metadata.getAlarm();
+  auto alarmStateForCommit = committedAlarm;
 
   // Capture the alarm version before going async to detect concurrent alarm changes. If the
   // alarmVersion changes while we are in-flight, we should skip attempting any move-later alarm
@@ -688,7 +801,6 @@ void ActorSqlite::maybeDeleteDeferredAlarm() {
       currentCommitSpan = kj::mv(deferredAlarmSpan);
       // the safe thing to do is to require confirmation.
       if (metadata.setAlarm(kj::none, /*allowUnconfirmed=*/false)) {
-        ++alarmVersion;
         if (debugAlarmSync) {
           KJ_LOG(WARNING, "NOSENTRY DEBUG_ALARM: maybeDeleteDeferredAlarm cleared alarm",
               alarmVersion);
@@ -828,11 +940,7 @@ kj::Maybe<kj::Promise<void>> ActorSqlite::setAlarm(
   // TODO(someday): When deleting alarm data in an otherwise empty database, clear the database to
   // free up resources?
 
-  // Only increment version counter if the alarm value actually changed. This is important because
-  // if the value didn't change, no SQLite write occurs, so no implicit transaction is started,
-  // and we don't want to invalidate in-flight commits without a replacement commit.
   if (metadata.setAlarm(newAlarmTime, options.allowUnconfirmed)) {
-    ++alarmVersion;
     if (debugAlarmSync) {
       KJ_LOG(WARNING, "NOSENTRY DEBUG_ALARM: setAlarm called", logDate(newAlarmTime), alarmVersion);
     }
@@ -923,9 +1031,9 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
       } else {
         // Use commitImpl() rather than commitCallback() so that alarm scheduling is handled.
         // This is important when deleteAll() deletes an alarm: commitImpl() detects that
-        // metadata.getAlarm() moved to kj::none and notifies the scheduler via
+        // committedAlarm moved to kj::none and notifies the scheduler via
         // requestScheduledAlarm(kj::none, ...).
-        auto precommitAlarmState = self.startPrecommitAlarmScheduling();
+        auto precommitAlarmState = self.startPrecommitAlarmScheduling(self.committedAlarm);
         return self.commitImpl(kj::mv(precommitAlarmState), self.currentCommitSpan.addRef());
       }
     }),
@@ -934,17 +1042,16 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
   }
 
   uint count = kv.deleteAll();
+  recordCommittedAlarm();
 
   // Reset alarm state, if necessary.  If no alarm is set, OK to just leave metadata table
   // uninitialized.
   if (localAlarmState != kj::none) {
     if (deleteAllOptions.deleteAlarm) {
-      // The caller wants the alarm deleted along with KV data. Since kv.deleteAll() already
-      // wiped the database (including the alarm metadata), metadata.getAlarm() will naturally
-      // return kj::none without creating any tables or rows. Increment alarmVersion so in‑flight
-      // commits don’t perform stale post‑commit alarm scheduling, and the deleteAll commit can sync
-      // cancellation.
-      ++alarmVersion;
+      // The caller wants the alarm deleted along with KV data. kv.deleteAll() already wiped the
+      // database (including the alarm metadata), so metadata.getAlarm() returns kj::none without
+      // creating any tables or rows, and recordCommittedAlarm() above updated committedAlarm and
+      // alarmVersion so in-flight commits don't perform stale post-commit alarm scheduling.
       haveDeferredDelete = false;
     } else {
       // TODO(correctness): Since workerd doesn't have a separate durability step, in the unlikely
@@ -952,7 +1059,6 @@ ActorCacheInterface::DeleteAllResults ActorSqlite::deleteAll(
       // current alarm state when running under workerd.  Not sure if there's a practical way to avoid
       // this.
       if (metadata.setAlarm(localAlarmState, options.allowUnconfirmed)) {
-        ++alarmVersion;
         if (debugAlarmSync) {
           KJ_LOG(WARNING, "NOSENTRY DEBUG_ALARM: deleteAll restored alarm",
               logDate(localAlarmState), alarmVersion);
@@ -1053,26 +1159,7 @@ kj::OneOf<ActorSqlite::CancelAlarmHandler, ActorSqlite::RunAlarmHandler> ActorSq
             "NOSENTRY SQLite alarm handler canceled with requestScheduledAlarm.", scheduledTime,
             localAlarmState.orDefault(kj::UNIX_EPOCH), actorId);
 
-        // Since we're requesting to move the alarm time to later, we need to update the
-        // alarmLaterInFlight promise. We issue a single requestScheduledAlarm call, fork it,
-        // and use one branch for alarmLaterInFlight (with error catching so the fork remains
-        // usable) and the other for the CancelAlarmHandler return value (which propagates
-        // errors to the caller). We directly update alarmLaterInFlight here rather than using
-        // scheduleLaterAlarm(), because we need that separate un-caught branch.
-        auto schedulingPromise =
-            requestScheduledAlarm(localAlarmState, alarmLaterInFlight.addBranch()).fork();
-        // Clear any stale pending time so that when the existing completion handler
-        // fires it does not start a redundant scheduleLaterAlarm for the same time that
-        // armAlarmHandler is already scheduling.
-        pendingLaterAlarmTime = kj::none;
-        alarmLaterInFlight = schedulingPromise.addBranch()
-                                 .catch_([](kj::Exception&& e) {
-          // If an exception occurs when scheduling the alarm later, it's OK -- the alarm will
-          // eventually fire at the earlier time, and the rescheduling will be retried.
-          // We catch here to prevent the chain from breaking on errors.
-          LOG_WARNING_PERIODICALLY("NOSENTRY SQLite reschedule later alarm failed", e);
-        }).fork();
-        return CancelAlarmHandler{.waitBeforeCancel = schedulingPromise.addBranch()};
+        return CancelAlarmHandler{.waitBeforeCancel = rescheduleTrackedAlarm(localAlarmState)};
       } else {
         // We have a clean local alarm time that is earlier than the handler's scheduled time,
         // which suggests that either the alarm manager is working with stale data or that local
@@ -1122,25 +1209,48 @@ void ActorSqlite::cancelDeferredAlarmDeletion() {
 
 kj::Promise<kj::Maybe<kj::Date>> ActorSqlite::abandonAlarm(kj::Date scheduledTime) {
   // Called when AlarmManager has given up retrying an alarm after too many counted failures.
-  // Clear the alarm from SQLite so getAlarm() returns null instead of a stale time.
-  // Only clear if SQLite currently has the exact alarm being abandoned and we're not mid-handler.
-  // The time check guards against the race where the user set a new alarm (which always has a
-  // time >= now() > scheduledTime due to past-time clamping in setAlarm) before this call arrived.
+  // Wait for any in-flight storage commits before inspecting the alarm so we neither dirty-read an
+  // uncommitted write nor clear a commit that is about to replace the alarm.
+  do {
+    requireNotBroken();
+    KJ_REQUIRE(!currentTxn.is<ExplicitTxn*>(),
+        "abandonAlarm() cannot run while an explicit transaction is open");
+    if (inAlarmHandler) {
+      // Shouldn't happen -- AlarmManager shouldn't call abandonAlarm while a handler is running.
+      LOG_WARNING_ONCE("abandonAlarm called while alarm handler is still running");
+      co_return kj::none;
+    }
+    co_await KJ_ASSERT_NONNULL(onNoPendingFlush(nullptr));
+  } while (currentTxn.is<ImplicitTxn*>() || deleteAllCommitScheduled ||
+      committedAlarm != lastConfirmedAlarmDbState);
+
+  requireNotBroken();
+  KJ_REQUIRE(!currentTxn.is<ExplicitTxn*>(),
+      "abandonAlarm() cannot run while an explicit transaction is open");
   if (inAlarmHandler) {
-    // Shouldn't happen -- AlarmManager shouldn't call abandonAlarm while a handler is running.
     LOG_WARNING_ONCE("abandonAlarm called while alarm handler is still running");
-    return kj::Maybe<kj::Date>(kj::none);
+    co_return kj::none;
   }
+
   KJ_IF_SOME(storedTime, metadata.getAlarm()) {
     if (storedTime == scheduledTime) {
       setAlarm(kj::none, {}, nullptr);
-      return kj::Maybe<kj::Date>(kj::none);
+      // Wait until clearing the alarm from SQLite has durably committed before reporting that the
+      // alarm is clear. That also initiates scheduleLaterAlarm(kj::none) to delete the scheduler's
+      // alarm row; if the commit fails, the error propagates so AlarmManager retries rather than
+      // treating the alarm as cleared.
+      co_await KJ_ASSERT_NONNULL(onNoPendingFlush(nullptr));
+      co_return kj::none;
     } else {
-      // The user set a different alarm. Return it so AlarmManager can re-register.
-      return kj::Maybe<kj::Date>(storedTime);
+      // The actor holds a different committed alarm. Push it to the alarm scheduler before
+      // replying so the scheduler's stored row cannot stay stuck at `scheduledTime` (for instance
+      // if an earlier move-later sync failed or an overdue alarm bypassed sync in
+      // armAlarmHandler()).
+      co_await rescheduleTrackedAlarm(storedTime);
+      co_return storedTime;
     }
   }
-  return kj::Maybe<kj::Date>(kj::none);
+  co_return kj::none;
 }
 
 kj::Maybe<kj::Promise<void>> ActorSqlite::onNoPendingFlush(SpanParent parentSpan) {
@@ -1151,8 +1261,30 @@ kj::Maybe<kj::Promise<void>> ActorSqlite::onNoPendingFlush(SpanParent parentSpan
   // formed. We join with the outputGate because there are a lot of edge cases where we break the
   // output gate and it's easiest to catch all of those instances here rather than updating
   // everything to also break lastCommit.
-  return kj::joinPromisesFailFast(
-      kj::arr(lastCommit.addBranch(), outputGate.wait(kj::mv(parentSpan))));
+  //
+  // sync() also waits for the alarm scheduler to have the alarm as of that commit. A commit that
+  // moves the alarm later requests the new time only once it has committed, so lastCommit can
+  // resolve first. Until that request finishes, the scheduler may have only the earlier alarm. Once
+  // that alarm's handler completes, or aborts without a retry, the scheduler drops it, so if the
+  // request is then canceled, e.g. by an abort, or fails, the new alarm is left only in the
+  // database.
+  //
+  // When the database has no alarm, sync() doesn't wait for the scheduler: if the scheduler still
+  // runs an alarm that the database no longer has, armAlarmHandler() cancels its handler and
+  // requests the deletion again.
+  kj::Promise<void> committed = lastCommit.addBranch();
+  if (committedAlarm != kj::none || metadata.getAlarm() != kj::none) {
+    committed = committed.then([weakThis = addWeakToThis()]() -> kj::Promise<void> {
+      KJ_IF_SOME(self, weakThis.tryGet()) {
+        if (self.committedAlarm == kj::none) {
+          return kj::READY_NOW;
+        }
+        return self.whenCurrentLaterAlarmRequestsFinished();
+      }
+      return kj::READY_NOW;
+    });
+  }
+  return kj::joinPromisesFailFast(kj::arr(kj::mv(committed), outputGate.wait(kj::mv(parentSpan))));
 }
 
 kj::Promise<kj::String> ActorSqlite::getCurrentBookmark(SpanParent parentSpan) {

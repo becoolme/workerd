@@ -9,6 +9,7 @@
 
 #include <workerd/api/util.h>
 #include <workerd/io/features.h>
+#include <workerd/util/strong-bool.h>
 
 #include <openssl/bn.h>
 #include <openssl/crypto.h>
@@ -131,6 +132,10 @@ kj::Maybe<Ec> Ec::tryGetEc(const EVP_PKEY* key) {
 
 // =====================================================================================
 // ECDSA & ECDH
+
+// Spec-required JWK checks that Workers might already rely on skipping, gated on pedantic_wpt:
+// an EC key's "crv" must match namedCurve, and an OKP private key's "x" must match "d".
+WD_STRONG_BOOL(StrictJwk);
 
 namespace {
 
@@ -556,8 +561,16 @@ AsymmetricKeyData importEllipticRaw(jsg::Lock& js,
   return AsymmetricKeyData{kj::mv(evpPkey), KeyType::PUBLIC, usages};
 }
 
-kj::Own<EVP_PKEY> ellipticJwkReader(
-    int curveId, SubtleCrypto::JsonWebKey&& keyDataJwk, kj::StringPtr normalizedName) {
+StrictJwk isStrictJwk(jsg::Lock& js) {
+  return StrictJwk(FeatureFlags::get(js).getPedanticWpt());
+}
+
+// `namedCurve` is the JWK "crv" name of an EC curve; it is unused for OKP curves.
+kj::Own<EVP_PKEY> ellipticJwkReader(int curveId,
+    kj::StringPtr namedCurve,
+    SubtleCrypto::JsonWebKey&& keyDataJwk,
+    kj::StringPtr normalizedName,
+    StrictJwk strict) {
   if (curveId == NID_ED25519 || curveId == NID_X25519) {
     auto evpId = curveId == NID_X25519 ? EVP_PKEY_X25519 : EVP_PKEY_ED25519;
     auto curveName = curveId == NID_X25519 ? "X25519" : "Ed25519";
@@ -595,22 +608,41 @@ kj::Own<EVP_PKEY> ellipticJwkReader(
     // >  The parameter "x" MUST be present and contain the public key encoded using the base64url
     // >  [RFC4648] encoding.
     // https://tools.ietf.org/html/draft-ietf-jose-cfrg-curves-06
-    // ... but there's nothing really to do beside enforce that it's set? The NodeJS implementation
-    // seems to throw it away when a private key is provided.
+    // Under pedantic_wpt, Web Crypto's check that "x" matches the public key derived from "d" is
+    // enforced below. Otherwise "x" is only required to be present, as Node.js does.
 
     auto d = UNWRAP_JWK_BIGNUM(kj::mv(keyDataJwk.d), DOMDataError, "Invalid ", curveName,
         " key in JSON Web Key; missing or invalid private key component (\"d\").");
     JSG_REQUIRE(d.size() == 32, DOMDataError, "Invalid length ", d.size(), " for private key");
 
-    return OSSLCALL_OWN(EVP_PKEY, EVP_PKEY_new_raw_private_key(evpId, nullptr, d.begin(), d.size()),
-        InternalDOMOperationError, "Failed to construct ", crv, " private key",
-        internalDescribeOpensslErrors());
+    auto privateKey =
+        OSSLCALL_OWN(EVP_PKEY, EVP_PKEY_new_raw_private_key(evpId, nullptr, d.begin(), d.size()),
+            InternalDOMOperationError, "Failed to construct ", crv, " private key",
+            internalDescribeOpensslErrors());
+
+    if (strict) {
+      kj::byte derived[32]{};
+      size_t derivedLen = sizeof(derived);
+      OSSLCALL(EVP_PKEY_get_raw_public_key(privateKey.get(), derived, &derivedLen));
+      JSG_REQUIRE(kj::arrayPtr(derived, derivedLen) == x.asPtr(), DOMDataError, "Invalid ", crv,
+          " key in JSON Web Key; public key component (\"x\") does not match the private key "
+          "component (\"d\").");
+    }
+
+    return privateKey;
   }
 
   JSG_REQUIRE(keyDataJwk.kty == "EC", DOMDataError,
       "Elliptic curve \"jwk\" key import requires a JSON Web Key with Key Type parameter "
       "\"kty\" (\"",
       keyDataJwk.kty, "\") equal to \"EC\".");
+
+  if (strict) {
+    auto& crv = JSG_REQUIRE_NONNULL(
+        keyDataJwk.crv, DOMDataError, "Missing field \"crv\" for ", namedCurve, " key.");
+    JSG_REQUIRE(crv == namedCurve, DOMDataError, "JSON Web Key curve parameter \"crv\" (\"", crv,
+        "\") does not match requested curve \"", namedCurve, "\".");
+  }
 
   if (normalizedName == "ECDSA") {
     KJ_IF_SOME(alg, keyDataJwk.alg) {
@@ -712,9 +744,11 @@ kj::Own<CryptoKey::Impl> CryptoKey::Impl::importEcdsa(jsg::Lock& js,
       return importAsymmetricForWebCrypto(js, format, kj::mv(keyData), normalizedName, extractable,
           keyUsages,
           // Verbose lambda capture needed because: https://bugs.llvm.org/show_bug.cgi?id=35984
-          [curveId = curveId, normalizedName = kj::str(normalizedName)](
-              SubtleCrypto::JsonWebKey keyDataJwk) -> kj::Own<EVP_PKEY> {
-        return ellipticJwkReader(curveId, kj::mv(keyDataJwk), normalizedName);
+          [curveId = curveId, normalizedNamedCurve = normalizedNamedCurve,
+              normalizedName = kj::str(normalizedName),
+              strict = isStrictJwk(js)](SubtleCrypto::JsonWebKey keyDataJwk) -> kj::Own<EVP_PKEY> {
+        return ellipticJwkReader(
+            curveId, normalizedNamedCurve, kj::mv(keyDataJwk), normalizedName, strict);
       },
           CryptoKeyUsageSet::sign() | CryptoKeyUsageSet::verify());
     } else {
@@ -773,9 +807,11 @@ kj::Own<CryptoKey::Impl> CryptoKey::Impl::importEcdh(jsg::Lock& js,
       return importAsymmetricForWebCrypto(js, format, kj::mv(keyData), normalizedName, extractable,
           keyUsages,
           // Verbose lambda capture needed because: https://bugs.llvm.org/show_bug.cgi?id=35984
-          [curveId = curveId, normalizedName = kj::str(normalizedName)](
-              SubtleCrypto::JsonWebKey keyDataJwk) -> kj::Own<EVP_PKEY> {
-        return ellipticJwkReader(curveId, kj::mv(keyDataJwk), normalizedName);
+          [curveId = curveId, normalizedNamedCurve = normalizedNamedCurve,
+              normalizedName = kj::str(normalizedName),
+              strict = isStrictJwk(js)](SubtleCrypto::JsonWebKey keyDataJwk) -> kj::Own<EVP_PKEY> {
+        return ellipticJwkReader(
+            curveId, normalizedNamedCurve, kj::mv(keyDataJwk), normalizedName, strict);
       },
           CryptoKeyUsageSet::derivationKeyMask());
     } else {
@@ -810,6 +846,53 @@ kj::Own<CryptoKey::Impl> CryptoKey::Impl::importEcdh(jsg::Lock& js,
 // EDDSA & EDDH
 
 namespace {
+
+// Returns true if `point` encodes an Ed25519 point of small order (order 1, 2, 4 or 8), including
+// the non-canonical encodings of those points. The sign bit (the top bit of the last byte) is
+// ignored, so each entry stands for both signs of its x-coordinate. The list is the one libsodium
+// uses in ge25519_has_small_order().
+bool isSmallOrderEd25519Point(kj::ArrayPtr<const kj::byte> point) {
+  KJ_ASSERT(point.size() == ED25519_PUBLIC_KEY_LEN, point.size());
+  static constexpr kj::byte SMALL_ORDER_POINTS[][ED25519_PUBLIC_KEY_LEN] = {
+    // 0 (order 4)
+    {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00},
+    // 1 (order 1)
+    {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00},
+    // 2707385501144840649318225287225658788936804267575313519463743609750303402022 (order 8)
+    {0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0,
+      0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc,
+      0x05},
+    // 55188659117513257062467267217118295137698188065244968500265048394206261417927 (order 8)
+    {0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f,
+      0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03,
+      0x7a},
+    // p - 1 (order 2)
+    {0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0x7f},
+    // p, a non-canonical 0 (order 4)
+    {0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0x7f},
+    // p + 1, a non-canonical 1 (order 1)
+    {0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+      0x7f},
+  };
+
+  for (auto& candidate: SMALL_ORDER_POINTS) {
+    auto last = ED25519_PUBLIC_KEY_LEN - 1;
+    if (point.first(last) == kj::arrayPtr(candidate).first(last) &&
+        (point[last] & 0x7f) == candidate[last]) {
+      return true;
+    }
+  }
+  return false;
+}
 
 // Abstract base class for EDDSA and EDDH. The legacy NODE-ED25519 identifier for EDDSA has a
 // namedCurve field whereas the algorithms in the Secure Curves spec do not. We handle this by
@@ -900,8 +983,25 @@ class EdDsaKey final: public AsymmetricKeyCryptoKeyImpl {
     JSG_REQUIRE(getAlgorithmName() == "Ed25519" || getAlgorithmName() == "NODE-ED25519",
         DOMOperationError, "Not implemented for this algorithm", getAlgorithmName());
 
-    JSG_REQUIRE(signature.size() == ED25519_SIGNATURE_LEN, DOMOperationError, "Invalid ",
-        getAlgorithmName(), " signature length ", signature.size());
+    if (FeatureFlags::get(js).getWebCryptoEd25519SpecVerify()) {
+      if (signature.size() != ED25519_SIGNATURE_LEN) return false;
+
+      // BoringSSL rejects a non-canonical S but accepts a public key or an R of small order. With
+      // either, a signature can verify for messages its key never signed, so the spec requires
+      // verification to fail.
+      uint8_t publicKey[ED25519_PUBLIC_KEY_LEN]{};
+      size_t publicKeyLen = sizeof(publicKey);
+      JSG_REQUIRE(1 == EVP_PKEY_get_raw_public_key(getEvpPkey(), publicKey, &publicKeyLen),
+          InternalDOMOperationError, "Failed to retrieve public key",
+          internalDescribeOpensslErrors());
+      if (isSmallOrderEd25519Point(kj::arrayPtr(publicKey, publicKeyLen)) ||
+          isSmallOrderEd25519Point(signature.first(ED25519_PUBLIC_KEY_LEN))) {
+        return false;
+      }
+    } else {
+      JSG_REQUIRE(signature.size() == ED25519_SIGNATURE_LEN, DOMOperationError, "Invalid ",
+          getAlgorithmName(), " signature length ", signature.size());
+    }
 
     auto digestCtx = OSSL_NEW(EVP_MD_CTX);
     JSG_REQUIRE(1 == EVP_DigestSignInit(digestCtx.get(), nullptr, nullptr, nullptr, getEvpPkey()),
@@ -1182,9 +1282,9 @@ kj::Own<CryptoKey::Impl> CryptoKey::Impl::importEddsa(jsg::Lock& js,
     if (format != "raw" && format != "raw-public") {
       return importAsymmetricForWebCrypto(js, format, kj::mv(keyData), normalizedName, extractable,
           keyUsages,
-          [nid, normalizedName = kj::str(normalizedName)](
+          [nid, normalizedName = kj::str(normalizedName), strict = isStrictJwk(js)](
               SubtleCrypto::JsonWebKey keyDataJwk) -> kj::Own<EVP_PKEY> {
-        return ellipticJwkReader(nid, kj::mv(keyDataJwk), normalizedName);
+        return ellipticJwkReader(nid, normalizedName, kj::mv(keyDataJwk), normalizedName, strict);
       },
           normalizedName == "X25519" ? CryptoKeyUsageSet::derivationKeyMask()
                                      : CryptoKeyUsageSet::sign() | CryptoKeyUsageSet::verify());

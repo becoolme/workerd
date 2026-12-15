@@ -10,7 +10,6 @@
 #include <workerd/jsg/modules-new.h>
 #include <workerd/jsg/modules.h>
 #include <workerd/jsg/util.h>
-#include <workerd/util/autogate.h>
 #include <workerd/util/thread-scopes.h>
 
 #include <v8-cppgc.h>
@@ -57,6 +56,19 @@ void Data::deferGlobalDestruction(v8::Isolate* isolate, v8::Global<v8::Data> han
 
 kj::Arc<const IsolateLiveness> Data::getIsolateLiveness(v8::Isolate* isolate) {
   return IsolateBase::from(isolate).getIsolateLiveness();
+}
+
+kj::Arc<const IsolateLiveness> _::getIsolateLiveness(Lock& js) {
+  return IsolateBase::from(js.v8Isolate).getIsolateLiveness();
+}
+
+void _::releaseUnderIsolateLock(const IsolateLiveness& liveness, kj::Own<void> ref) {
+  v8::Isolate* isolate = liveness.tryGetIsolate();
+  // Once the isolate is gone, no thread can take its lock, so dropping the reference here races
+  // with nothing it guards.
+  if (isolate != nullptr && !v8::Locker::IsLocked(isolate)) {
+    IsolateBase::from(isolate).destroyUnderLock(kj::mv(ref));
+  }
 }
 
 void Data::destroy() {
@@ -190,9 +202,6 @@ void Lock::maybeAllocGcStress() {
 #endif  // WORKERD_ASAN
 
 JsObject Lock::domException(kj::String name, kj::String message, kj::Maybe<kj::String> stackValue) {
-  if (!util::Autogate::isEnabled(util::AutogateKey::V8_DOM_EXCEPTION)) {
-    return newCppDomException(kj::mv(name), kj::mv(message), kj::mv(stackValue));
-  }
   return JsObject(withinHandleScope([&]() -> v8::Local<v8::Object> {
     // Given a stack, V8 captures none.
     v8::Local<v8::String> stack;
@@ -205,7 +214,7 @@ JsObject Lock::domException(kj::String name, kj::String message, kj::Maybe<kj::S
 
 kj::Maybe<Lock::DomExceptionInfo> Lock::tryGetDomExceptionInfo(const JsValue& value) {
   v8::Local<v8::Value> handle = value;
-  if (!handle->IsDOMException()) return tryGetCppDomExceptionInfo(value);
+  if (!handle->IsDOMException()) return kj::none;
   auto domException = handle.As<v8::DOMException>();
   return DomExceptionInfo{
     .name = JsString(domException->Name()).toString(*this),
@@ -241,10 +250,6 @@ bool Lock::toBool(v8::Local<v8::Value> value) {
 
 v8::Local<v8::Value> Lock::v8Error(kj::StringPtr message) {
   return v8::Exception::Error(v8Str(v8Isolate, message));
-}
-
-v8::Local<v8::Value> Lock::v8TypeError(kj::StringPtr message) {
-  return v8::Exception::TypeError(v8Str(v8Isolate, message));
 }
 
 void Lock::logWarning(kj::StringPtr message) {
@@ -341,6 +346,14 @@ bool Lock::isWasmSourceUrlSupportEnabled() const {
   return IsolateBase::from(v8Isolate).isWasmSourceUrlSupportEnabled();
 }
 
+void Lock::setImportDeferEnabled() {
+  IsolateBase::from(v8Isolate).setImportDeferEnabled();
+}
+
+bool Lock::isImportDeferEnabled() const {
+  return IsolateBase::from(v8Isolate).isImportDeferEnabled();
+}
+
 void Lock::disableTopLevelAwait() {
   IsolateBase::from(v8Isolate).disableTopLevelAwait();
 }
@@ -412,30 +425,17 @@ v8::Local<v8::Value> Lock::v8Get(v8::Local<v8::Array> obj, uint idx) {
   return check(obj->Get(v8Context(), idx));
 }
 
-bool Lock::v8Has(v8::Local<v8::Object> obj, kj::StringPtr name) {
-  return check(obj->Has(v8Context(), v8StrIntern(v8Isolate, name)));
-}
-
-bool Lock::v8HasOwn(v8::Local<v8::Object> obj, kj::StringPtr name) {
-  return check(obj->HasOwnProperty(v8Context(), v8StrIntern(v8Isolate, name)));
-}
-
 void Lock::runMicrotasks() {
   v8Isolate->PerformMicrotaskCheckpoint();
 
   auto& isolate = IsolateBase::from(v8Isolate);
-  // We only expect at most a handful of extra checkpoints. Keep a generous cap
-  // to flush cascaded microtasks but prevent a potential busy loop.
-  static constexpr uint MAX_EXTRA_MICROTASK_CHECKPOINTS = 64;
-  for (uint i = 0; i < MAX_EXTRA_MICROTASK_CHECKPOINTS; ++i) {
-    if (!isolate.takeExtraMicrotaskCheckpointRequested({})) {
-      return;
-    }
+  // Runs every extra checkpoint requested: microtasks left in the queue would run in whatever
+  // enters the isolate next, which can be another request. A chain that never ends is a busy loop,
+  // like `while (true) {}`, that ends when execution terminates, for example when the CPU limit is
+  // exceeded. A checkpoint with the termination pending would run the microtasks still queued.
+  while (isolate.takeExtraMicrotaskCheckpointRequested({})) {
+    if (v8Isolate->IsExecutionTerminating()) break;
     v8Isolate->PerformMicrotaskCheckpoint();
-  }
-
-  if (isolate.takeExtraMicrotaskCheckpointRequested({})) {
-    KJ_LOG(WARNING, "extra microtask checkpoint limit reached", MAX_EXTRA_MICROTASK_CHECKPOINTS);
   }
 }
 
@@ -457,6 +457,11 @@ Lock::ModuleEvaluationScope::~ModuleEvaluationScope() noexcept(false) {
 
 bool Lock::isPreparingSnapshot() const {
   return IsolateBase::from(v8Isolate).isPreparingSnapshot();
+}
+
+void Lock::requireWasmObjectAllowed() {
+  JSG_REQUIRE(!IsolateBase::from(v8Isolate).refuseWasmInZygote(), Error,
+      "A WebAssembly object cannot be created while a startup snapshot is being prepared.");
 }
 
 bool Lock::isStartingFromSnapshot() const {
@@ -506,12 +511,13 @@ kj::Maybe<JsObject> Lock::resolvePublicBuiltinModule(kj::StringPtr specifier) {
       .map([](JsValue val) { return KJ_ASSERT_NONNULL(val.tryCast<JsObject>()); });
 }
 
-kj::Maybe<JsObject> Lock::resolveModule(kj::StringPtr specifier, RequireEsm requireEsm) {
+kj::Maybe<JsObject> Lock::resolveModule(
+    kj::StringPtr specifier, RequireEsm requireEsm, SettleTopLevelAwait settle) {
   auto& isolate = IsolateBase::from(v8Isolate);
   if (isolate.isUsingNewModuleRegistry()) {
     return jsg::modules::ModuleRegistry::tryResolveModuleNamespace(*this, specifier,
         jsg::modules::ResolveContext::Type::BUNDLE, jsg::modules::ResolveContext::Source::INTERNAL,
-        kj::none, jsg::modules::UnwrapDefault::NO, requireEsm)
+        kj::none, jsg::modules::UnwrapDefault::NO, requireEsm, settle)
         .map([](JsValue val) { return KJ_ASSERT_NONNULL(val.tryCast<JsObject>()); });
   }
 

@@ -110,6 +110,39 @@ capnp::ByteStream::Client makeExecPipe(
   return factory.kjToCapnp(capnp::ExplicitEndOutputStream::wrap(kj::mv(output), []() {}));
 }
 
+// Settles like `promise`, except that it rejects with the signal's reason when the signal aborts.
+// An abort from another request reaches this context on a later turn. `promise` keeps running
+// after an abort, so that ExecProcess can kill a process that starts late.
+jsg::Promise<jsg::Ref<ExecProcess>> rejectOnAbort(jsg::Lock& js,
+    IoContext& ioContext,
+    jsg::Ref<AbortSignal>& signal,
+    jsg::Promise<jsg::Ref<ExecProcess>> promise) {
+  auto [result, resolver] = js.newPromiseAndResolver<jsg::Ref<ExecProcess>>();
+  auto registration = signal->addAbortAction(js,
+      [weakSignal = signal.getWeakRef(js), resolver = resolver.addRef(js)](
+          jsg::Lock& js, const kj::Exception&) mutable {
+    KJ_IF_SOME(aborted, weakSignal.tryAddRef(js)) {
+      resolver.reject(js, aborted->getReason(js));
+    }
+  });
+  auto errorResolver = resolver.addRef(js);
+  promise.then(js,
+      [resolver = kj::mv(resolver), signal = signal.addRef(),
+          registration = ioContext.addObject(kj::heap(kj::mv(registration)))](
+          jsg::Lock& js, jsg::Ref<ExecProcess> process) mutable {
+    // An abort from another request reaches the action above only once this context runs it,
+    // which can be after the process arrives.
+    if (signal->getAborted(js)) {
+      resolver.reject(js, signal->getReason(js));
+    } else {
+      resolver.resolve(js, kj::mv(process));
+    }
+  },
+      [resolver = kj::mv(errorResolver)](
+          jsg::Lock& js, jsg::Value error) mutable { resolver.reject(js, error.getHandle(js)); });
+  return kj::mv(result);
+}
+
 }  // namespace
 
 // =======================================================================================
@@ -148,9 +181,9 @@ ExecProcess::ExecProcess(jsg::Lock& js,
     constexpr int kSigKill = 9;
 
     // exec() calls throwIfAborted() before sending the RPC, but the signal can still fire while the
-    // RPC is in flight, i.e. before this constructor runs in the RPC's continuation. If that
-    // happened, kill the freshly-started process immediately; there's no point registering an
-    // abort action.
+    // RPC is in flight, i.e. before this constructor runs in the RPC's continuation. exec() has
+    // rejected already in that case, so kill the freshly-started process immediately; there's no
+    // point registering an abort action.
     if (signal->getAborted(js)) {
       sendKill(kSigKill);
     } else {
@@ -315,6 +348,31 @@ Container::Monitor::Monitor(kj::ForkedPromise<int32_t> promise, uint64_t generat
       stopped(observe(this->promise, running).fork()),
       background(stopped.addBranch().eagerlyEvaluate(nullptr)) {}
 
+Container::Monitor::~Monitor() noexcept(false) {
+  // Release without canceling so GC or Container teardown does not abort an in-flight start RPC.
+  startCanceler.release();
+}
+
+kj::Promise<void> Container::Monitor::trackStart(kj::Promise<void> startRpc) {
+  // Capture startRpc's outcome as a value inside startCanceler.wrap() so an outer rejection can
+  // only come from startCanceler.cancel(). That guarantees real start failures are never swallowed
+  // even if cancelStart() runs between startRpc failing and the continuation executing.
+  return startCanceler
+      .wrap(startRpc.then([]() -> kj::Maybe<kj::Exception> { return kj::none; },
+          [](kj::Exception&& e) -> kj::Maybe<kj::Exception> {
+    return kj::mv(e);
+  })).then([](kj::Maybe<kj::Exception>&& error) -> kj::Promise<void> {
+    KJ_IF_SOME(e, error) {
+      return kj::mv(e);
+    }
+    return kj::READY_NOW;
+  }, [](kj::Exception&&) -> kj::Promise<void> { return kj::READY_NOW; });
+}
+
+void Container::Monitor::cancelStart() {
+  startCanceler.cancel("Container destroyed while start was in flight"_kj);
+}
+
 bool Container::getRunning() {
   KJ_IF_SOME(monitor, currentMonitor) {
     return monitor->running;
@@ -464,15 +522,18 @@ void Container::start(jsg::Lock& js, jsg::Optional<StartupOptions> maybeOptions)
 
   req.setCompatibilityFlags(flags);
 
-  IoContext::current().addTask(req.sendIgnoringResult());
+  KJ_IF_SOME(monitor, currentMonitor) {
+    monitor->cancelStart();
+  }
+  auto startRpc = req.sendIgnoringResult();
 
   // We reset the monitor state as we are re-creating the container here.
   destroyReason = kj::none;
   currentMonitor = kj::none;
-  startMonitor();
+  startMonitor(kj::mv(startRpc));
 }
 
-void Container::startMonitor() {
+void Container::startMonitor(kj::Maybe<kj::Promise<void>> startRpc) {
   KJ_ASSERT(currentMonitor == kj::none);
 
   auto monitor = rpcClient->monitorRequest(capnp::MessageSize{4, 0})
@@ -481,8 +542,12 @@ void Container::startMonitor() {
     return results.getExitCode();
   }).fork();
 
-  currentMonitor =
-      IoContext::current().createObject<Monitor>(kj::mv(monitor), ++nextMonitorGeneration);
+  auto& ioContext = IoContext::current();
+  currentMonitor = ioContext.createObject<Monitor>(kj::mv(monitor), ++nextMonitorGeneration);
+
+  KJ_IF_SOME(start, startRpc) {
+    ioContext.addTask(KJ_ASSERT_NONNULL(currentMonitor)->trackStart(kj::mv(start)));
+  }
 }
 
 jsg::Promise<void> Container::setLabels(jsg::Lock& js, jsg::Dict<kj::String> labels) {
@@ -608,9 +673,9 @@ jsg::Promise<void> Container::setInactivityTimeout(jsg::Lock& js, int64_t durati
 }
 
 jsg::Promise<void> Container::interceptOutboundHttp(
-    jsg::Lock& js, kj::String addr, jsg::Ref<Fetcher> binding) {
+    jsg::Lock& js, kj::String addr, ServiceStub binding) {
   auto& ioctx = IoContext::current();
-  auto channel = binding->getSubrequestChannel(ioctx);
+  auto channel = binding.getServiceTarget().getSubrequestChannel(ioctx);
   return ioctx.awaitIo(js, interceptOutboundHttpImpl(*rpcClient, kj::mv(addr), kj::mv(channel)));
 }
 
@@ -628,9 +693,9 @@ kj::Promise<void> Container::interceptOutboundHttpImpl(rpc::Container::Client rp
   co_await req.sendIgnoringResult();
 }
 
-jsg::Promise<void> Container::interceptAllOutboundHttp(jsg::Lock& js, jsg::Ref<Fetcher> binding) {
+jsg::Promise<void> Container::interceptAllOutboundHttp(jsg::Lock& js, ServiceStub binding) {
   auto& ioctx = IoContext::current();
-  auto channel = binding->getSubrequestChannel(ioctx);
+  auto channel = binding.getServiceTarget().getSubrequestChannel(ioctx);
   return ioctx.awaitIo(js, interceptAllOutboundHttpImpl(*rpcClient, kj::mv(channel)));
 }
 
@@ -653,9 +718,9 @@ kj::Promise<void> Container::interceptAllOutboundHttpImpl(
 }
 
 jsg::Promise<void> Container::interceptOutboundHttps(
-    jsg::Lock& js, kj::String addr, jsg::Ref<Fetcher> binding) {
+    jsg::Lock& js, kj::String addr, ServiceStub binding) {
   auto& ioctx = IoContext::current();
-  auto channel = binding->getSubrequestChannel(ioctx);
+  auto channel = binding.getServiceTarget().getSubrequestChannel(ioctx);
   return ioctx.awaitIo(js, interceptOutboundHttpsImpl(*rpcClient, kj::mv(addr), kj::mv(channel)));
 }
 
@@ -787,13 +852,16 @@ jsg::Promise<jsg::Ref<ExecProcess>> Container::exec(
     }
   }
 
+  auto signal = options.signal.map([](jsg::Ref<AbortSignal>& signal) { return signal.addRef(); });
+
   // We have to await, because PID won't be available until the response resolves
-  return ioContext.awaitIo(js, req.send())
-      .then(js,
-          [weakIoContext = ioContext.getWeakRef(), options = kj::mv(options), ptyEnabled,
-              stdoutInput = kj::mv(stdoutInput), stderrInput = kj::mv(stderrInput)](
-              jsg::Lock& js, capnp::Response<rpc::Container::ExecResults> results) mutable
-          -> jsg::Ref<ExecProcess> {
+  auto promise =
+      ioContext.awaitIo(js, req.send())
+          .then(js,
+              [weakIoContext = ioContext.getWeakRef(), options = kj::mv(options), ptyEnabled,
+                  stdoutInput = kj::mv(stdoutInput), stderrInput = kj::mv(stderrInput)](
+                  jsg::Lock& js, capnp::Response<rpc::Container::ExecResults> results) mutable
+              -> jsg::Ref<ExecProcess> {
     auto& ioContext =
         KJ_REQUIRE_NONNULL(weakIoContext->tryGet(), "IoContext destroyed before exec() resolved");
     // The factory belongs to the thread context, so re-taking it here yields the same object.
@@ -858,12 +926,19 @@ jsg::Promise<jsg::Ref<ExecProcess>> Container::exec(
     return js.alloc<ExecProcess>(js, ioContext, kj::mv(stdinStream), kj::mv(stdoutStream),
         kj::mv(stderrStream), pid, kj::mv(handle), IsPty(ptyEnabled), kj::mv(options.signal));
   });
+
+  KJ_IF_SOME(s, signal) {
+    if (!s->getNeverAborts()) {
+      return rejectOnAbort(js, ioContext, s, kj::mv(promise));
+    }
+  }
+  return promise;
 }
 
 jsg::Promise<void> Container::interceptOutboundTcp(
-    jsg::Lock& js, kj::String addr, jsg::Ref<Fetcher> binding) {
+    jsg::Lock& js, kj::String addr, ServiceStub binding) {
   auto& ioctx = IoContext::current();
-  auto channel = binding->getSubrequestChannel(ioctx);
+  auto channel = binding.getServiceTarget().getSubrequestChannel(ioctx);
   return ioctx.awaitIo(js, interceptOutboundTcpImpl(*rpcClient, kj::mv(addr), kj::mv(channel)));
 }
 
@@ -919,6 +994,9 @@ jsg::Promise<void> Container::monitor(jsg::Lock& js) {
 }
 
 jsg::Promise<void> Container::destroy(jsg::Lock& js, jsg::Optional<jsg::Value> error) {
+  KJ_IF_SOME(monitor, currentMonitor) {
+    monitor->cancelStart();
+  }
   if (!getRunning()) return js.resolvedPromise();
   invalidateTcpPortStates();
 
@@ -1241,7 +1319,7 @@ class ContainerPortNetworkAddress final: public kj::NetworkAddress {
   //
   // We deliberately do not impose our own timeout on the connect. The Workers runtime relies on a
   // higher-level bound -- the enclosing request's lifetime -- to cap how long any subrequest can
-  // wait, and historically edgeworker has not layered its own timeouts underneath that. Timeout
+  // wait, and historically the runtime has not layered its own timeouts underneath that. Timeout
   // policy is the application's to choose: the Worker (or the code driving the container) is best
   // placed to decide an appropriate deadline for its own traffic, so we surface the connection as
   // it completes or fails rather than second-guessing it here.
@@ -1543,7 +1621,7 @@ class Container::TcpPortOutgoingFactory final: public Fetcher::OutgoingFactory {
   kj::Rc<TcpPortState> portState;
 };
 
-jsg::Ref<Fetcher> Container::getTcpPort(jsg::Lock& js, int port) {
+ServiceStub Container::getTcpPort(jsg::Lock& js, int port) {
   JSG_REQUIRE(port > 0 && port < 65536, TypeError, "Invalid port number: ", port);
 
   auto& ioctx = IoContext::current();
@@ -1586,8 +1664,9 @@ jsg::Ref<Fetcher> Container::getTcpPort(jsg::Lock& js, int port) {
   kj::Own<Fetcher::OutgoingFactory> factory = kj::heap<TcpPortOutgoingFactory>(
       ioctx.getEntropySource(), ioctx.getHeaderTable(), kj::mv(portState));
 
-  return js.alloc<Fetcher>(
-      ioctx.addObject(kj::mv(factory)), Fetcher::RequiresHostAndProtocol::YES, true);
+  return newServiceStub(js,
+      ServiceTarget(
+          ioctx.addObject(kj::mv(factory)), Fetcher::RequiresHostAndProtocol::YES, InHouse::YES));
 }
 
 }  // namespace workerd::api

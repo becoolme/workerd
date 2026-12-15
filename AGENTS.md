@@ -7,11 +7,11 @@ Subdirectory `AGENTS.md` files provide component-specific context (key classes, 
 ## Instructions for AI Code Assistants
 
 - Suggest updates to AGENTS.md when you find new high-level information
-- You should always determine if the current repository was checked out standalone or as a submodule
-  of the larger workers project.
-- If checked out as a submodule, be aware that there is additional documentation and context in the
-  root of that repository that is not present here. Look for the `../../README.md`, `../../AGENTS.md`,
-  and other markdown files in the root of the parent repository.
+- You should always determine if workerd was checked out standalone or is a directory of the larger
+  workers project.
+- If it is a directory of the larger project, be aware that there is additional documentation and
+  context in the root of that repository that is not present here. Look for the `../../README.md`,
+  `../../AGENTS.md`, and other markdown files in the root of the parent repository.
 - Custom tools (`next-capnp-ordinal`, `compat-date-at`) are defined in `.opencode/lib/`. opencode
   loads them natively; Claude Code reaches them through the `workerd` MCP server registered in
   `.mcp.json`, which needs Node 22.18 or later on `PATH` (for TypeScript type stripping). With an
@@ -63,7 +63,7 @@ Subdirectory `AGENTS.md` files provide component-specific context (key classes, 
 - **Rust unit tests**: `<module>-test.rs` beside the module under test, never inline; run by the crate's test target (`<name>_test` for a crate defined with a `wd_rust_*` macro; otherwise see the package's `BUILD.bazel`). See `src/rust/AGENTS.md` §UNIT TEST FILES.
 - **Node.js compatibility tests**: `just node-test <test_name>`
 - **Web Platform Tests**: `just wpt-test <test_name>`
-- **Benchmarks**: `just bench <path>` (e.g., `just bench mimetype`) for C++ (`wd_cc_benchmark()`); `wd_bench()` for JavaScript via `workerd bench`, whose `@smoke` tests run in CI. See `docs/benchmarking.md`.
+- **Benchmarks**: `just bench <path>` (e.g., `just bench mimetype`) for C++ (`wd_cc_benchmark()`); `wd_bench()` for JavaScript via `workerd bench`, whose `@smoke` tests are `off-by-default`, so CI doesn't run them. See `docs/benchmarking.md`.
 
 ### Running a Single Test
 
@@ -190,8 +190,8 @@ side can move to Rust while embedders stay C++. See
 
 ### Configuration System
 
-- Uses **Cap'n Proto** for configuration files (`.capnp` format); a `wrangler.json(c)` is also
-  accepted and translated (`src/workerd/server/cli/wrangler.rs`)
+- Uses **Cap'n Proto** for configuration files (`.capnp` format); a project's build output, or
+  its `wrangler.json(c)`, is also accepted and translated (`src/workerd/server/cli/project.rs`)
 - Main schema: `src/workerd/server/workerd.capnp`
 - Sample configurations in `samples/` directory
 - Configuration uses capability-based security model
@@ -217,10 +217,10 @@ side can move to Rust while embedders stay C++. See
 | Bazel build rules      | `build/`                                                      | Custom `wd_*` macros; `wd_test.bzl` generates 3 test variants                                                |
 | JS benchmarks          | `src/workerd/api/bench-api/`, `bench-core/`, `build/wd_bench.bzl` | Rust `BenchController` and runner (`bench-api`); report building, clocks (`bench-core`); schema `io/bench.capnp`; driver `server/server/bench.rs` |
 | Streams benchmarks     | `src/bench/streams/`                                          | C++ vs TS streams: the same modules under a cell per implementation; see its `AGENTS.md`                     |
-| Clone benchmarks       | `src/bench/serialization/`                                    | `structuredClone()`, C++ vs TS (`TS_STRUCTURED_CLONE`): object graphs, arrays, strings, options, cold calls  |
+| Clone benchmarks       | `src/bench/serialization/`                                    | `structuredClone()`: object graphs, arrays, strings, options, cold calls                                     |
 | TypeScript types       | `types/`                                                      | Extracted from C++ RTTI + hand-written `defines/*.d.ts`; see `types/AGENTS.md` for detailed typings guidance |
 | V8 patches             | `patches/v8/`                                                 | See `docs/v8-updates.md`                                                                                     |
-| DOMException           | `src/workerd/jsg/dom-exception.{h,c++}`, `patches/v8/2026-11-23-Implement-DOMException-*`  | C++ class, or under the `V8_DOM_EXCEPTION` autogate V8's (our V8 patch, not upstream V8); create with `js.domException()` |
+| DOMException           | `patches/v8/2026-11-23-Implement-DOMException-*`, `src/workerd/jsg/dom-exception.{h,c++}` | V8's (our V8 patch, not upstream V8); create with `js.domException()`, or `jsg::newDOMException()` without a `jsg::Lock` |
 | Startup snapshot       | `src/workerd/jsg/snapshot.{h,c++}`, `setup.{h,c++}`           | Zygote bakes the top level into a V8 snapshot; `STARTUP_SNAPSHOT` autogate; see `docs/startup-snapshot.md`   |
 
 ## Coding Conventions
@@ -312,7 +312,7 @@ C++ classes are exposed to JavaScript via JSG macros in `src/workerd/jsg/`. See 
 - **NEVER** put `v8::Global<T>` or `v8::Local<T>` in `kj::Promise` (compile-time deleted)
 - **NEVER** pass `jsg::Lock` into KJ promise coroutines
 - **NEVER** hold JS heap refs to KJ I/O objects without `IoOwn`; enforced by `DISALLOW_KJ_IO_DESTRUCTORS_SCOPE`
-- **NEVER** use `JSG_INSTANCE_PROPERTY` without good reason (breaks GC optimization); prefer `JSG_PROTOTYPE_PROPERTY`
+- **NEVER** use `JSG_INSTANCE_PROPERTY` without good reason (costs construction work; reading a lazy one keeps the wrapper from minor GCs); prefer `JSG_PROTOTYPE_PROPERTY`
 - **NEVER** call `recursivelyFreeze()` on user-provided content (unsafe for cyclic values)
 - **NEVER** add new `Fetcher` methods without compat flag (conflicts with JS RPC wildcard)
 - **NEVER** change `Headers::Guard` enum values (serialized)

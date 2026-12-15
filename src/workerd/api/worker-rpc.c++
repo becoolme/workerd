@@ -6,6 +6,7 @@
 #include <workerd/api/global-scope.h>
 #include <workerd/api/sockets.h>
 #include <workerd/api/worker-rpc.h>
+#include <workerd/io/external-pusher.h>
 #include <workerd/io/features.h>
 #include <workerd/io/stored-value.h>
 #include <workerd/io/tracer.h>
@@ -104,11 +105,11 @@ RpcSerializerExternalHandler::Replayability classifyExternalReplayability(
 
 }  // namespace
 
-JsRpcCallPlan::JsRpcCallPlan(kj::Own<capnp::MallocMessageBuilder> message,
+JsRpcCallPlan::JsRpcCallPlan(kj::Maybe<kj::Own<capnp::MallocMessageBuilder>> externals,
     kj::Array<const byte> serializedData,
     size_t serializedDataCapacity,
     RpcSerializerExternalHandler::Replayability serializerReplayability)
-    : message(kj::mv(message)),
+    : externals(kj::mv(externals)),
       serializedData(kj::mv(serializedData)),
       serializedDataCapacity(serializedDataCapacity),
       replayable(false) {
@@ -116,45 +117,64 @@ JsRpcCallPlan::JsRpcCallPlan(kj::Own<capnp::MallocMessageBuilder> message,
 
   KJ_REQUIRE(this->serializedData.size() <= this->serializedDataCapacity,
       "serialized RPC data exceeds its buffer capacity");
+  KJ_REQUIRE(this->externals == kj::none || this->serializedData.size() > 0,
+      "RPC externals require serialized arguments");
 
-  auto operation = getParams().getOperation();
-  if (operation.isGetProperty()) {
-    // For a retryable target, undelivered property reads count as eligible in the retry metrics
-    // even when replay memory reservation prevents retry requests.
-    KJ_REQUIRE(this->serializedData.size() == 0,
-        "RPC property call plan unexpectedly contains serialized arguments");
-    replayable = true;
-    return;
-  }
-
-  KJ_REQUIRE(operation.hasCallWithArgs() == (this->serializedData.size() > 0),
-      "RPC call plan has inconsistent serialized arguments");
   if (serializerReplayability != Replayability::REPLAYABLE) return;
-  for (auto external: operation.getCallWithArgs().getExternals()) {
-    if (classifyExternalReplayability(external) != Replayability::REPLAYABLE) return;
+  KJ_IF_SOME(message, this->externals) {
+    for (auto external: message->getRoot<rpc::JsValue>().asReader().getExternals()) {
+      if (classifyExternalReplayability(external) != Replayability::REPLAYABLE) return;
+    }
   }
   replayable = true;
 }
 
-void JsRpcCallPlan::copyTo(rpc::JsRpcTarget::CallParams::Builder builder) {
-  auto params = getParams();
-  switch (params.which()) {
-    case rpc::JsRpcTarget::CallParams::METHOD_NAME:
-      builder.setMethodName(params.getMethodName());
-      break;
-    case rpc::JsRpcTarget::CallParams::METHOD_PATH:
-      builder.setMethodPath(params.getMethodPath());
-      break;
+kj::Maybe<capnp::MessageSize> JsRpcCallPlan::requestSizeHint(Target target) const {
+  // Size the common single-method call without traversing an external table or a property path.
+  if (externals != kj::none || target.path.size() != 0) return kj::none;
+
+  // Allow for the root pointer in local requests and an optional caller span. The only
+  // capability is the external pusher for the return value.
+  uint64_t words = 1 + capnp::sizeInWords<rpc::JsRpcTarget::CallParams>() +
+      capnp::sizeInWords<rpc::SpanContext>() + capnp::sizeInWords<rpc::TraceId>() +
+      capnp::sizeInWords<rpc::TraceFlags>();
+  KJ_IF_SOME(name, target.name) {
+    words += name.size() / sizeof(capnp::word) + 1;  // Text includes the terminating NUL.
+  }
+  if (serializedData.size() > 0) {
+    words += capnp::sizeInWords<rpc::JsValue>() +
+        (serializedData.size() + sizeof(capnp::word) - 1) / sizeof(capnp::word);
+  }
+  // RPC transports add their own headers to the hint. Leave headroom so a near-full
+  // segment doesn't get rounded up to a larger allocation than the default.
+  if (words > capnp::SUGGESTED_FIRST_SEGMENT_WORDS / 2) return kj::none;
+  return capnp::MessageSize{words, 1};
+}
+
+void JsRpcCallPlan::copyTo(rpc::JsRpcTarget::CallParams::Builder builder, Target target) {
+  if (target.path.size() == 0 && target.name != kj::none) {
+    builder.setMethodName(KJ_ASSERT_NONNULL(target.name));
+  } else {
+    // An empty path without a name is a direct call to a callable stub.
+    auto path = builder.initMethodPath(target.path.size() + (target.name != kj::none));
+    for (auto i: kj::indices(target.path)) {
+      path.set(i, target.path[i]);
+    }
+    KJ_IF_SOME(name, target.name) {
+      path.set(target.path.size(), name);
+    }
   }
 
-  auto operation = params.getOperation();
-  if (operation.isCallWithArgs()) {
-    if (operation.hasCallWithArgs()) {
-      builder.getOperation().setCallWithArgs(operation.getCallWithArgs());
-      builder.getOperation().getCallWithArgs().setV8Serialized(serializedData);
-    }
-  } else {
+  if (target.operation == JsRpcOperation::GET_PROPERTY) {
+    KJ_REQUIRE(
+        serializedData.size() == 0, "RPC property call plan unexpectedly contains arguments");
     builder.getOperation().setGetProperty();
+  } else if (serializedData.size() > 0) {
+    auto args = builder.getOperation().initCallWithArgs();
+    KJ_IF_SOME(message, externals) {
+      args.setExternals(message->getRoot<rpc::JsValue>().asReader().getExternals());
+    }
+    args.setV8Serialized(serializedData);
   }
 }
 
@@ -317,6 +337,11 @@ DeserializeResult deserializeJsValue(jsg::Lock& js,
   };
 }
 
+// Marks a `dispose()` method that deserializeRpcReturnValue() added to a result whose callee had
+// no disposer of its own. Such a method only disposes the result's stubs, so returning the result
+// from another RPC method must not count as returning an application disposer.
+constexpr auto STUBS_ONLY_RESULT_DISPOSER_KEY = "cloudflare:rpc:stubs-only-result-disposer"_kjc;
+
 // Does deserializeJsValue() and then adds a `dispose()` method to the returned object (if it is
 // an object) which disposes all stubs therein.
 jsg::JsValue deserializeRpcReturnValue(jsg::Lock& js,
@@ -329,7 +354,8 @@ jsg::JsValue deserializeRpcReturnValue(jsg::Lock& js,
   // so attach that to the disposal group on the caller side. If the returned object did NOT have
   // a disposer then we should discard callPipeline so that we don't hold open the callee's
   // context for no reason.
-  if (callResults.getHasDisposer()) {
+  bool calleeHasDisposer = callResults.getHasDisposer();
+  if (calleeHasDisposer) {
     disposalGroup->setCallPipeline(
         IoContext::current().addObject(kj::heap(callResults.getCallPipeline())));
   }
@@ -340,9 +366,12 @@ jsg::JsValue deserializeRpcReturnValue(jsg::Lock& js,
       disposalGroup->disownAll();
     } else {
       // Add a dispose method to the return object that disposes the DisposalGroup.
-      v8::Local<v8::Value> func = js.wrapSimpleFunction(js.v8Context(),
+      auto func = js.wrapSimpleFunction(js.v8Context(),
           [disposalGroup = kj::mv(disposalGroup)](jsg::Lock&,
               const v8::FunctionCallbackInfo<v8::Value>&) mutable { disposalGroup->disposeAll(); });
+      if (!calleeHasDisposer) {
+        jsg::JsObject(func).setPrivate(js, STUBS_ONLY_RESULT_DISPOSER_KEY, js.boolean(true));
+      }
       obj.setNonEnumerable(js, js.symbolDispose(), jsg::JsValue(func));
     }
   } else {
@@ -356,23 +385,11 @@ jsg::JsValue deserializeRpcReturnValue(jsg::Lock& js,
 // A membrane which attaches some object until it is destroyed.
 //
 // TODO(cleanup): This is generally useful, should it be part of capnp?
-class AttachmentMembrane final: public capnp::MembranePolicy, public kj::Refcounted {
+class AttachmentMembrane final: public RedirectingMembranePolicy {
  public:
-  explicit AttachmentMembrane(kj::Own<void> attachment): attachment(kj::mv(attachment)) {}
-
-  kj::Maybe<capnp::Capability::Client> inboundCall(
-      uint64_t interfaceId, uint16_t methodId, capnp::Capability::Client target) override {
-    return kj::none;
-  }
-
-  kj::Maybe<capnp::Capability::Client> outboundCall(
-      uint64_t interfaceId, uint16_t methodId, capnp::Capability::Client target) override {
-    return kj::none;
-  }
-
-  kj::Own<MembranePolicy> addRef() override {
-    return kj::addRef(*this);
-  }
+  AttachmentMembrane(kj::Own<void> attachment, CallRedirector redirector)
+      : RedirectingMembranePolicy(redirector),
+        attachment(kj::mv(attachment)) {}
 
  private:
   kj::Own<void> attachment;
@@ -408,11 +425,6 @@ kj::Maybe<IoOwn<TraceContextParent>> ownOriginatingCall(
 }
 
 }  // namespace
-
-enum class JsRpcOperation {
-  CALL,
-  GET_PROPERTY,
-};
 
 // Whether a disconnect before pipeline commitment waits for a retry decision before it is
 // classified, since pipeline use can still commit the call until then.
@@ -612,8 +624,8 @@ class JsRpcCallRetryState final: public kj::Refcounted {
 
   void setPipeline(rpc::JsRpcTarget::CallResults::Pipeline value) {
     auto paf = kj::newPromiseAndFulfiller<void>();
-    auto membrane = kj::refcounted<RevokerMembrane>(kj::mv(paf.promise));
-    pipeline = capnp::membranePipeline(kj::mv(value), membrane->addRef());
+    auto membrane = kj::rc<RevokerMembrane>(kj::mv(paf.promise), redirectPushAbortSignal);
+    pipeline = capnp::membranePipeline(kj::mv(value), membrane.addRef());
     pipelineMembrane = kj::mv(membrane);
     pipelineRevoker = kj::mv(paf.fulfiller);
   }
@@ -625,7 +637,7 @@ class JsRpcCallRetryState final: public kj::Refcounted {
   kj::Maybe<kj::Rc<ActorCallRetryState>> retryState;
   kj::Own<JsRpcReplayMemoryTracker> replayMemoryTracker;
   rpc::JsRpcTarget::CallResults::Pipeline pipeline;
-  kj::Own<RevokerMembrane> pipelineMembrane;
+  kj::Rc<RevokerMembrane> pipelineMembrane;
   kj::Own<kj::PromiseFulfiller<void>> pipelineRevoker;
   kj::Maybe<kj::Rc<JsRpcCallAttemptObserver>> attemptObserver;
   kj::Maybe<kj::Rc<kj::Canceler>> attemptCanceler;
@@ -864,15 +876,13 @@ struct JsRpcPromiseAndPipeline {
   }
 };
 
-static void setJsRpcCallSpanTags(TraceContext& span,
-    JsRpcClientProvider& parent,
-    kj::Maybe<const kj::String&> name,
-    kj::ArrayPtr<const kj::StringPtr> path,
-    JsRpcOperation operation) {
+static void setJsRpcCallSpanTags(
+    TraceContext& span, JsRpcClientProvider& parent, JsRpcCallPlan::Target target) {
   // Guard tag population on observation: `setTag` no-ops when unobserved, but its arguments
   // (notably the `kj::strArray` join below) are evaluated eagerly, so skip them entirely on
   // the untraced hot path.
   if (span.isObserved()) {
+    auto& [name, path, operation] = target;
     span.setTag("jsrpc.target_kind"_kjc, parent.getRpcTargetKind());
     span.setTag(
         "jsrpc.operation"_kjc, operation == JsRpcOperation::CALL ? "call"_kjc : "getProperty"_kjc);
@@ -895,35 +905,30 @@ static void setJsRpcCallSpanTags(TraceContext& span,
 }
 
 // Creates the per-call client-side `jsRpcCall` span, nested under `callSpanParents` when
-// provided (set by Fetcher for root sessions and by JsRpcStub for follow-up calls on returned
+// provided (set by ServiceTarget for root sessions and by JsRpcStub for follow-up calls on returned
 // stubs/promises) or under the current async context's spans otherwise.
 static TraceContext makeJsRpcCallSpan(IoContext& ioContext,
     JsRpcClientProvider& parent,
-    kj::Maybe<const kj::String&> name,
-    kj::ArrayPtr<const kj::StringPtr> path,
-    kj::Maybe<TraceContextParent> callSpanParents,
-    JsRpcOperation operation) {
+    JsRpcCallPlan::Target target,
+    kj::Maybe<TraceContextParent> callSpanParents) {
   TraceContextParent parents = kj::mv(callSpanParents).orDefault([&] {
     return TraceContextParent(ioContext.getCurrentTraceSpan(), ioContext.getCurrentUserTraceSpan());
   });
   TraceContext span = parents.newChild("jsRpcCall"_kjc);
-  setJsRpcCallSpanTags(span, parent, name, path, operation);
+  setJsRpcCallSpanTags(span, parent, target);
   return span;
 }
 
 TraceContext prepareJsRpcCallAttempt(IoContext& ioContext,
     JsRpcClientProvider& parent,
-    kj::Maybe<const kj::String&> name,
-    kj::ArrayPtr<const kj::StringPtr> path,
-    JsRpcOperation operation,
+    JsRpcCallPlan::Target target,
     JsRpcClientProvider::ClientForOneCall& oneCall) {
   TraceContext callSpan;
   KJ_IF_SOME(span, oneCall.callSpan) {
     callSpan = kj::mv(span);
-    setJsRpcCallSpanTags(callSpan, parent, name, path, operation);
+    setJsRpcCallSpanTags(callSpan, parent, target);
   } else {
-    callSpan = makeJsRpcCallSpan(
-        ioContext, parent, name, path, kj::mv(oneCall.callSpanParents), operation);
+    callSpan = makeJsRpcCallSpan(ioContext, parent, target, kj::mv(oneCall.callSpanParents));
   }
   return callSpan;
 }
@@ -942,11 +947,12 @@ struct JsRpcCallDispatch {
 JsRpcCallDispatch dispatchJsRpcCall(IoContext& ioContext,
     rpc::JsRpcTarget::Client client,
     JsRpcCallPlan& callPlan,
+    JsRpcCallPlan::Target target,
     TraceContext& callSpan,
     kj::Maybe<ActorCallTargetRetryable> targetRetryability,
     DeferActorRpcFailure deferFailure) {
-  auto builder = client.callRequest();
-  callPlan.copyTo(builder);
+  auto builder = client.callRequest(callPlan.requestSizeHint(target));
+  callPlan.copyTo(builder, target);
   KJ_IF_SOME(callerSpanContext, callSpan.getUserSpanParent().toSpanContext()) {
     callerSpanContext.toCapnp(builder.initCallerSpanContext());
   }
@@ -986,7 +992,7 @@ JsRpcRetrySetup setupJsRpcRetries(IoContext& ioContext,
     JsRpcClientProvider& parent,
     bool destinationSupportsRetries,
     JsRpcCallPlan& callPlan,
-    kj::Maybe<const kj::String&> name) {
+    JsRpcCallPlan::Target target) {
   JsRpcRetrySetup result;
   if (!destinationSupportsRetries || !callPlan.getReplayable()) {
     return result;
@@ -998,7 +1004,11 @@ JsRpcRetrySetup setupJsRpcRetries(IoContext& ioContext,
   if (policy.allowsRetries()) {
     auto replayMemoryBytes = callPlan.getReplayReservationBytes() + sizeof(JsRpcCallRetryState) +
         sizeof(RevokerMembrane) + sizeof(ActorCallRetryState);
-    KJ_IF_SOME(value, name) {
+    // The retry state owns the leaf name and keeps the parent property chain alive.
+    for (const auto& part: target.path) {
+      replayMemoryBytes += sizeof(JsRpcProperty) + part.size();
+    }
+    KJ_IF_SOME(value, target.name) {
       replayMemoryBytes += value.size();
     }
     auto reservation =
@@ -1037,11 +1047,11 @@ JsRpcCallRetryState::StartedAttempt JsRpcCallRetryState::startAttempt(
   attemptCanceler = kj::mv(oneCall.attemptCanceler);
   kj::Vector<kj::StringPtr> pathViews;
   parent->appendPath(pathViews);
-  auto callSpan =
-      prepareJsRpcCallAttempt(ioContext, *parent, name, pathViews.asPtr(), operation, oneCall);
+  JsRpcCallPlan::Target target{name, pathViews.asPtr(), operation};
+  auto callSpan = prepareJsRpcCallAttempt(ioContext, *parent, target, oneCall);
 
   auto dispatch = dispatchJsRpcCall(ioContext, kj::mv(oneCall.client), KJ_ASSERT_NONNULL(callPlan),
-      callSpan, parent->getActorTargetRetryability(), DeferActorRpcFailure::YES);
+      target, callSpan, parent->getActorTargetRetryability(), DeferActorRpcFailure::YES);
   callSpanParents = callSpan.getSpanParentsIfObserved();
   setPipeline(kj::mv(dispatch.pipeline));
   attemptObserver = kj::mv(dispatch.attemptObserver);
@@ -1219,8 +1229,9 @@ kj::Promise<capnp::Response<rpc::JsRpcTarget::CallResults>> awaitCallAndPendingE
 JsRpcPromiseAndPipeline callImpl(jsg::Lock& js,
     jsg::Ref<JsRpcClientProvider> parent,
     kj::Maybe<const kj::String&> name,
-    // If `maybeArgs` is provided, this is a call, otherwise it is a property access.
-    kj::Maybe<const v8::FunctionCallbackInfo<v8::Value>&> maybeArgs) {
+    // If `maybeArgs` is provided, this is a call, even with no arguments; otherwise it is a
+    // property access.
+    kj::Maybe<kj::ArrayPtr<v8::Local<v8::Value>>> maybeArgs) {
   // Note: We used to enforce that RPC methods had to be called with the correct `this`. That is,
   // we prevented people from doing:
   //
@@ -1247,6 +1258,7 @@ JsRpcPromiseAndPipeline callImpl(jsg::Lock& js,
       parent->appendPath(path);
 
       auto operation = maybeArgs != kj::none ? JsRpcOperation::CALL : JsRpcOperation::GET_PROPERTY;
+      JsRpcCallPlan::Target target{name, path.asPtr(), operation};
       auto actorTargetRetryability = parent->getActorTargetRetryability();
       auto destinationSupportsRetries =
           actorTargetRetryability.orDefault(ActorCallTargetRetryable::NO).toBool();
@@ -1261,8 +1273,7 @@ JsRpcPromiseAndPipeline callImpl(jsg::Lock& js,
         if (oneCall == kj::none) {
           oneCall = parent->getClientForOneCall(js, kj::mv(retrySetup.attempt));
           auto& result = KJ_ASSERT_NONNULL(oneCall);
-          jsRpcCallSpan =
-              prepareJsRpcCallAttempt(ioContext, *parent, name, path.asPtr(), operation, result);
+          jsRpcCallSpan = prepareJsRpcCallAttempt(ioContext, *parent, target, result);
           KJ_IF_SOME(lock, ioContext.waitForOutputLocksIfNecessary()) {
             kj::Promise<void> clientLock = kj::mv(lock);
             if (destinationSupportsRetries) {
@@ -1279,26 +1290,7 @@ JsRpcPromiseAndPipeline callImpl(jsg::Lock& js,
         resolveOneCall();
       }
 
-      auto planMessage = kj::heap<capnp::MallocMessageBuilder>(
-          JsRpcCallPlan::METADATA_SEGMENT_WORDS, capnp::AllocationStrategy::FIXED_SIZE);
-      auto planBuilder = planMessage->initRoot<rpc::JsRpcTarget::CallParams>();
-      if (path.empty()) {
-        KJ_IF_SOME(n, name) {
-          planBuilder.setMethodName(n);
-        } else {
-          // No name and no path, must be directly calling a stub.
-          planBuilder.initMethodPath(0);
-        }
-      } else {
-        auto pathBuilder = planBuilder.initMethodPath(path.size() + (name != kj::none));
-        for (auto i: kj::indices(path)) {
-          pathBuilder.set(i, path[i]);
-        }
-        KJ_IF_SOME(n, name) {
-          pathBuilder.set(path.size(), n);
-        }
-      }
-
+      kj::Maybe<kj::Own<capnp::MallocMessageBuilder>> externals;
       kj::Array<const byte> serializedData;
       size_t serializedDataCapacity = 0;
       auto serializerReplayability = RpcSerializerExternalHandler::Replayability::REPLAYABLE;
@@ -1307,13 +1299,9 @@ JsRpcPromiseAndPipeline callImpl(jsg::Lock& js,
         // If we have arguments, serialize them.
         // Note that we may fail to serialize some element, in which case this will throw back to
         // JS.
-        if (args.Length() > 0) {
+        if (args.size() > 0) {
           // This is a function call with arguments.
-          v8::LocalVector<v8::Value> argv(js.v8Isolate, args.Length());
-          for (int n = 0; n < args.Length(); n++) {
-            argv[n] = args[n];
-          }
-          auto arr = v8::Array::New(js.v8Isolate, argv.data(), argv.size());
+          auto arr = v8::Array::New(js.v8Isolate, args.begin(), args.size());
 
           auto stubOwnership = FeatureFlags::get(js).getRpcParamsDupStubs()
               ? RpcSerializerExternalHandler::DUPLICATE
@@ -1327,30 +1315,31 @@ JsRpcPromiseAndPipeline callImpl(jsg::Lock& js,
             return jsRpcCallSpan.getSpanParentsIfObserved();
           }));
           auto serialized = serializeJsValue(js, jsg::JsValue(arr), externalHandler);
-          auto argsBuilder = planBuilder.getOperation().initCallWithArgs();
-          buildJsValueExternals(argsBuilder, externalHandler);
+          if (externalHandler.size() > 0) {
+            auto message = kj::heap<capnp::MallocMessageBuilder>(
+                JsRpcCallPlan::METADATA_SEGMENT_WORDS, capnp::AllocationStrategy::FIXED_SIZE);
+            buildJsValueExternals(message->initRoot<rpc::JsValue>(), externalHandler);
+            externals = kj::mv(message);
+          }
           serializedData = kj::mv(serialized.data);
           serializedDataCapacity = serialized.dataCapacity;
           serializerReplayability = externalHandler.getReplayability();
           pendingExternals = externalHandler.releasePendingExternals();
         }
-      } else {
-        // This is a property access.
-        planBuilder.getOperation().setGetProperty();
       }
 
-      JsRpcCallPlan callPlan(kj::mv(planMessage), kj::mv(serializedData), serializedDataCapacity,
+      JsRpcCallPlan callPlan(kj::mv(externals), kj::mv(serializedData), serializedDataCapacity,
           serializerReplayability);
 
       retrySetup =
-          setupJsRpcRetries(ioContext, *parent, destinationSupportsRetries, callPlan, name);
+          setupJsRpcRetries(ioContext, *parent, destinationSupportsRetries, callPlan, target);
 
       auto retriesEnabled = false;
       KJ_IF_SOME(state, retrySetup.state) {
         retriesEnabled = state->isRetryEnabled();
       }
       auto dispatch = dispatchJsRpcCall(ioContext, kj::mv(resolveOneCall().client), callPlan,
-          jsRpcCallSpan, actorTargetRetryability, DeferActorRpcFailure(retriesEnabled));
+          target, jsRpcCallSpan, actorTargetRetryability, DeferActorRpcFailure(retriesEnabled));
       auto resultPromise = kj::mv(dispatch.promise);
       if (pendingExternals.size() > 0) {
         // Pending externals make the call ineligible for replay (see JsRpcCallPlan), so this
@@ -1543,24 +1532,42 @@ JsRpcPromiseAndPipeline callImpl(jsg::Lock& js,
   }
 }
 
+// callImpl() of a call with `args`, each of them, however many the caller passed.
+jsg::Ref<JsRpcPromise> callWithArgs(jsg::Lock& js,
+    jsg::Ref<JsRpcClientProvider> parent,
+    kj::Maybe<const kj::String&> name,
+    const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::LocalVector<v8::Value> argv(js.v8Isolate, args.Length());
+  for (int n = 0; n < args.Length(); n++) {
+    argv[n] = args[n];
+  }
+  return callImpl(js, kj::mv(parent), name, kj::arrayPtr(argv.data(), argv.size()))
+      .asJsRpcPromise(js);
+}
+
 }  // namespace
 
 jsg::Ref<JsRpcPromise> JsRpcProperty::call(const v8::FunctionCallbackInfo<v8::Value>& args) {
   jsg::Lock& js = jsg::Lock::from(args.GetIsolate());
 
+  return callWithArgs(js, parent.addRef(), name, args);
+}
+
+jsg::Ref<JsRpcPromise> JsRpcProperty::callInternal(
+    jsg::Lock& js, kj::ArrayPtr<v8::Local<v8::Value>> args) {
   return callImpl(js, parent.addRef(), name, args).asJsRpcPromise(js);
 }
 
 jsg::Ref<JsRpcPromise> JsRpcStub::call(const v8::FunctionCallbackInfo<v8::Value>& args) {
   jsg::Lock& js = jsg::Lock::from(args.GetIsolate());
 
-  return callImpl(js, JSG_THIS, kj::none, args).asJsRpcPromise(js);
+  return callWithArgs(js, JSG_THIS, kj::none, args);
 }
 
 jsg::Ref<JsRpcPromise> JsRpcPromise::call(const v8::FunctionCallbackInfo<v8::Value>& args) {
   jsg::Lock& js = jsg::Lock::from(args.GetIsolate());
 
-  return callImpl(js, JSG_THIS, kj::none, args).asJsRpcPromise(js);
+  return callWithArgs(js, JSG_THIS, kj::none, args);
 }
 
 namespace {
@@ -1885,8 +1892,8 @@ void JsRpcStub::serialize(jsg::Lock& js, jsg::Serializer& serializer) {
       // to getClient() will force it to be created, invoking the restore chain, just so the stub
       // can be sent over RPC. Maybe we should actually leave it null and leave it up to the
       // receiving end to invoke the restore chain if desired?
-      auto cap = capnp::membrane(
-          getClient(), kj::refcounted<AttachmentMembrane>(ioctx.registerPendingEvent()));
+      auto cap = capnp::membrane(getClient(),
+          kj::rc<AttachmentMembrane>(ioctx.registerPendingEvent(), redirectPushAbortSignal));
 
       // If a channel is present, send a channel token for it.
       kj::Maybe<kj::OneOf<kj::Array<byte>, kj::Promise<kj::Array<byte>>>> channelToken;
@@ -2065,7 +2072,7 @@ namespace {
 // Where an incoming call's JavaScript continuation writes the call's result.
 struct JsRpcCallResultTarget {
   capnp::CallContext<rpc::JsRpcTarget::CallParams, rpc::JsRpcTarget::CallResults> callContext;
-  kj::Own<capnp::CallContextHook> ownCallContext;
+  kj::Rc<capnp::CallContextHook> ownCallContext;
   rpc::JsValue::ExternalPusher::Client externalPusher;
 };
 
@@ -2365,6 +2372,8 @@ class JsRpcTargetBase: public rpc::JsRpcTarget::Server, public kj::PtrTarget {
       });
       auto weakParamStubs =
           paramStubs.map([](kj::Own<JsRpcParamStubs>& stubs) { return stubs->addWeak(); });
+      auto weakParamStubsForReject =
+          paramStubs.map([](kj::Own<JsRpcParamStubs>& stubs) { return stubs->addWeak(); });
 
       auto result = ctx.awaitJs(js,
           js.toPromise(invocationResult.returnValue)
@@ -2387,11 +2396,18 @@ class JsRpcTargetBase: public rpc::JsRpcTarget::Server, public kj::PtrTarget {
           tryCallDisposeMethod(js, resultValue);
         }
 
-        // paramStubs will be destroyed when we return (or when this lambda is destroyed as a
-        // result of the promise being rejected). This will implicitly dispose the param stubs.
+        // paramStubs is destroyed when this fulfillment handler returns, disposing the argument
+        // stubs. On rejection, V8 may not GC this closure promptly, so the rejection handler below
+        // disposes them explicitly.
       }),
-                  ctx.addFunctor([durableObjectId = getCurrentDurableObjectId()](
+                  ctx.addFunctor([durableObjectId = getCurrentDurableObjectId(),
+                                     weakParamStubs = kj::mv(weakParamStubsForReject)](
                                      jsg::Lock& js, jsg::Value&& error) {
+        KJ_IF_SOME(weak, weakParamStubs) {
+          KJ_IF_SOME(stubs, weak.tryGet()) {
+            stubs.get()->disposeAll();
+          }
+        }
         maybeAddDurableObjectId(js, error, durableObjectId);
         js.throwException(kj::mv(error));
       })));
@@ -2623,7 +2639,7 @@ class JsRpcTargetBase: public rpc::JsRpcTarget::Server, public kj::PtrTarget {
             } else if (isProxyOfRpcTarget || object.isInstanceOf<JsRpcTarget>(js)) {
               // Yes. It's a JsRpcTarget.
               allowInstanceProperties = false;
-            } else if (object.isInstanceOf<JsRpcStub>(js) || object.isInstanceOf<Fetcher>(js) ||
+            } else if (object.isInstanceOf<JsRpcStub>(js) || ServiceStub::isInstance(js, object) ||
                 (inStub && object.isInstanceOf<JsRpcProperty>(js))) {
               // Yes. It's a JsRpcStub or Fetcher. We should allow descending into the stub.
               // Note that the wildcard property of a stub is a prototype property, not an instance
@@ -2944,6 +2960,13 @@ MakeCallPipeline::Result serializeJsValueWithPipeline(jsg::Lock& js,
 
       if (disposeProperty.isFunction()) {
         auto localDispose = v8::Local<v8::Value>(disposeProperty).As<v8::Function>();
+        if (jsg::JsObject(localDispose).hasPrivate(js, STUBS_ONLY_RESULT_DISPOSER_KEY)) {
+          // The object is the result of an RPC call, which this call is passing on. Its disposer
+          // would only dispose the stubs in it, and serialization transfers those anyway, so
+          // pass the object on as if it had no disposer. Otherwise the caller would hold this
+          // call open until it disposed the result.
+          return kj::none;
+        }
         return jsg::V8Ref<v8::Function>(js.v8Isolate, localDispose);
       }
     }
@@ -2995,7 +3018,7 @@ MakeCallPipeline::Result serializeJsValueWithPipeline(jsg::Lock& js,
     } else if (isFunctionForRpc(js, obj)) {
       // It's a plain function. It will be serialized as a single stub.
       return MakeCallPipeline::SingleStub();
-    } else if (obj.isInstanceOf<Fetcher>(js)) {
+    } else if (ServiceStub::isInstance(js, obj)) {
       // It's a plain fetcher. We want to allow pipelining on it, but we also actually need to
       // serialize it, so we can't use `SingleStub()`. Note we set `allowInstanceProperties` to
       // `false` here because the wildcard property of a `Fetcher` is a prototype property, and
@@ -3370,7 +3393,8 @@ class EntrypointJsRpcTarget final: public JsRpcTargetBase {
       kj::Maybe<kj::String> wrapperModule,
       kj::Maybe<kj::Rc<BaseTracer>> tracer,
       IoContext::IncomingRequest& incomingRequest,
-      bool isDynamicDispatch)
+      bool isDynamicDispatch,
+      kj::Weak<WeakOwner<kj::Maybe<kj::Own<void>>>> postCallPendingEvent)
       : JsRpcTargetBase(ioCtx, CantOutliveIncomingRequest()),
         ioCtx(ioCtx),
         metrics(kj::mv(metrics)),
@@ -3382,7 +3406,8 @@ class EntrypointJsRpcTarget final: public JsRpcTargetBase {
         wrapperModule(kj::mv(wrapperModule)),
         tracer(kj::mv(tracer)),
         incomingRequest(incomingRequest),
-        isDynamicDispatch(isDynamicDispatch) {}
+        isDynamicDispatch(isDynamicDispatch),
+        postCallPendingEvent(kj::mv(postCallPendingEvent)) {}
 
   // Override call() to emit the Return event when the top-level RPC call completes, and to note
   // whether it completed.
@@ -3391,6 +3416,16 @@ class EntrypointJsRpcTarget final: public JsRpcTargetBase {
   kj::Promise<void> call(CallContext callContext) override {
     topLevelCallStarted = true;
     auto weakThis = addWeakToThis();
+    // Once the top-level call ends (returns, throws, or is canceled), hold a PendingEvent on the
+    // exported top-level capability until the caller releases it so waiting for Release does not
+    // look like a Worker hang. Nothing is held while the call is running (so hanging methods still
+    // abort) or once the capability is released (so leaked outbound stubs still abort).
+    KJ_DEFER({
+      auto& self = KJ_UNWRAP_OR(weakThis.tryGet(), return);
+      if (self.ioCtx.getAbortReason() != kj::none) return;
+      auto& slot = KJ_UNWRAP_OR(self.postCallPendingEvent.tryGet(), return);
+      slot.get() = self.ioCtx.registerPendingEvent();
+    });
     KJ_TRY {
       co_await JsRpcTargetBase::call(kj::mv(callContext));
     }
@@ -3417,8 +3452,9 @@ class EntrypointJsRpcTarget final: public JsRpcTargetBase {
   TargetInfo getTargetInfo(Worker::Lock& lock, IoContext& ioCtx) override {
     jsg::Lock& js = lock;
 
-    auto handler = KJ_REQUIRE_NONNULL(lock.getExportedHandler(entrypointName, kj::mv(versionInfo),
-                                          kj::mv(props), ioCtx.getActor(), isDynamicDispatch),
+    auto handler = KJ_REQUIRE_NONNULL(
+        lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(props),
+            ioCtx.getActor(), incomingRequest.getAccess(), isDynamicDispatch),
         "Failed to get handler to worker.");
 
     if (handler->missingSuperclass && wrapperModule == kj::none) {
@@ -3505,6 +3541,7 @@ class EntrypointJsRpcTarget final: public JsRpcTargetBase {
   bool isDynamicDispatch;
   bool topLevelCallStarted = false;
   bool topLevelCallCompleted = false;
+  kj::Weak<WeakOwner<kj::Maybe<kj::Own<void>>>> postCallPendingEvent;
 
   bool isReservedName(kj::StringPtr name) override {
     if (  // "fetch" and "connect" are treated specially on entrypoints.
@@ -3592,6 +3629,52 @@ kj::Exception disconnectRetryClaimRejection(kj::Exception e) {
   return e;
 }
 
+namespace {
+
+// Wraps a settled ClientHook so an auxiliary owner stays alive for as long as the wrapped
+// capability is held, rather than for the lifetime of an enclosing CompletionMembrane.
+class PostCallPendingEventHook final: public capnp::ClientHook {
+ public:
+  PostCallPendingEventHook(kj::Rc<capnp::ClientHook> inner,
+      kj::Own<WeakOwner<kj::Maybe<kj::Own<void>>>> postCallPendingEvent)
+      : postCallPendingEvent(kj::mv(postCallPendingEvent)),
+        inner(kj::mv(inner)) {}
+
+  capnp::Request<capnp::AnyPointer, capnp::AnyPointer> newCall(uint64_t interfaceId,
+      uint16_t methodId,
+      kj::Maybe<capnp::MessageSize> sizeHint,
+      CallHints hints) override {
+    return inner->newCall(interfaceId, methodId, sizeHint, hints);
+  }
+
+  VoidPromiseAndPipeline call(uint64_t interfaceId,
+      uint16_t methodId,
+      kj::Rc<capnp::CallContextHook> context,
+      CallHints hints) override {
+    return inner->call(interfaceId, methodId, kj::mv(context), hints);
+  }
+
+  kj::Maybe<capnp::ClientHook&> getResolved() override {
+    return kj::none;
+  }
+  kj::Maybe<kj::Promise<kj::Rc<capnp::ClientHook>>> whenMoreResolved() override {
+    return kj::none;
+  }
+  kj::Maybe<int> getFd() override {
+    return inner->getFd();
+  }
+  void debugInfo(kj::Vector<kj::ConstString>& chain) override {
+    inner->debugInfo(chain);
+  }
+
+ private:
+  // Declared before `inner` so the wrapped hook is destroyed before the PendingEvent owner.
+  kj::Own<WeakOwner<kj::Maybe<kj::Own<void>>>> postCallPendingEvent;
+  kj::Rc<capnp::ClientHook> inner;
+};
+
+}  // namespace
+
 kj::Promise<WorkerInterface::CustomEvent::Result> JsRpcSessionCustomEvent::run(
     kj::Own<IoContext::IncomingRequest> incomingRequest,
     kj::Maybe<kj::StringPtr> entrypointName,
@@ -3613,9 +3696,12 @@ kj::Promise<WorkerInterface::CustomEvent::Result> JsRpcSessionCustomEvent::run(
   // span is still emitted for the legacy buffered tail.
   auto jsRpcSessionInternalSpan = ioctx.makeTraceSpan("jsRpcSession"_kjc);
 
+  auto postCallPendingEvent = kj::heap<WeakOwner<kj::Maybe<kj::Own<void>>>>();
+
   EntrypointJsRpcTarget target(ioctx, kj::addRef(incomingRequest->getMetrics()), entrypointName,
       kj::mv(versionInfo), kj::mv(props), kj::mv(wrapperModule),
-      incomingRequest->getWorkerTracer().clone(), *incomingRequest, isDynamicDispatch);
+      incomingRequest->getWorkerTracer().clone(), *incomingRequest, isDynamicDispatch,
+      postCallPendingEvent->addWeak());
   capnp::RevocableServer<rpc::JsRpcTarget> revocableTarget(target);
 
   KJ_DEFER({
@@ -3634,8 +3720,10 @@ kj::Promise<WorkerInterface::CustomEvent::Result> JsRpcSessionCustomEvent::run(
   try {
     auto [donePromise, doneFulfiller] = kj::newPromiseAndFulfiller<void>();
 
-    capFulfiller->fulfill(capnp::membrane(
-        revocableTarget.getClient(), kj::refcounted<CompletionMembrane>(kj::mv(doneFulfiller))));
+    setCap(capnp::membrane(
+        rpc::JsRpcTarget::Client(kj::rc<PostCallPendingEventHook>(
+            capnp::ClientHook::from(revocableTarget.getClient()), kj::mv(postCallPendingEvent))),
+        kj::rc<CompletionMembrane>(kj::mv(doneFulfiller), redirectPushAbortSignal)));
 
     // `donePromise` resolves once there are no longer any capabilities pointing between the client
     // and server as part of this session.
@@ -3683,12 +3771,15 @@ kj::Promise<WorkerInterface::CustomEvent::Result> JsRpcSessionCustomEvent::sendR
     }
   });
 
-  auto req = dispatcher.jsRpcSessionRequest();
+  // jsRpcSession has no parameters. Allow one word for the local root pointer;
+  // remote transports add the RPC envelope to the hint.
+  auto req = dispatcher.jsRpcSessionRequest(capnp::MessageSize{1, 0});
   auto sent = req.send();
 
   rpc::JsRpcTarget::Client cap = sent.getTopLevel();
 
-  cap = capnp::membrane(kj::mv(cap), kj::refcounted<RevokerMembrane>(kj::mv(revokePaf.promise)));
+  cap = capnp::membrane(
+      kj::mv(cap), kj::rc<RevokerMembrane>(kj::mv(revokePaf.promise), redirectPushAbortSignal));
 
   // When no more capabilities exist on the connection, we want to proactively cancel the RPC.
   // This is needed in particular for the case where the client is dropped without making any calls
@@ -3701,10 +3792,10 @@ kj::Promise<WorkerInterface::CustomEvent::Result> JsRpcSessionCustomEvent::sendR
   // TODO(cleanup): It feels like there's something wrong with the design here. Can we make this
   //   less ugly?
   auto completionPaf = kj::newPromiseAndFulfiller<void>();
-  cap = capnp::membrane(
-      kj::mv(cap), kj::refcounted<CompletionMembrane>(kj::mv(completionPaf.fulfiller)));
+  cap = capnp::membrane(kj::mv(cap),
+      kj::rc<CompletionMembrane>(kj::mv(completionPaf.fulfiller), redirectPushAbortSignal));
 
-  this->capFulfiller->fulfill(kj::mv(cap));
+  setCap(kj::mv(cap));
 
   auto session = sent.getSession();
 
@@ -3737,19 +3828,19 @@ kj::Promise<WorkerInterface::CustomEvent::Result> JsRpcSessionCustomEvent::sendR
 
 kj::Promise<void> JsRpcSessionCustomEvent::receiveRpc(JsRpcSessionContext context,
     WorkerInterface& worker,
-    kj::Own<void> ownWorker,
+    OwnWorker ownWorker,
     kj::Maybe<kj::String> wrapperModule) {
   // Client wants to start a JS RPC session, we'll dispatch to the WorkerEntrypoint
   // here and read the capability off the event itself.
   auto customEvent =
-      kj::heap<api::JsRpcSessionCustomEvent>(WORKER_RPC_EVENT_TYPE, kj::mv(wrapperModule));
+      kj::refcounted<api::JsRpcSessionCustomEvent>(WORKER_RPC_EVENT_TYPE, kj::mv(wrapperModule));
 
-  auto cap = customEvent->getCap();
-
-  auto promise = worker.customEvent(kj::mv(customEvent));
+  auto promise = worker.customEventReportingFailure(*customEvent);
 
   auto results = context.getResults(capnp::MessageSize{4, 2});
-  results.setTopLevel(kj::mv(cap));
+  // If `worker` forwards the session to an RPC peer, this is the peer's capability itself, so the
+  // caller's calls are forwarded as they arrive rather than a few turns of the event loop later.
+  results.setTopLevel(customEvent->getCap());
 
   // Set the returned session capability to resolve to a null capability when the event is
   // complete. This also neatly arranges that if the session is dropped early, the

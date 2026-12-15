@@ -78,6 +78,11 @@ class IoContext::TimeoutManagerImpl final: public TimeoutManager, public kj::Ptr
     return timeoutsStarted - timeoutsFinished;
   }
 
+  // Timers whose state is still held, including canceled ones whose callback hasn't returned.
+  size_t getTimeoutEntryCount() const {
+    return timeouts.size();
+  }
+
   // Earliest deadline on the active input-gate scope, including fired timers whose callbacks
   // have not completed.
   kj::Maybe<kj::Date> getClockClamp(IoContext& context) const {
@@ -243,9 +248,11 @@ IoContext::IoContext(ThreadContext& thread,
       id(nextId()),
       threadId(getThreadId()),
       deleteQueue(kj::arc<DeleteQueue>()),
+      ownedObjects(deleteQueue.queue->reverseIoOwnValidity.addRef()),
       timeoutManager(kj::heap<TimeoutManagerImpl>()),
       waitUntilTasks(*this),
       tasks(*this),
+      webSocketPumpTasks(*this),
       deleteQueueSignalTask(startDeleteQueueSignalTask(this)) {
   // Arrange to complain if execution resource limits (CPU/memory) are exceeded.
   auto makeLimitsPromise = [this]() {
@@ -515,6 +522,7 @@ kj::Maybe<kj::Exception> IoContext::cancelPendingWork(
   runStep([&]() { timeoutManager->cancelAll(); });
   if (clearTasks) {
     runStep([&]() { tasks.clear(); });
+    runStep([&]() { webSocketPumpTasks.clear(); });
   }
   runStep([&]() { waitUntilTasks.clear(); });
   return firstException;
@@ -834,6 +842,10 @@ void IoContext::addTask(kj::Promise<void> promise) {
   tasks.add(kj::mv(promise));
 }
 
+void IoContext::addWebSocketPumpTask(kj::Promise<void> promise) {
+  webSocketPumpTasks.add(kj::mv(promise));
+}
+
 void IoContext::addWaitUntil(kj::Promise<void> promise) {
   kj::Own<Worker::Actor::WaitUntilTaskHandle> handle;
   KJ_IF_SOME(a, actor) {
@@ -1010,6 +1022,15 @@ class IoContext::PendingEvent: public kj::Refcounted {
 };
 
 IoContext::~IoContext() noexcept(false) {
+  // These references can outlive the context, even if canceling pending work throws.
+  auto detachBeforeMemberDestruction = kj::defer([this]() {
+    KJ_IF_SOME(pe, pendingEvent) {
+      pe.maybeContext = kj::none;
+    }
+    deleteQueue.queue->reverseIoOwnValidity->invalidate();
+    selfRef->invalidate();
+  });
+
   if (!canceler.isEmpty()) {
     KJ_IF_SOME(e, abortException) {
       // Assume the abort exception is why we are canceling.
@@ -1019,17 +1040,6 @@ IoContext::~IoContext() noexcept(false) {
           FAILED, Error, "The execution context responding to this call was canceled."));
     }
   }
-
-  // Detach the PendingEvent if it still exists.
-  KJ_IF_SOME(pe, pendingEvent) {
-    pe.maybeContext = kj::none;
-  }
-
-  // Invalidate ReverseIoOwn instances before destroying their backing OwnedObjects.
-  deleteQueue.queue->reverseIoOwnValidity->invalidate();
-
-  // Kill the sentinel so that no weak references can refer to this IoContext anymore.
-  selfRef->invalidate();
 }
 
 IoContext::PendingEvent::~PendingEvent() noexcept(false) {
@@ -1329,8 +1339,13 @@ void IoContext::TimeoutManagerImpl::clearTimeout(IoContext& context, TimeoutId t
     return;
   }
 
-  // Cancel the timeout.
-  timeout->second.cancel();
+  auto& state = timeout->second;
+  state.cancel();
+  // A running callback's state guard erases its entry once the callback returns. Otherwise the
+  // timer's promise is gone, so nothing else would.
+  if (!state.isRunning) {
+    timeouts.erase(timeout);
+  }
 }
 
 TimeoutId IoContext::setTimeoutImpl(TimeoutId::Generator& generator,
@@ -1356,6 +1371,10 @@ void IoContext::clearTimeoutImpl(TimeoutId id) {
 
 size_t IoContext::getTimeoutCount() {
   return timeoutManager->getTimeoutCount();
+}
+
+size_t IoContext::getTimeoutEntryCountForTest() {
+  return timeoutManager->getTimeoutEntryCount();
 }
 
 kj::Date IoContext::now(IncomingRequest& incomingRequest) {
@@ -1819,17 +1838,7 @@ void IoContext::runInContextScope(Worker::LockType lockType,
       v8::Isolate::PromiseContextScope promiseContextScope(
           lock.getIsolate(), getPromiseContextTag(lock));
 
-      {
-        // Handle any pending deletions that arrived while the worker was processing a different
-        // request.
-        auto l = deleteQueue.queue->crossThreadDeleteQueue.lockExclusive();
-        auto& state = KJ_ASSERT_NONNULL(*l);
-        for (auto& object: state.queue) {
-          OwnedObjectList::unlink(*object);
-        }
-        state.queue.clear();
-      }
-
+      deleteQueue.queue->drainDeletions(ownedObjects);
       func(lock);
     });
   });
@@ -1906,6 +1915,13 @@ void IoContext::runImpl(Runnable& runnable,
           tryCatch.Reset();
           // Ensure we don't pump the message loop in this case
           gotTermination = true;
+
+          // V8 drops the queue when a microtask terminates, but not when an unhandledrejection
+          // listener does: listeners run once the queue is empty, and may have queued microtasks
+          // since. Cancel those as above, or they would run in whatever enters the isolate next.
+          js.terminateNextExecution();
+          js.runMicrotasks();
+          tryCatch.Reset();
         }
       }
 

@@ -53,7 +53,7 @@ Types in this project come from four layers. Changes must be made in the correct
 | **C++ RTTI**             | `src/workerd/api/*.h` (JSG macros)                 | Types derived from C++ classes — the generator extracts these automatically                                |
 | **`JSG_TS_OVERRIDE`**    | Same `.h` files, inside `JSG_RESOURCE_TYPE` blocks | When the auto-generated TS signature needs adjustment (e.g., conditional properties, union narrowing)      |
 | **Per-isolate bootstrap** | `src/per_isolate/**/*.ts`, listed in `src/per_isolate/public-types.d.ts` | APIs the per-isolate bootstrap implements in TypeScript and publishes in its manifest (`URL`, `URLSearchParams`, `URLPattern`, `EventSource`, `MessageChannel`, `MessagePort`), and `DOMException`, which V8 implements, from a hand-written declaration; their C++ counterparts, if any, declare `JSG_TS_OVERRIDE(type X = never)`. See "Per-isolate declarations" below |
-| **Hand-written defines** | `types/defines/*.d.ts`                             | Types for APIs not expressible via C++ RTTI (Cloudflare product bindings like AI, D1, R2, Vectorize, etc.), and for `structuredClone()` (`structured-clone.d.ts`), a global scope method the bootstrap implements, which the manifest cannot publish; its C++ counterpart is a `never` member in the global scope's override |
+| **Hand-written defines** | `types/defines/*.d.ts`                             | Types for APIs not expressible via C++ RTTI (Cloudflare product bindings like AI, D1, R2, Vectorize, etc.), and for `structuredClone()` (`structured-clone.d.ts`), `atob()` and `btoa()` (`atob-btoa.d.ts`), and the timers (`timers.d.ts`), global scope methods the bootstrap implements, which the manifest cannot publish; the C++ counterparts of all but `structuredClone()` are `never` members in the global scope's override |
 
 Do **not** edit files in `generated-snapshot/` directly — they are overwritten by `just generate-types`. If the generated output looks wrong, fix the source layer (C++ RTTI, `JSG_TS_OVERRIDE`, the per-isolate implementation, or `defines/`).
 
@@ -145,8 +145,7 @@ The declaration must also hold across:
 - **Autogates.** The types do not vary by autogate, and a port usually sits
   behind one, with the C++ class as the fallback. The declaration must then
   be true of both classes. What only the TypeScript class provides stays
-  unpublished until the autogate is removed, as `QuotaExceededError`, which
-  only the `V8_DOM_EXCEPTION` autogate provides, does.
+  unpublished until the autogate is removed.
 - **Compatibility dates.** RTTI generates the C++ class's declaration at each
   Worker's compatibility date, from the members its `JSG_RESOURCE_TYPE`
   block registers under that date's flags, and the global scope

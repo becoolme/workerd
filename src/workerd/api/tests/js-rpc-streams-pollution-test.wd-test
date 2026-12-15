@@ -11,8 +11,8 @@ const unitTests :Workerd.Config = (
         ],
         compatibilityFlags = [
           "nodejs_compat",
+          "streams_enable_constructors",
           "experimental",
-          "typescript_implemented_streams",
         ],
         bindings = [
           (name = "PEER", service = (name = "peer", entrypoint = "Peer")),
@@ -26,10 +26,11 @@ const unitTests :Workerd.Config = (
         ],
         compatibilityFlags = [
           "nodejs_compat",
+          "streams_enable_constructors",
           "experimental",
-          "typescript_implemented_streams",
         ],
       )
     ),
   ],
+  autogates = ["workerd-autogate-ts-web-streams"],
 );

@@ -1,34 +1,35 @@
 'use strict';
 
 // The global structuredClone(), installed by main.ts on
-// ServiceWorkerGlobalScope.prototype under the TS_STRUCTURED_CLONE autogate, in
-// place of the C++ JSG method.
+// ServiceWorkerGlobalScope.prototype.
 //
 // This module is the WebIDL layer: the receiver check, the argument count, and
 // the conversion of the StructuredSerializeOptions dictionary. The clone itself
-// is the native serializer's, through utils.structuredClone(), so which values
-// clone, which objects transfer, and the errors for either are the same as in
-// C++. Where the conversion differs from C++ it follows WebIDL; the differences
-// are tabled in src/tests/structured-clone/AGENTS.md.
+// is the native serializer's, through the structuredClone() of
+// nativeOps('serialization'), so which values clone, which objects transfer,
+// and the errors for either are the serializer's. The behavior is specified in
+// src/tests/structured-clone/AGENTS.md.
+
+import type { RuntimeClassHelpers } from './runtime-class';
+import type { IsObjectHelpers } from './is-object';
 
 const {
-  ArrayPrototypePush,
   FunctionPrototypeCall,
   ObjectDefineProperty,
   SymbolIterator,
   TypeError: TypeErrorCtor,
 } = primordials;
 
-const { structuredClone: nativeStructuredClone } = utils;
+const { structuredClone: nativeStructuredClone } = nativeOps('serialization');
 
 // The global proxy, which is the receiver of `globalThis.structuredClone(v)`.
 const globalReceiver: unknown = globalThis;
 
-// The C++ texts, kept where the behaviour matches.
-const ILLEGAL_INVOCATION =
-  'Illegal invocation: function called with incorrect `this` reference. See ' +
-  'https://developers.cloudflare.com/workers/observability/errors/' +
-  '#illegal-invocation-errors for details.';
+// The texts of the C++ method this replaced, kept where the behavior
+// matches.
+const { kIllegalInvocation: ILLEGAL_INVOCATION } =
+  require('runtime-class') as RuntimeClassHelpers;
+const { isObject } = require('is-object') as IsObjectHelpers;
 const NO_VALUE =
   "Failed to execute 'structuredClone' on 'ServiceWorkerGlobalScope': " +
   "parameter 1 is not of type 'Value'.";
@@ -45,12 +46,6 @@ const BAD_TRANSFER_ITEM =
 const ITERATOR_NOT_OBJECT =
   'Result of the Symbol.iterator method is not an object';
 const RESULT_NOT_OBJECT = 'Iterator result is not an object';
-
-function isObject(value: unknown): value is object {
-  return (
-    (typeof value === 'object' && value !== null) || typeof value === 'function'
-  );
-}
 
 // WebIDL's conversion to sequence<object>: any iterable, consumed through its
 // own iterator (the user's, by contract), into an array of our own that the
@@ -87,12 +82,21 @@ function toObjectSequence(value: unknown): object[] {
     if (!isObject(item)) {
       throw new TypeErrorCtor(BAD_TRANSFER_ITEM);
     }
-    ArrayPrototypePush(list, item);
+    // Defined, not pushed: push() stores by assignment, which an accessor
+    // that user code defines at the index on Array.prototype would take over,
+    // leaving a hole.
+    ObjectDefineProperty(list, list.length, {
+      __proto__: null,
+      value: item,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
 }
 
 // A method, so the function has no `prototype` and is not a constructor, like
-// the JSG method it replaces.
+// the JSG method it replaced.
 const { structuredClone } = {
   structuredClone(this: unknown, value: unknown, options?: unknown): unknown {
     // WebIDL: an operation of the global takes undefined or null as the

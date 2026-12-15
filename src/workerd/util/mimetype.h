@@ -12,9 +12,6 @@
 namespace workerd {
 
 class MimeType;
-namespace legacy {
-struct MimeTypeAccess;
-}
 class ConstMimeType final {
  public:
   constexpr ConstMimeType(kj::StringPtr type, kj::StringPtr subtype)
@@ -152,6 +149,7 @@ class MimeType final {
     auto type = mimeType.type();
     auto subtype = mimeType.subtype();
     return type == "text" || isXml(mimeType) || isJson(mimeType) || isJavascript(mimeType) ||
+        FORM_URLENCODED == mimeType ||
         (type == "application" &&
             (subtype == "dns-json" || subtype == "x-amz-json-1.0" || subtype == "x-amz-json-1.1"));
   }
@@ -212,8 +210,6 @@ class MimeType final {
   kj::String type_;
   kj::String subtype_;
   MimeParams params_;
-
-  friend struct legacy::MimeTypeAccess;
 };
 
 inline ConstMimeType::operator MimeType() const {

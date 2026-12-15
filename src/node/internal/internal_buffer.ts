@@ -26,6 +26,7 @@ import type { Encoding } from 'node-internal:buffer';
 import {
   isAnyArrayBuffer,
   isArrayBufferView,
+  isTypedArray,
   isUint8Array,
 } from 'node-internal:internal_types';
 
@@ -34,7 +35,10 @@ import {
   getEncodingOps,
 } from 'node-internal:internal_utils';
 
-import { validateString } from 'node-internal:validators';
+import {
+  validateNumber as validateNumberInRange,
+  validateString,
+} from 'node-internal:validators';
 
 import internalUtil from 'node-internal:util';
 import {
@@ -68,9 +72,15 @@ const customInspectSymbol =
     ? Symbol['for']('nodejs.util.inspect.custom')
     : null;
 
-// One difference between Node.js and workerd is that, workerd
-// doesn't expose a setter for this, whereas Node.js does.
-export const INSPECT_MAX_BYTES = 50;
+// How many bytes Buffer.prototype.inspect prints. Node.js lets
+// applications change it by assigning buffer.INSPECT_MAX_BYTES; the
+// accessor on node:buffer's default export calls setInspectMaxBytes().
+export let INSPECT_MAX_BYTES = 50;
+
+export function setInspectMaxBytes(val: unknown): void {
+  validateNumberInRange(val, 'INSPECT_MAX_BYTES', 0);
+  INSPECT_MAX_BYTES = val;
+}
 
 export const constants = {
   MAX_LENGTH: kMaxLength,
@@ -1104,34 +1114,8 @@ Buffer.prototype.toJSON = function toJSON() {
   };
 };
 
-Buffer.prototype.slice = function slice(start: number, end?: number) {
-  const len = this.length;
-  start = ~~start;
-  end = end === void 0 ? len : ~~end;
-  if (start < 0) {
-    start += len;
-    if (start < 0) {
-      start = 0;
-    }
-  } else if (start > len) {
-    start = len;
-  }
-  if (end === undefined) {
-    end = this.byteLength;
-  } else if (end < 0) {
-    end += len;
-    if (end < 0) {
-      end = 0;
-    }
-  } else if (end > len) {
-    end = len;
-  }
-  if ((end as number) < start) {
-    end = start;
-  }
-  const newBuf = this.subarray(start, end);
-  Object.setPrototypeOf(newBuf, Buffer.prototype);
-  return newBuf;
+Buffer.prototype.slice = function slice(start?: number, end?: number) {
+  return this.subarray(start, end);
 };
 
 Buffer.prototype.readUintLE = Buffer.prototype.readUIntLE = function readUIntLE(
@@ -1788,13 +1772,7 @@ Buffer.prototype.copy = function copy(
     return 0;
   }
 
-  if (
-    (sourceEnd as number) > 0 &&
-    (sourceEnd as number) < (sourceStart as number)
-  ) {
-    sourceEnd = sourceStart;
-  }
-  if (sourceEnd === sourceStart) {
+  if ((sourceStart as number) >= (sourceEnd as number)) {
     return 0;
   }
   if (target.length === 0 || this.length === 0) {
@@ -2656,22 +2634,34 @@ function writeU_Int24LE(
   return offset;
 }
 
-export function isAscii(value: ArrayBufferView) {
+type BufferInput = ArrayBufferView | ArrayBuffer | SharedArrayBuffer;
+
+// Like Node.js, isAscii() and isUtf8() take any ArrayBuffer, SharedArrayBuffer
+// or TypedArray, and check only the bytes the value covers.
+function bytesToValidate(value: unknown, encodingName: string): Uint8Array {
   if ((value as any)?.detached || (value as any)?.buffer?.detached) {
     throw new Error(
-      'Unable to determine if buffer is ASCII when it is detached'
+      `Unable to determine if buffer is ${encodingName} when it is detached`
     );
   }
-  return bufferUtil.isAscii(value);
+  if (isUint8Array(value)) return value;
+  if (isAnyArrayBuffer(value)) return new Uint8Array(value);
+  if (isTypedArray(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  throw new ERR_INVALID_ARG_TYPE(
+    'input',
+    ['ArrayBuffer', 'Buffer', 'TypedArray'],
+    value
+  );
 }
 
-export function isUtf8(value: ArrayBufferView) {
-  if ((value as any)?.detached || (value as any)?.buffer?.detached) {
-    throw new Error(
-      'Unable to determine if buffer is UTF8 when it is detached'
-    );
-  }
-  return bufferUtil.isUtf8(value);
+export function isAscii(value: BufferInput) {
+  return bufferUtil.isAscii(bytesToValidate(value, 'ASCII'));
+}
+
+export function isUtf8(value: BufferInput) {
+  return bufferUtil.isUtf8(bytesToValidate(value, 'UTF8'));
 }
 
 // The message of the native transcode's error for malformed input
@@ -2734,7 +2724,6 @@ export default {
   SlowBuffer,
   isAscii,
   isUtf8,
-  INSPECT_MAX_BYTES,
   transcode,
   resolveObjectURL,
 };

@@ -36,6 +36,7 @@ import type {
 } from 'node-internal:internal_fs_sync';
 import {
   validatePosition,
+  validateReadPosition,
   getDate,
   validateAccessArgs,
   validateChownArgs,
@@ -438,18 +439,17 @@ export function fsync(
 
 export function ftruncate(
   fd: number,
-  lenOrCallback: number | ErrorOnlyCallback,
+  lenOrCallback: number | undefined | ErrorOnlyCallback,
   callback?: ErrorOnlyCallback
 ): void {
-  let len: number;
+  let rawLen: number | undefined;
   if (typeof lenOrCallback === 'function') {
     callback = lenOrCallback;
-    len = 0;
   } else {
-    len = lenOrCallback;
+    rawLen = lenOrCallback;
   }
   fd = getValidatedFd(fd);
-  validateUint32(len, 'len');
+  const len = fssync.getValidatedTruncateLen(rawLen);
   callWithErrorOnlyCallback(() => {
     fssync.ftruncateSync(fd, len);
   }, callback);
@@ -556,10 +556,13 @@ export function lstat(
 export function mkdir(
   path: FilePath,
   optionsOrCallback:
-    number | SingleArgCallback<string | undefined> | MakeDirectoryOptions,
+    | number
+    | string
+    | SingleArgCallback<string | undefined>
+    | MakeDirectoryOptions,
   callback?: SingleArgCallback<string | undefined>
 ): void {
-  let options: number | MakeDirectoryOptions;
+  let options: number | string | MakeDirectoryOptions;
   if (typeof optionsOrCallback === 'function') {
     callback = optionsOrCallback;
     options = {};
@@ -783,7 +786,7 @@ export function read<T extends NodeJS.ArrayBufferView>(
     }
     validateUint32(offset, 'options.offset');
     validateUint32(length, 'options.length');
-    validatePosition(position, 'options.position');
+    validateReadPosition(position, 'options.position');
 
     actualBuffer = buffer as unknown as T;
     actualOffset = offset;
@@ -831,7 +834,7 @@ export function read<T extends NodeJS.ArrayBufferView>(
       } = offsetOptionsOrCallback;
       validateUint32(offset, 'options.offset');
       validateUint32(length, 'options.length');
-      validatePosition(position, 'options.position');
+      validateReadPosition(position, 'options.position');
       actualOffset = offset;
       actualLength = length;
       actualPosition = position;
@@ -860,7 +863,7 @@ export function read<T extends NodeJS.ArrayBufferView>(
         actualLength =
           lengthOrCallback ?? actualBuffer.byteLength - actualOffset;
 
-        validateUint32(position, 'position');
+        validateReadPosition(position, 'position');
         actualPosition = position;
 
         actualCallback = callback;
@@ -905,9 +908,9 @@ export function read<T extends NodeJS.ArrayBufferView>(
       'must be >= 0 and <= buffer.length'
     );
   }
-  // The actualOffset, actualLength, and actualPosition values should always
-  // be greater or equal to 0 (unless actualPosition is null)... keeping in
-  // mind that actualPosition can be a number or a bigint.
+  // The actualOffset and actualLength values should always be greater or
+  // equal to 0. actualPosition can be a number or a bigint, or null or -1
+  // for the fd's current position.
 
   // As a special case, if the actualBuffer length is 0, or if actualLength
   // is 0, then can just call the callback with 0 bytes read and return.
@@ -1232,18 +1235,17 @@ export function symlink(
 
 export function truncate(
   path: FilePath,
-  lenOrCallback: number | ErrorOnlyCallback,
+  lenOrCallback: number | undefined | ErrorOnlyCallback,
   callback?: ErrorOnlyCallback
 ): void {
-  let len: number;
+  let rawLen: number | undefined;
   if (typeof lenOrCallback === 'function') {
     callback = lenOrCallback;
-    len = 0;
   } else {
-    len = lenOrCallback;
+    rawLen = lenOrCallback;
   }
   const normalizedPath = normalizePath(path);
-  validateUint32(len, 'len');
+  const len = fssync.getValidatedTruncateLen(rawLen);
   callWithErrorOnlyCallback(() => {
     fssync.truncateSync(normalizedPath, len);
   }, callback);

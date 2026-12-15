@@ -345,14 +345,14 @@ int main() {
 
 ### Real-World Reference: workerd Initialization
 
-For a production example, see how workerd initializes V8 in `src/workerd/server/factory/bootstrap.c++`:
+For a production example, see how workerd initializes V8 in `src/workerd/server/factory/per-process.c++`:
 
 ```cpp
-// From bootstrap.c++ (Bootstrap)
+// From per-process.c++ (ProcessState::Impl)
 platform = jsg::defaultPlatform(0);
 v8Platform = kj::heap<WorkerdPlatform>(*platform);
 v8System = kj::heap<jsg::V8System>(*v8Platform,
-    KJ_MAP(flag, config.getV8Flags()) -> kj::StringPtr { return flag; }, platform.get());
+    KJ_MAP(flag, options.v8Flags) -> kj::StringPtr { return flag; }, platform.get());
 ```
 
 And how isolates are created in `src/workerd/server/factory/worker-factory.c++`:
@@ -1147,7 +1147,8 @@ While these _appear_ the same in simple cases, a subclass's `get abc()` override
 prototype will not be called because the instance property shadows it.
 
 **Note:** Prefer `JSG_PROTOTYPE_PROPERTY` over `JSG_INSTANCE_PROPERTY` unless you have a
-specific reason — instance properties break GC optimization.
+specific reason — instance properties cost work at construction, and once a lazy one is read,
+the wrapper can't be dropped in a minor GC.
 
 #### Lazy Instance Properties (`JSG_LAZY_READONLY_INSTANCE_PROPERTY`, `JSG_LAZY_INSTANCE_PROPERTY`)
 
@@ -1298,7 +1299,7 @@ JSG_DECLARE_ISOLATE_TYPE(JsgServeIsolate,
   EW_GLOBAL_SCOPE_ISOLATE_TYPES,
   EW_ACTOR_ISOLATE_TYPES,
   EW_ACTOR_STATE_ISOLATE_TYPES,
-  EW_ANALYTICS_ENGINE_ISOLATE_TYPES,
+  EW_BASE64_ISOLATE_TYPES,
   ...
 ```
 
@@ -1765,7 +1766,7 @@ For example, a bootstrap module `example/range` that defines a cloneable
 import type { SerializationHelpers } from '../serialization';
 
 const { NumberIsFinite, TypeError } = primordials;
-const { getPrivateSymbol } = utils;
+const { getPrivateSymbol } = nativeOps('util');
 const { getOwnDataProperty, makeCloneable, markCloneable } = require(
   'serialization'
 ) as SerializationHelpers;
@@ -2030,21 +2031,17 @@ v8::Local<v8::String> str = check(maybeStr);
 
 ### DOMException
 
-The global [DOMException][] is one of two implementations, chosen per process by the
-`V8_DOM_EXCEPTION` autogate:
-
-- Without it, `jsg::DOMException` (`dom-exception.h`), a resource type.
-- With it, V8's, along with WebIDL's `QuotaExceededError` subclass. **These are not part of
-  upstream V8.** workerd adds them, and their C++ API, with
-  `patches/v8/2026-11-23-Implement-DOMException-and-QuotaExceededError.patch`:
-  `v8::Exception::DOMException()` and `v8::Exception::QuotaExceededError()` (in
-  `v8-exception.h`) create instances, `v8::Value::IsDOMException()` and
-  `IsQuotaExceededError()` recognize them, and `v8::DOMException` and `v8::QuotaExceededError`
-  read their name, message and amounts. Look for them in the patch, not in V8's documentation,
-  and change them by changing the patch (see `docs/v8-updates.md`).
+The global [DOMException][] is V8's, along with WebIDL's `QuotaExceededError` subclass. **These
+are not part of upstream V8.** workerd adds them, and their C++ API, with
+`patches/v8/2026-11-23-Implement-DOMException-and-QuotaExceededError.patch`:
+`v8::Exception::DOMException()` and `v8::Exception::QuotaExceededError()` (in `v8-exception.h`)
+create instances, `v8::Value::IsDOMException()` and `IsQuotaExceededError()` recognize them, and
+`v8::DOMException` and `v8::QuotaExceededError` read their name, message and amounts. Look for
+them in the patch, not in V8's documentation, and change them by changing the patch (see
+`docs/v8-updates.md`).
 
 Create a DOMException with `js.domException(name, message)` and recognize one with
-`js.tryGetDomExceptionInfo(value)`, which work with either implementation. To throw from C++:
+`js.tryGetDomExceptionInfo(value)`. To throw from C++:
 
 ```cpp
 JSG_REQUIRE(isValid, DOMInvalidStateError, "The object is in an invalid state");
@@ -2461,16 +2458,14 @@ connection between a C++ object and its JavaScript "wrapper" object.
 
 #### Internal Fields
 
-JavaScript wrapper objects have one internal marker field:
+JavaScript wrapper objects have one internal field (`Wrappable::INTERNAL_FIELD_COUNT`), which is
+never written. It is there because V8's `ValueSerializer` and JSG's serializers treat objects with
+internal fields as API objects. Storing a pointer in an internal field would cost a CppHeap
+allocation per wrapper.
 
-```cpp
-enum InternalFields : int {
-  WRAPPABLE_TAG_FIELD_INDEX = 0,  // Contains WORKERD_WRAPPABLE_TAG
-  INTERNAL_FIELD_COUNT = 1,
-};
-```
-
-Check if an object is a workerd API object: `jsg::Wrappable::isWorkerdApiObject(object)`
+Get the C++ object behind a workerd API object, or nullptr for any other object:
+`jsg::Wrappable::tryUnwrapWorkerdApiObject(isolate, object)`, which looks for a JSG tag on the
+object's CppHeap pointer.
 
 The native `Wrappable` is owned by a cppgc shim reached through V8's tagged CppHeap pointer table.
 Unwrapping validates the resource tag range, exact JavaScript wrapper identity, and native RTTI

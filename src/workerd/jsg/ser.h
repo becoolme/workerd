@@ -17,6 +17,16 @@ namespace workerd::jsg {
 // Keep in sync with jsSerializable in worker-interface.capnp.
 constexpr uint32_t SERIALIZATION_TAG_JS_SERIALIZABLE = 23;
 
+// The serialization tags that the C++ DOMException class, which V8's has replaced, wrote. Keep in
+// sync with domException and domExceptionV2 in worker-interface.capnp. Values written with them
+// may persist, so the deserializer still reads them, creating V8's DOMException.
+//
+// SERIALIZATION_TAG_DOM_EXCEPTION_V1 is written as the name, length-delimited, then an object
+// whose own `message` and `stack` are strings. SERIALIZATION_TAG_DOM_EXCEPTION_V2 is written as
+// the name, the message and the stack, all length-delimited.
+constexpr uint32_t SERIALIZATION_TAG_DOM_EXCEPTION_V1 = 7;
+constexpr uint32_t SERIALIZATION_TAG_DOM_EXCEPTION_V2 = 8;
+
 // The serialization tags of V8's DOMException and of its QuotaExceededError. Keep in sync with
 // domExceptionV3 and quotaExceededError in worker-interface.capnp.
 //
@@ -35,6 +45,9 @@ constexpr uint32_t QUOTA_EXCEEDED_ERROR_HAS_REQUESTED = 2;
 // JavaScript are serialized (see Serializer). src/per_isolate/serialization.ts uses the same names.
 constexpr kj::StringPtr JS_SERIALIZE_MODE_KEY = "workerd:serializeMode"_kj;
 constexpr kj::StringPtr JS_CLONEABLE_KEY = "workerd:cloneable"_kj;
+// The JS_SERIALIZE_MODE_KEY mark of an uncloneable instance, as serialization.ts's kUncloneable.
+// Any mark but a cloneable class's descriptor would do.
+constexpr double JS_SERIALIZE_MODE_UNCLONEABLE = 0;
 
 // The runtime's internal JavaScript modules loaded in a context (the per-isolate bootstrap's, see
 // api/per-isolate-bootstrap.h), which the deserializer looks up classes implemented in JavaScript
@@ -307,8 +320,13 @@ class Serializer final: v8::ValueSerializer::Delegate {
 
   // Writes `object`, which is not a native error other than V8's DOMException: with
   // writeDomException() if it is V8's DOMException, through its type's serializer if it is a
-  // serializable workerd API object, or else throws a DataCloneError.
+  // serializable workerd API object, with writeRustObject() if it is a Rust JSG resource, or else
+  // throws a DataCloneError.
   void writeApiObject(Lock& js, v8::Local<v8::Object> object);
+
+  // Writes `object`, the wrapper of the Rust JSG resource `wrappable`, through
+  // Wrappable::serializeForeign(), or throws a DataCloneError if its type is not serializable.
+  void writeRustObject(Lock& js, v8::Local<v8::Object> object, Wrappable& wrappable);
 
   // Writes V8's DOMException or QuotaExceededError as SERIALIZATION_TAG_DOM_EXCEPTION_V3 or
   // SERIALIZATION_TAG_QUOTA_EXCEEDED_ERROR.
@@ -483,11 +501,6 @@ class Deserializer final: v8::ValueDeserializer::Delegate {
     return deser.GetWireFormatVersion();
   }
 
-  // Options::preserveStackInErrors, for a type's `deserialize()` that reads an error.
-  inline bool getPreserveStackInErrors() const {
-    return preserveStackInErrors;
-  }
-
  private:
   // A Deserializer that reads from `deser`, which another delegate drives; see readApiObject().
   struct Borrowed {};
@@ -505,6 +518,11 @@ class Deserializer final: v8::ValueDeserializer::Delegate {
   // Reads the workerd API object that `tag` names through its type's deserializer.
   v8::Local<v8::Object> readApiObject(Lock& js, uint32_t tag);
 
+  // Reads the Rust JSG resource that `tag` names through the isolate's
+  // IsolateBase::DeserializeHook, or returns kj::none if it has none or the hook knows no type for
+  // `tag`.
+  kj::Maybe<v8::Local<v8::Object>> readRustObject(Lock& js, IsolateBase& isolateBase, uint32_t tag);
+
   // Reads an instance of a class implemented in JavaScript, which is created at once and
   // initialized by finishRead().
   v8::Local<v8::Object> readJsSerializable(Lock& js);
@@ -512,6 +530,10 @@ class Deserializer final: v8::ValueDeserializer::Delegate {
   // Reads the rest of a SERIALIZATION_TAG_DOM_EXCEPTION_V3 or a
   // SERIALIZATION_TAG_QUOTA_EXCEEDED_ERROR, as `tag` says.
   v8::Local<v8::Object> readDomException(Lock& js, uint32_t tag);
+
+  // Reads the rest of a SERIALIZATION_TAG_DOM_EXCEPTION_V1 or a
+  // SERIALIZATION_TAG_DOM_EXCEPTION_V2, as `tag` says.
+  v8::Local<v8::Object> readLegacyDomException(Lock& js, uint32_t tag);
 
   // A class implemented in JavaScript that readJsSerializable() found.
   struct JsSerializableClass {
@@ -580,11 +602,11 @@ class Deserializer final: v8::ValueDeserializer::Delegate {
 // pending, if what it runs throws.
 
 // Writes `object` as Serializer's WriteHostObject() writes an object that is neither a native
-// error, other than V8's DOMException, nor an instance of a class implemented in JavaScript, which
-// the caller writes itself (SERIALIZATION_TAG_JS_SERIALIZABLE): a DOMException, whichever
-// implementation made it, and a serializable workerd API object through its type's serializer.
+// error, other than a DOMException, nor an instance of a class implemented in JavaScript, which
+// the caller writes itself (SERIALIZATION_TAG_JS_SERIALIZABLE): a DOMException or a
+// QuotaExceededError, and a serializable workerd API object through its type's serializer.
 // `enhancedErrorSerialization` says whether the caller uses enhanced error serialization, which
-// decides whether V8's DOMException is written with its other own properties. Values written
+// decides whether a DOMException is written with its other own properties. Values written
 // within `object` go through `ser`, and so through its delegate. Throws a DataCloneError for
 // anything else.
 v8::Maybe<bool> writeApiObject(v8::Isolate* isolate,
@@ -639,7 +661,6 @@ class SerializedBufferDisposer: public kj::ArrayDisposer {
 };
 constexpr SerializedBufferDisposer SERIALIZED_BUFFER_DISPOSER;
 
-JsValue structuredClone(
-    Lock& js, const JsValue& value, kj::Maybe<kj::Array<JsValue>> maybeTransfer = kj::none);
+JsValue structuredClone(Lock& js, const JsValue& value, kj::ArrayPtr<JsValue> transfer = nullptr);
 
 }  // namespace workerd::jsg
