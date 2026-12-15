@@ -1239,7 +1239,9 @@ kj::Promise<void> worker_run_actor_on_hibernate(const CompiledWorker& worker,
     // retirement that runs the hook. Dropping it reports the event's outcome, which mustn't wait
     // for the flush.
     auto entrypoint = createEntrypoint(worker.getImpl(), kj::mv(*metadata), entrypointName.asPtr(),
-        {}, kj::addRef(actorRef), kj::mv(channels), kj::mv(tails), kj::none);
+        {}, kj::addRef(actorRef), kj::mv(channels), kj::mv(tails),
+        // OF fork: no per-invocation override; the Worker's own limits apply to the hook.
+        WorkerLimits{}, kj::none);
     co_await entrypoint->customEvent(
         kj::heap<OnHibernateCustomEvent>(Worker::Actor::HibernationReason::INACTIVE));
   }
