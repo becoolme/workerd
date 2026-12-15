@@ -13,12 +13,14 @@
 
 namespace workerd::rust::worker {
 struct ScheduledResult;
+enum class EventOutcome : ::std::uint8_t;
 }  // namespace workerd::rust::worker
 
-// The IoContext calls `ffi.rs` makes. Rust identifies an IoContext by its IoContext::Id, as a
-// uint64_t, and holds no reference to it. Each call below that takes an `id` uses the current
-// IoContext, and fails unless `id` identifies it: ids are never reused, so a stale id cannot
-// reach another request's IoContext, or one that has been destroyed.
+// The IoContext calls `ffi.rs` makes. Code running in the isolate identifies an IoContext by its
+// IoContext::Id, as a uint64_t, and holds no reference to it. Each call below that takes an `id`
+// uses the current IoContext, and fails unless `id` identifies it: ids are never reused, so a
+// stale id cannot reach another request's IoContext, or one that has been destroyed. Code that
+// holds no isolate lock holds the IoContext itself, by reference.
 namespace workerd::io_context {
 
 // IoContext::IncomingRequest, and the calls on it that Rust makes, as C++ has them.
@@ -43,10 +45,13 @@ void incoming_request_set_scheduled_event_info(
 // Tells the request's tracer, if it has one, that the event is a custom event.
 void incoming_request_set_custom_event_info(IncomingRequest& request);
 
-// Rust type, defined in ffi.rs.
-struct WaitUntilRun;
+// Tells the request's tracer, if it has one, that the event is an alarm for `scheduledTime`.
+void incoming_request_set_alarm_event_info(IncomingRequest& request, kj::Date scheduledTime);
 
-// The C++ work that a run in a waitUntil task does in IoContext::run() before it calls Rust, as a
+// Rust type, defined in ffi.rs.
+struct RunInContext;
+
+// The C++ work that a run does in IoContext::run() before it calls Rust, as a
 // C++ event's lambda finds the exported handler before it calls it. run() returns the handles that
 // the Rust function receives, in the lock's HandleScope. An exception that it throws fails the run
 // as one that C++ code run() runs throws: a JavaScript exception, left pending, is logged as
@@ -69,12 +74,62 @@ class RunPrelude {
 // uncaught, with the KJ exception it fails with, unchanged, or with the exception of its future. If
 // the function panics, the task fails with a KJ exception.
 void incoming_request_run_in_wait_until(
-    IncomingRequest& request, kj::Own<RunPrelude> prelude, ::rust::Box<WaitUntilRun> run);
+    IncomingRequest& request, kj::Own<RunPrelude> prelude, ::rust::Box<RunInContext> run);
+
+// The promise of a run that incoming_request_run() started, which Rust waits for with
+// run_promise_wait().
+struct RunPromise {
+  kj::Promise<void> promise;
+};
+
+// context.run(...) on the request's IoContext, as C++ runs an event's handler whose result it waits
+// for: runs `prelude` and the function of `run` as incoming_request_run_in_wait_until() does.
+// Returns the run's promise, which resolves once the function's future has and fails as that task
+// does. Throws what run() throws when it is called, as when the request is not current.
+kj::Own<RunPromise> incoming_request_run(
+    IncomingRequest& request, kj::Own<RunPrelude> prelude, ::rust::Box<RunInContext> run);
+
+// Waits for the run of `promise`.
+kj::Promise<void> run_promise_wait(kj::Own<RunPromise> promise);
+
+// IoContext::IncomingRequest::drain(waitUntilTasks, request): the request's waitUntil tasks keep
+// running in `waitUntilTasks` until they finish.
+void incoming_request_drain(kj::Own<IncomingRequest> request, kj::TaskSet& waitUntilTasks);
 
 // IoContext::IncomingRequest::finishScheduled(request). An exception that it throws rejects the
 // promise.
 kj::Promise<::workerd::rust::worker::ScheduledResult> incoming_request_finish_scheduled(
     kj::Own<IncomingRequest> request);
+
+// IoContext::IncomingRequest::drain(waitUntilTasks, request) into a task set of its own, then
+// waits for the waitUntil tasks it leaves, logging those that fail. Resolves to the IoContext's
+// waitUntilStatus() once they are done. An exception that drain() throws rejects the promise.
+kj::Promise<::workerd::rust::worker::EventOutcome> incoming_request_drain_and_wait(
+    kj::Own<IncomingRequest> request);
+
+// A RunPrelude that does nothing, whose span is named `spanName`: the bytes of a static
+// NUL-terminated string, with the NUL.
+kj::Own<RunPrelude> run_prelude_empty(::rust::Slice<const kj::byte> spanName);
+
+// The IoContext itself, for Rust code that holds no isolate lock. Rust's `&T` of an opaque type is
+// interior-mutable, so the shims take it by const reference and may call non-const methods.
+using ::workerd::IoContext;
+
+// IoContext::IncomingRequest::getContext().
+const IoContext& incoming_request_get_context(const IncomingRequest& request);
+
+// IoContext::waitForOutputLocks().
+kj::Promise<void> io_context_wait_for_output_locks(const IoContext& context);
+
+// What IoContext::registerPendingEvent() returns: the IoContext counts the event as pending until
+// it is destroyed.
+struct PendingEvent {
+  kj::Own<void> event;
+};
+
+// IoContext::registerPendingEvent().
+kj::Own<PendingEvent> io_context_register_pending_event(const IoContext& context);
+using EvictWebSocketMode = IoChannelFactory::EvictWebSocketMode;
 
 // The message of the error IoContext::current() throws outside a request.
 ::rust::Str io_context_no_request_message();
@@ -109,8 +164,8 @@ bool isolate_weak_ref_has_excessively_exceeded_heap_limit(const IsolateWeakRef& 
 // IoContext::makeAwaitJsResource(), or kj::none if it would be inert, as when the IoContext is not
 // traced, so that an untraced wait allocates nothing for it. The resource may outlive the
 // IoContext, and may be settled and destroyed on any thread without the isolate lock:
-// AsyncResource holds an atomically refcounted AsyncTracker, whose methods drop a call made on a
-// thread other than its own (see AsyncTracker).
+// AsyncResource holds an atomically refcounted AsyncTracker, whose methods drop a call made off
+// its event loop (see AsyncTracker).
 kj::Maybe<kj::Own<AsyncResource>> io_context_make_await_js_resource(uint64_t id);
 
 // Rust type, defined in ffi.rs.
@@ -166,8 +221,13 @@ void io_context_require_current(uint64_t id);
 int64_t io_context_now(uint64_t id);
 
 // IoContext::writeLogfwdr(), for a serialized Cap'n Proto message. In a Durable Object, the
-// write waits for the output gate, as AnalyticsEngine::writeDataPoint() does.
+// write waits for the output gate.
 void io_context_write_logfwdr(uint64_t id, uint32_t channel, ::rust::Slice<const uint8_t> message);
+
+// Like io_context_write_logfwdr(), but writes at once, also in a Durable Object whose output gate
+// is closed, as IoContext::writeLogfwdr() does.
+void io_context_write_logfwdr_without_output_gate(
+    uint64_t id, uint32_t channel, ::rust::Slice<const uint8_t> message);
 
 // Rust types, defined in ffi.rs.
 struct IoFuture;

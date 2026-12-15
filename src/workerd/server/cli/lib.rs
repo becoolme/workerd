@@ -9,30 +9,35 @@
 //! `repl` evaluates JavaScript typed at a console ([`repl`]).
 //! [`process::Process`] is the `--watch` half: the files to watch, and the reload.
 
-// Six modules allow `unsafe`: bridge.rs and repl/bridge.rs, whose `cxx::bridge` macros expand
+// Seven modules allow `unsafe`: bridge.rs and repl/bridge.rs, whose `cxx::bridge` macros expand
 // to FFI declarations; socket_fd.rs, where a descriptor number from the command line becomes an
 // owned descriptor; rseq.rs, which reads a glibc symbol and edits the environment before any
-// thread starts; repl/terminal.rs, which puts the terminal in raw mode; and repl/interrupt.rs,
-// which takes SIGINT. Everything else is safe code over std, socket2 and the bridges.
+// thread starts; dotenv.rs, which adds `--env-file` variables to it then; repl/terminal.rs,
+// which puts the terminal in raw mode; and repl/interrupt.rs, which takes SIGINT. Everything else
+// is safe code over std, socket2 and the bridges.
 
 mod args;
 mod bridge;
 mod config;
 mod deploy;
 mod deployments;
+mod dotenv;
 mod help;
 mod process;
+mod project;
 mod repl;
 #[cfg(target_os = "linux")]
 mod rseq;
 #[cfg(target_os = "linux")]
 pub use rseq::reexec_without_glibc_rseq;
 mod socket_fd;
+mod wasm;
 mod watch;
-mod wrangler;
 
 use std::fmt::Display;
 use std::io::IsTerminal;
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::OnceLock;
 
@@ -48,6 +53,7 @@ use crate::config::ClusterError;
 use crate::config::ClusterFlags;
 use crate::config::Config;
 use crate::config::Env;
+use crate::dotenv::Vars;
 use crate::process::Executable;
 use crate::process::Process;
 use crate::socket_fd::InheritedSocket;
@@ -113,17 +119,26 @@ fn run_compiled(
     let config = Config::from_words(embedded_config).unwrap_or_else(|error| {
         usage_error::<T>(format!("the config compiled into this executable: {error}"))
     });
+    let (_, env_read) = env_files::<T>(&args.serve.env_files);
     let watcher = watcher::<T>(&args.serve_or_test, executable.as_ref());
+    let mode = if args.serve.multithreaded {
+        entry::ServeMode::Multithreaded
+    } else {
+        entry::ServeMode::SingleThreaded
+    };
     let (options, inherited_sockets) = serve_options::<T>(args.serve, &args.serve_or_test);
     let process = Process::new(executable, watcher, inherited_sockets);
+    watch_env_files::<T>(&process, &env_read);
     let config = with_environment(config);
     let (config, options) =
         with_cluster::<T>(config, &args.serve_or_test, options, &process, false);
+    let config = with_telemetry(config, None, args.serve_or_test.experimental);
     entry::serve(
         args.global.verbose,
         config.into_words(),
         (&args.serve_or_test).into(),
         options,
+        mode,
         watching(process),
     )
 }
@@ -139,30 +154,14 @@ fn run_command(args: args::Main, executable: Option<Executable>) -> workerd_serv
             const_name,
             serve_or_test,
             serve,
-        } => {
-            check_serve_or_test::<T>(&serve_or_test);
-            let watcher = watcher::<T>(&serve_or_test, executable.as_ref());
-            let (options, inherited_sockets) = serve_options::<T>(serve, &serve_or_test);
-            let process = Process::new(executable, watcher, inherited_sockets);
-            let config = load_config::<T>(
-                config,
-                const_name.const_name,
-                &process,
-                &options,
-                serve_or_test.data_dir.as_deref(),
-                serve_or_test.experimental,
-            );
-            let config = with_environment(config);
-            let (config, options) =
-                with_cluster::<T>(config, &serve_or_test, options, &process, true);
-            entry::serve(
-                verbose,
-                config.into_words(),
-                (&serve_or_test).into(),
-                options,
-                watching(process),
-            )
-        }
+        } => run_serve(
+            verbose,
+            config,
+            const_name.const_name,
+            &serve_or_test,
+            serve,
+            executable,
+        ),
         args::Command::Compile {
             config,
             const_name,
@@ -192,6 +191,7 @@ fn run_command(args: args::Main, executable: Option<Executable>) -> workerd_serv
                 &options,
                 serve_or_test.data_dir.as_deref(),
                 serve_or_test.experimental,
+                &Vars::default(),
             );
             entry::test(
                 verbose,
@@ -253,20 +253,21 @@ fn run_deploy(
     };
     let process = Process::new(executable, None, Vec::new());
     let (name, deployment) = match deploy::project(project, args.binary) {
-        Ok(deploy::Project::Wrangler(path)) => {
+        Ok(deploy::Project::Worker(path)) => {
             if let Some(name) = const_name {
                 usage_error::<T>(format!(
-                    "A wrangler config has no named constants. Remove the <const-name> argument \
-                     \"{name}\"."
+                    "A build output or wrangler config has no named constants. Remove the \
+                     <const-name> argument \"{name}\"."
                 ));
             }
             if !args.import_paths.is_empty() {
                 usage_error::<T>(
-                    "--import-path applies to Cap'n Proto configs, not wrangler configs.",
+                    "--import-path applies to Cap'n Proto configs, not to build outputs or \
+                     wrangler configs.",
                 );
             }
             let path = path.to_string_lossy();
-            match wrangler::load_deployment(&path, args.name.as_deref(), &process) {
+            match project::load_deployment(&path, args.name.as_deref(), &process) {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     let error = format!("{path}: {error}");
@@ -292,6 +293,7 @@ fn run_deploy(
                 &RunOptions::default(),
                 None,
                 true,
+                &Vars::default(),
             );
             (name, config)
         }
@@ -338,13 +340,66 @@ fn run_compile(
     let process = Process::new(executable, None, Vec::new());
     // The binary checks `--experimental` when it runs (the server, for bundled modules).
     let options = RunOptions::default();
-    let config = load_config::<T>(config, const_name, &process, &options, None, true);
+    let config = load_config::<T>(
+        config,
+        const_name,
+        &process,
+        &options,
+        None,
+        true,
+        &Vars::default(),
+    );
     let written = if config_only {
         config.write_to_stdout()
     } else {
         process.write_compiled_binary(&config.into_words())
     };
     written.unwrap_or_else(|error| usage_error::<T>(format!("writing to stdout: {error}")));
+}
+
+/// `workerd serve`: serves the config.
+fn run_serve(
+    verbose: bool,
+    config: args::ConfigFileArgs,
+    const_name: Option<String>,
+    serve_or_test: &args::ServeOrTestArgs,
+    serve: args::ServeArgs,
+    executable: Option<Executable>,
+) -> workerd_server::Result<i32> {
+    type T = args::Main;
+
+    check_serve_or_test::<T>(serve_or_test);
+    let (env, env_read) = env_files::<T>(&serve.env_files);
+    let watcher = watcher::<T>(serve_or_test, executable.as_ref());
+    let mode = if serve.multithreaded {
+        entry::ServeMode::Multithreaded
+    } else {
+        entry::ServeMode::SingleThreaded
+    };
+    let (options, inherited_sockets) = serve_options::<T>(serve, serve_or_test);
+    let process = Process::new(executable, watcher, inherited_sockets);
+    watch_env_files::<T>(&process, &env_read);
+    let state = state_dir(&config, serve_or_test.data_dir.as_deref());
+    let config = load_config::<T>(
+        config,
+        const_name,
+        &process,
+        &options,
+        serve_or_test.data_dir.as_deref(),
+        serve_or_test.experimental,
+        &env,
+    );
+    let config = with_environment(config);
+    let (config, options) = with_cluster::<T>(config, serve_or_test, options, &process, true);
+    let config = with_telemetry(config, state.as_deref(), serve_or_test.experimental);
+    entry::serve(
+        verbose,
+        config.into_words(),
+        serve_or_test.into(),
+        options,
+        mode,
+        watching(process),
+    )
 }
 
 /// `workerd test`: the tests of the config.
@@ -372,6 +427,7 @@ fn run_test(
         &options,
         serve_or_test.data_dir.as_deref(),
         serve_or_test.experimental,
+        &Vars::default(),
     );
     entry::test(
         verbose,
@@ -406,6 +462,7 @@ fn run_bench(
         &options,
         serve_or_test.data_dir.as_deref(),
         serve_or_test.experimental,
+        &Vars::default(),
     );
     entry::bench(
         verbose,
@@ -420,7 +477,7 @@ fn run_bench(
 
 /// Parses this process's arguments with `command`, exiting on `--help`, `--version`, and usage
 /// errors like `kj::MainBuilder` did: usage errors exit with status 1, and `--version` prints
-/// "workerd <version>" from every subcommand.
+/// "workerd <version>" and "v8 <version>" from every subcommand.
 fn parse<T: FromArgMatches>(command: clap::Command) -> T {
     let version = release_version();
     let result = command
@@ -432,6 +489,9 @@ fn parse<T: FromArgMatches>(command: clap::Command) -> T {
         Ok(args) => args,
         Err(error) if error.kind() == ErrorKind::DisplayVersion => {
             println!("workerd {version}");
+            if let Ok(build) = workerd_server::bridge::ffi::build_info() {
+                println!("v8 {}", build.v8_version);
+            }
             std::process::exit(0);
         }
         Err(error) => exit_with(&error),
@@ -450,16 +510,16 @@ fn usage_error<T: CommandFactory>(message: impl Display) -> ! {
 }
 
 /// The release version, for `--version`; clap holds it for the process's life.
-fn release_version() -> &'static str {
+pub(crate) fn release_version() -> &'static str {
     static VERSION: OnceLock<String> = OnceLock::new();
     VERSION.get_or_init(|| String::from_utf8_lossy(ffi::release_version()).into_owned())
 }
 
 /// The config to run: a schema file compiled now (the compiler registers every file it reads with
-/// the process's watcher before reading it), a wrangler config translated now for a run with
-/// `options`, or an encoded message read from a file or stdin. Exits with a usage error on a
-/// problem with the file itself. Parse errors in a schema file are printed; without `--watch` they
-/// end the process, with it the process waits for the files to change and reloads.
+/// the process's watcher before reading it), a build output or wrangler config translated now for
+/// a run with `options`, or an encoded message read from a file or stdin. Exits with a usage error
+/// on a problem with the file itself. Parse errors in a schema file are printed; without `--watch`
+/// they end the process, with it the process waits for the files to change and reloads.
 fn load_config<T: CommandFactory>(
     config: args::ConfigFileArgs,
     const_name: Option<String>,
@@ -467,18 +527,18 @@ fn load_config<T: CommandFactory>(
     options: &RunOptions,
     data_dir: Option<&str>,
     experimental: bool,
+    env: &Vars,
 ) -> Config {
     let args::ConfigFileArgs {
         import_paths,
         binary,
         config_file,
     } = config;
-    let wrangler_path =
-        std::path::Path::new(&config_file).is_dir() || wrangler::is_wrangler_config(&config_file);
-    if data_dir.is_some() && (binary || !wrangler_path) {
+    if data_dir.is_some() && (binary || !project::is_project_config(&config_file)) {
         usage_error::<T>(
-            "--data-dir: only a wrangler config keeps its state there. A Cap'n Proto config names \
-             its disk services' directories, or takes them from --directory-path.",
+            "--data-dir: only a build output or wrangler config keeps its state there. A Cap'n \
+             Proto config names its disk services' directories, or takes them from \
+             --directory-path.",
         );
     }
     for dir in &import_paths {
@@ -504,14 +564,16 @@ fn load_config<T: CommandFactory>(
         usage_error::<T>("-: Reading config from stdin is only allowed with --binary.");
     }
     if let Some(path) =
-        wrangler::named_config(&config_file).unwrap_or_else(|error| usage_error::<T>(error))
+        project::named_config(&config_file).unwrap_or_else(|error| usage_error::<T>(error))
     {
         if let Some(name) = const_name {
-            usage_error::<T>(format!("{name}: A wrangler config has no named constants."));
+            usage_error::<T>(format!(
+                "{name}: A build output or wrangler config has no named constants."
+            ));
         }
         let path = path.to_string_lossy();
         let data_dir = data_dir.map(std::path::Path::new);
-        return wrangler::load(&path, process, options, data_dir, experimental)
+        return project::load(&path, process, options, data_dir, experimental, env)
             .unwrap_or_else(|error| config_errors(&[format!("{path}: {error}")], process));
     }
 
@@ -537,6 +599,28 @@ fn load_config<T: CommandFactory>(
 fn with_environment(config: Config) -> Config {
     config
         .with_shutdown_delay_environment(|name: &str| std::env::var_os(name))
+        .unwrap_or_else(|error| {
+            eprintln!("{error}");
+            std::process::exit(1);
+        })
+}
+
+/// The state directory of `config` if it names a build output or wrangler config; errors are left
+/// to [`load_config`].
+fn state_dir(config: &args::ConfigFileArgs, data_dir: Option<&str>) -> Option<PathBuf> {
+    let path = project::named_config(&config.config_file).ok().flatten()?;
+    let file = std::path::absolute(path).ok()?;
+    let data_dir = data_dir.map(Path::new);
+    project::state_dir(&file, data_dir).ok()
+}
+
+/// Points `config`'s tracing at the collector the environment names
+/// ([`Config::with_telemetry_environment`]), once [`with_cluster`] has settled whether it is in a
+/// cluster. `state` is a project's state directory. An unusable variable ends the
+/// process, as in [`with_environment`].
+fn with_telemetry(config: Config, state: Option<&Path>, experimental: bool) -> Config {
+    config
+        .with_telemetry_environment(&cluster_var, state, experimental)
         .unwrap_or_else(|error| {
             eprintln!("{error}");
             std::process::exit(1);
@@ -629,6 +713,26 @@ fn config_errors(errors: &[impl Display], process: &Process) -> ! {
         std::process::exit(1);
     }
     process.reload()
+}
+
+/// The `--env-file` files `paths`, added to this process's environment: their variables for a
+/// wrangler config's bindings, and the files read. Exits with a usage error on a file it cannot
+/// read. Call it before any thread starts.
+fn env_files<T: CommandFactory>(paths: &[String]) -> (Vars, Vec<PathBuf>) {
+    let (parsed, read) = dotenv::read(paths).unwrap_or_else(|error| usage_error::<T>(error));
+    dotenv::load_into_process(&parsed);
+    (dotenv::expand(&parsed, Vars::default()), read)
+}
+
+/// Watches the `--env-file` files `read` under `--watch`.
+fn watch_env_files<T: CommandFactory>(process: &Process, read: &[PathBuf]) {
+    for path in read {
+        process
+            .watch_file(path.as_os_str().as_encoded_bytes())
+            .unwrap_or_else(|e| {
+                usage_error::<T>(format!("{}: {}", path.display(), e.description()))
+            });
+    }
 }
 
 /// Starts watching for `--watch`, exiting with a usage error where it cannot work.

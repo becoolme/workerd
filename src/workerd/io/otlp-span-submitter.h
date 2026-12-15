@@ -10,15 +10,12 @@
 // BaseTracer::setStartInvocationSpanFunc()). OtlpSpanSubmitter is the SpanSubmitter that turns
 // those spans into encoded ExportTraceServiceRequests, and the logs into
 // ExportLogsServiceRequests; how they map onto OTLP and how they are batched is decided in Rust
-// (src/rust/otlp). An OtlpSpanExporter says where the requests go, and postOtlpTraces() is the
-// POST an exporter makes for spans.
+// (src/rust/otlp). An OtlpSpanExporter says where the requests go.
 
 #include <workerd/io/script-version.capnp.h>
 #include <workerd/io/tracer.h>
 #include <workerd/rust/otlp/bridge.rs.h>
 #include <workerd/util/strong-bool.h>
-
-#include <kj/compat/http.h>
 
 namespace workerd {
 
@@ -57,13 +54,6 @@ class OtlpSpanExporter {
   }
 };
 
-// POSTs one request to `url`, a collector's `/v1/traces`, as `application/x-protobuf` along with
-// `headers`. Throws unless the collector answers 2xx. `client` and `url` must outlive the promise.
-kj::Promise<void> postOtlpTraces(kj::HttpClient& client,
-    kj::StringPtr url,
-    kj::HttpHeaders headers,
-    kj::Array<const kj::byte> request);
-
 // What exported spans belong to: `service.name`, followed in the OTLP resource by the rest under
 // the names the streaming tail worker's OTel conversion gives them. The entrypoint and Durable
 // Object id are also set on every span.
@@ -78,6 +68,8 @@ struct OtlpServiceInfo {
   kj::Maybe<const tracing::TracePreview&> preview;
   kj::Maybe<kj::StringPtr> colo;
   kj::Maybe<kj::StringPtr> region;
+  // `service.instance.id`: in a workerd cluster, the node's id.
+  kj::Maybe<kj::StringPtr> instanceId;
 };
 
 // The OTLP resource attributes that follow `service.name`, and the tags set on every span.
@@ -92,13 +84,14 @@ kj::Array<Span::Tag> makeOtlpIdentityTags(const OtlpServiceInfo& service);
 // may wait for a garbage collection. It holds no tracer or request state, so stale SpanParents
 // held in async context storage are safe.
 //
-// At close each span gets URL attributes derived from `url.full`, the default tags, and
-// `cloudflare.invocation.sequence.number`, counted in open order so the root is 1. `fetch` spans
-// to a binding's internal host are not exported. Spans still open when the submitter is destroyed
-// are closed then and flagged with `cloudflare.warning.type` of `span_not_ended`.
+// A span carries the links added while it was open. At close it gets URL attributes derived from
+// `url.full`, the default tags, and `cloudflare.invocation.sequence.number`, counted in open order
+// so the root is 1. `fetch` spans to a binding's internal host are not exported. Spans still open
+// when the submitter is destroyed are closed then and flagged with `cloudflare.warning.type` of
+// `span_not_ended`.
 //
 // With ExportLogs::YES it also takes the invocation's logs and exceptions as log records carrying
-// the same resource and default tags. They are batched like spans, go out when the root span
+// the same resource and default tags, and the log tags. They are batched like spans, go out when the root span
 // closes, and one at a time after that. With ExportInvocationLog::YES as well, the root span's
 // close adds a `cloudflare.invocation` record made from the root (see LogBuffer::add_invocation()
 // in src/rust/otlp/logs.rs), the counterpart of the streaming tail's invocation log.
@@ -114,6 +107,9 @@ class OtlpSpanSubmitter final: public SpanSubmitter, public InvocationLogSubmitt
     kj::ArrayPtr<const Span::Tag> resource = nullptr;
     // Applied to every span at close without overriding the span's own tags.
     kj::ArrayPtr<const Span::Tag> defaultTags = nullptr;
+    // Applied to every log record, the invocation record included, as the default tags are, after
+    // them. For what describes the logs but not the spans, such as the rate they were sampled at.
+    kj::ArrayPtr<const Span::Tag> logTags = nullptr;
     RedactQueryString redactQueryString = RedactQueryString::NO;
     // In predictable mode span ids count up from 1 with this as their top byte, so that tests can
     // tell apart the spans of submitters that share a trace.
@@ -148,6 +144,8 @@ class OtlpSpanSubmitter final: public SpanSubmitter, public InvocationLogSubmitt
   void submitSpanClose(
       tracing::SpanId spanId, kj::Date startTime, kj::Date endTime, Span::TagMap&& tags) override;
   void submitSpanUpdate(tracing::SpanId spanId, tracing::SpanUpdate&& update) override;
+  // Links accumulate on the span, in order and duplicates included, until it closes.
+  void submitSpanLinks(tracing::SpanId spanId, tracing::SpanLinks links) override;
   void submitSpanException(tracing::SpanId spanId,
       kj::Date timestamp,
       kj::Maybe<tracing::Exception::Code> code,

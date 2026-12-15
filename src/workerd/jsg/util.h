@@ -14,6 +14,7 @@
 #include <v8-local-handle.h>
 #include <v8-primitive.h>
 #include <v8-promise.h>
+#include <v8-version.h>
 
 #include <kj/debug.h>
 #include <kj/exception.h>
@@ -85,6 +86,10 @@ class JsExceptionThrown: public std::exception {
 };
 
 bool getCaptureThrowsAsRejections(v8::Isolate* isolate);
+// jsg::Lock::isEvalAllowed() and setAllowEval(), for the Rust JSG shims, which have the isolate
+// but not its jsg::Lock.
+bool isEvalAllowed(v8::Isolate* isolate);
+void setAllowEval(v8::Isolate* isolate, bool allow);
 bool getShouldSetToStringTag(v8::Isolate* isolate);
 bool getShouldSetImmutablePrototype(v8::Isolate* isolate);
 bool getSpecCompliantPropertyAttributes(v8::Isolate* isolate);
@@ -369,14 +374,6 @@ inline v8::Local<v8::String> v8Str(v8::Isolate* isolate,
   return v8Str(isolate, str.asArray(), newType);
 }
 
-// Make a JavaScript String in v8's Heap with the kj::ArrayPtr interpreted as Latin1.
-inline v8::Local<v8::String> v8StrFromLatin1(v8::Isolate* isolate,
-    kj::ArrayPtr<const kj::byte> ptr,
-    v8::NewStringType newType = v8::NewStringType::kNormal) {
-  KJ_REQUIRE(ptr.size() <= v8::String::kMaxLength, "String is too long for a V8 string");
-  return check(v8::String::NewFromOneByte(isolate, ptr.begin(), newType, ptr.size()));
-}
-
 inline v8::Local<v8::String> v8StrIntern(v8::Isolate* isolate, kj::StringPtr str) {
   return v8Str(isolate, str, v8::NewStringType::kInternalized);
 }
@@ -550,6 +547,20 @@ template <typename Ret, typename Func>
 Ret liftKj(v8::Isolate* isolate, Func&& func) {
   return LiftKj_<decltype(func())>::template apply<v8::Isolate*, Func, Ret>(
       isolate, kj::fwd<Func>(func));
+}
+
+// Returns the data that a function or property callback was created with, given its
+// `v8::FunctionCallbackInfo` or `v8::PropertyCallbackInfo`. V8 16.0.61 and later return it from
+// `Data()` and deprecate `DataV2()`; before that, `Data()` returns it as a `v8::Value` and is
+// itself deprecated.
+template <typename Info>
+inline v8::Local<v8::Data> callbackData(const Info& info) {
+#if V8_MAJOR_VERSION > 16 ||                                                                       \
+    (V8_MAJOR_VERSION == 16 && (V8_MINOR_VERSION > 0 || V8_BUILD_NUMBER >= 61))
+  return info.Data();
+#else
+  return info.DataV2();
+#endif
 }
 
 namespace _ {

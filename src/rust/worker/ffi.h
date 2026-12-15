@@ -14,21 +14,21 @@
 
 namespace workerd::rust::worker {
 
-using HttpMethod = kj::HttpMethod::Known;
-using HttpHeaders = kj::HttpHeaders;
+using kj::HttpHeaders;
 using HttpServiceResponse = kj::HttpService::Response;
-using AsyncInputStream = kj::AsyncInputStream;
-using AsyncIoStream = kj::AsyncIoStream;
+using kj::AsyncInputStream;
+using kj::AsyncIoStream;
 using ConnectResponse = kj::HttpService::ConnectResponse;
 
 using CustomEvent = workerd::WorkerInterface::CustomEvent;
-using WorkerInterface = workerd::WorkerInterface;
+using workerd::WorkerInterface;
 using WorkerPromise = kj::Promise<kj::Own<WorkerInterface>>;
 
 // Shared result structs, defined in the generated bridge header (which includes this file). Forward
 // declared here so the out-of-line shim declarations below can name them.
 struct ScheduledResult;
 struct AlarmResult;
+struct AlarmOutcome;
 struct CustomEventResult;
 struct Wrapper;
 
@@ -39,13 +39,14 @@ kj::Own<WorkerInterface> wrapper_into_kj(::rust::Box<Wrapper> wrapper);
 // ffi.c++, since those structs are only complete in the generated bridge header.
 
 inline kj::Promise<void> worker_request(WorkerInterface& worker,
-    HttpMethod method,
+    kj::rust::HttpMethod method,
     ::rust::Slice<const kj::byte> url,
     const HttpHeaders& headers,
     AsyncInputStream& requestBody,
     HttpServiceResponse& response) {
-  auto urlStr = kj::str(kj::from<kj_rs::Rust>(url).asChars());
-  co_await worker.request(kj::HttpMethod(method), urlStr, headers, requestBody, response);
+  auto kjMethod = kj::rust::httpMethodFromRust(method);
+  auto urlStr = kj::str(url.as<kj_rs::Kj>().asChars());
+  co_await worker.request(kjMethod, urlStr, headers, requestBody, response);
 }
 
 inline kj::Promise<void> worker_connect(WorkerInterface& worker,
@@ -54,7 +55,7 @@ inline kj::Promise<void> worker_connect(WorkerInterface& worker,
     AsyncIoStream& connection,
     ConnectResponse& response,
     kj::rust::HttpConnectSettings settings) {
-  auto hostStr = kj::str(kj::from<kj_rs::Rust>(host).asChars());
+  auto hostStr = kj::str(host.as<kj_rs::Kj>().asChars());
   co_await worker.connect(hostStr, headers, connection, response,
       {
         .useTls = settings.use_tls,
@@ -64,7 +65,7 @@ inline kj::Promise<void> worker_connect(WorkerInterface& worker,
 
 inline kj::Promise<void> worker_prewarm(
     WorkerInterface& worker, ::rust::Slice<const kj::byte> url) {
-  auto urlStr = kj::str(kj::from<kj_rs::Rust>(url).asChars());
+  auto urlStr = kj::str(url.as<kj_rs::Kj>().asChars());
   co_await worker.prewarm(urlStr);
 }
 
@@ -80,6 +81,30 @@ inline kj::Promise<kj::Maybe<int64_t>> worker_abandon_alarm(
 
 inline kj::Promise<kj::Own<WorkerInterface>> worker_promise_await(kj::Own<WorkerPromise> promise) {
   return kj::mv(*promise);
+}
+
+using AlarmFulfiller = workerd::WorkerInterface::AlarmFulfiller;
+using ScheduleAlarmResult = workerd::WorkerInterface::ScheduleAlarmResult;
+
+void alarm_fulfiller_fulfill(AlarmFulfiller& fulfiller, AlarmOutcome outcome);
+
+inline void alarm_fulfiller_reject(AlarmFulfiller& fulfiller, kj::Exception exception) {
+  fulfiller.reject(exception);
+}
+
+inline void alarm_fulfiller_cancel(AlarmFulfiller& fulfiller) {
+  fulfiller.cancel();
+}
+
+inline bool schedule_alarm_result_is_outcome(const ScheduleAlarmResult& result) {
+  return result.is<WorkerInterface::AlarmOutcome>();
+}
+
+AlarmOutcome schedule_alarm_result_outcome(const ScheduleAlarmResult& result);
+
+inline kj::Own<AlarmFulfiller> schedule_alarm_result_into_fulfiller(
+    kj::Own<ScheduleAlarmResult> result) {
+  return kj::heap(kj::mv(result->get<AlarmFulfiller>()));
 }
 
 kj::Promise<ScheduledResult> worker_run_scheduled(

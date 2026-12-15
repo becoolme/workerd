@@ -24,7 +24,7 @@ macro_rules! run_options {
   -w, --watch                        Reload when files change
       --experimental                 Allow experimental features
       --verbose                      Log to stderr
-      --data-dir <dir>               Keep state in dir, not in .wrangler/state
+      --data-dir <dir>               Keep state in dir, not in .cloudflare/state
   -d, --directory-path <name>=<dir>  Point disk service name at dir
   -e, --external-addr <name>=<addr>  Point external service name at addr
   -h, --help                         Print this help
@@ -36,6 +36,8 @@ macro_rules! socket_options {
     () => {
         "  -s, --socket-addr <name>=<addr>    Serve on addr, as in -s http=*:8080
   -S, --socket-fd <name>=<fd>        Serve on an inherited fd (systemd)
+      --env-file <path>              Read variables from a .env file
+      --multithreaded                Serve across a fixed pool of worker threads
 "
     };
 }
@@ -46,9 +48,17 @@ macro_rules! cluster_options {
 Cluster (experimental):
       --cluster-addr <addr>          Cluster address, joining if config has none
       --cluster-advertise <addr>     Address peers reach this instance at
-  s3:// buckets read AWS_ENDPOINT_URL, AWS_REGION, AWS_ACCESS_KEY_ID,
-  AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN and AWS_CREDENTIALS_FILE;
-  gs:// buckets read GOOGLE_APPLICATION_CREDENTIALS.
+  s3:// buckets read AWS_ENDPOINT_URL_S3, then AWS_ENDPOINT_URL, and
+  AWS_REGION. Credentials come from AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
+  AWS_SESSION_TOKEN and AWS_CREDENTIALS_FILE, or the credentials endpoint of
+  EKS Pod Identity or ECS. Requests to a configured endpoint default to path
+  style. AWS_VIRTUAL_HOSTED_STYLE_REQUEST=true selects virtual-hosted style
+  (<bucket>.<host>), as some S3-compatible stores require; false always
+  selects path style;
+  gs:// buckets read GOOGLE_APPLICATION_CREDENTIALS;
+  az:// buckets read AZURE_STORAGE_ACCOUNT, AZURE_STORAGE_KEY and
+  AZURE_STORAGE_SERVICE_ENDPOINT, else AKS Workload Identity's
+  AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_FEDERATED_TOKEN_FILE.
   WORKERD_CLUSTER_KEY, or the file that WORKERD_CLUSTER_KEY_FILE names,
   overrides the config's cluster key, WORKERD_CLUSTER_BUCKET its bucket.
   On SIGTERM, after any shutdown delay, an instance hands its objects to
@@ -70,7 +80,8 @@ Stopping:
   for a while; a second SIGTERM drains at once. The supervisor's grace
   period must cover the delay and the drain, in a cluster the delay
   plus stopTimeoutMs. A cluster instance's GET /ready answers 503 from
-  the first SIGTERM on.
+  the first SIGTERM on. SIGTERM also closes DevTools sessions, which
+  resumes a Worker paused in the debugger.
 "
     };
 }
@@ -139,15 +150,21 @@ macro_rules! wrangler_options {
     () => {
         "\
 Wrangler configs:
-  <config> may be a wrangler.json, a wrangler.jsonc, or a directory with
-  one. main is bundled with esbuild (WORKERD_ESBUILD, node_modules or
-  PATH) unless no_bundle is set; with assets, main may be omitted to
-  serve files only. State lives in .wrangler/state/workerd/ or --data-dir.
+  <config> may be a wrangler.json, a wrangler.jsonc, or a project
+  directory, whose build output (.cloudflare/output, from cf build or
+  vite build) comes before its wrangler.json. Restart workerd after cf
+  build; --watch does not follow a rebuild yet. main is bundled with
+  esbuild (WORKERD_ESBUILD, node_modules or PATH) unless no_bundle is
+  set; with assets, main may be omitted to serve files only. State lives
+  in .cloudflare/state/workerd/v1/ or --data-dir. --env-file variables,
+  except WORKERD_*, are also string bindings, over vars, so the Worker
+  can read every other variable of the files.
   With --experimental:
-  - kv_namespaces and d1_databases each run in one Durable Object;
-    kv_namespaces and queues cannot join a cluster yet.
+  - kv_namespaces and d1_databases each run in one Durable Object. In a
+    cluster, a KV read can be up to its cacheTtl (60 s) stale.
   - r2_buckets store each object in the store; give a cluster's bucket a
-    lifecycle rule that aborts incomplete multipart uploads.
+    lifecycle rule that aborts incomplete multipart uploads (on Azure,
+    one that deletes old upload records under <prefix>/uploads/).
   - caches store entries on disk; without --experimental they throw.
   - secrets_store_secrets read WORKERD_SECRET_<NAME> at startup (upper-
     cased, non-alphanumerics as _, e.g. api-key -> WORKERD_SECRET_API_KEY)
@@ -212,14 +229,15 @@ Cluster (experimental):
 
 Config:
   A wrangler.json or wrangler.jsonc, as for wrangler dev, or a project
-  directory, which uses its wrangler.json, else wrangler.jsonc. Fields:
+  directory, which uses its .cloudflare/output/v1/workers/default, else
+  wrangler.json, else wrangler.jsonc. Fields:
     $schema, name, main, compatibility_date, compatibility_flags, vars,
     durable_objects, exports, migrations, no_bundle
     with --experimental: kv_namespaces, r2_buckets, triggers, queues,
     workflows, d1_databases, secrets_store_secrets, ratelimits, assets
   Other fields are errors. Under --experimental, caches also work on
   disk. esbuild (WORKERD_ESBUILD, node_modules or PATH) bundles main
-  unless no_bundle is set. State: .wrangler/state/workerd/, or
+  unless no_bundle is set. State: .cloudflare/state/workerd/v1/, or
   --data-dir. A .capnp config also works. Details: workerd serve -h.
 
 Options:
@@ -229,7 +247,7 @@ Options:
       --experimental                 Allow experimental features
       --verbose                      Log to stderr
   -h, --help                         Print this help
-  -V, --version                      Print the newest supported compat date
+  -V, --version                      Print the compat date and V8 version
 
 workerd is not a hardened sandbox; run untrusted code in a VM.
 
@@ -393,14 +411,15 @@ each instance's disk service `do-storage`, keyed by deployment name and
 class, so deploying under another name starts with empty objects.
 
 Options:
-      --bucket <url>                 s3:// or gs://bucket[/prefix]
+      --bucket <url>                 s3://, gs:// or az://bucket[/prefix]
       --name <name>                  Deployment name; default: the config's
-      --endpoint <url>               s3:// endpoint; default AWS_ENDPOINT_URL
+      --endpoint <url>               s3:// endpoint; same defaults as serve
       --region <region>              s3:// region; AWS_REGION, or us-east-1
       --experimental                 Required
       --verbose                      Log to stderr
   -h, --help                         Print this help
-  Credentials are read as for serve.
+  Credentials and bucket environment variables are read as for serve
+  (including AWS_VIRTUAL_HOSTED_STYLE_REQUEST).
 
 Cap'n Proto configs:
   [project] can be a .capnp config that holds only services, with --name;
@@ -468,7 +487,7 @@ Options:
 ",
     socket_options!(),
     run_options!(),
-    "  -V, --version                      Print the newest supported compat date\n\n",
+    "  -V, --version                      Print the compat date and V8 version\n\n",
     cluster_options!(),
     "\n",
     tool_options!(),

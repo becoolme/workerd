@@ -115,14 +115,14 @@ class TransferredSocketStream final: public kj::AsyncIoStream {
 // failure so that node:net can report it the way Node.js does.
 class ErrnoRecordingStream final: public kj::AsyncIoStream {
  public:
-  ErrnoRecordingStream(kj::Rc<kj::AsyncIoStream> inner, kj::Rc<SocketStreamErrnos> errnos)
+  ErrnoRecordingStream(kj::Rc<kj::AsyncIoStream> inner, kj::Arc<SocketStreamErrnos> errnos)
       : inner(kj::mv(inner)),
         errnos(kj::mv(errnos)) {}
 
   kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
     return inner->tryRead(buffer, minBytes, maxBytes)
         .catch_([errnos = errnos.addRef()](kj::Exception&& e) mutable -> kj::Promise<size_t> {
-      record(errnos->read, e);
+      record(*errnos, &SocketStreamErrnos::Names::read, e);
       return kj::mv(e);
     });
   }
@@ -131,7 +131,7 @@ class ErrnoRecordingStream final: public kj::AsyncIoStream {
       return inner->tryReadSync(buffer, minBytes);
     } catch (...) {
       auto e = kj::getCaughtExceptionAsKj();
-      record(errnos->read, e);
+      record(*errnos, &SocketStreamErrnos::Names::read, e);
       kj::throwFatalException(kj::mv(e));
     }
   }
@@ -153,7 +153,7 @@ class ErrnoRecordingStream final: public kj::AsyncIoStream {
       return inner->tryWriteSync(buffer);
     } catch (...) {
       auto e = kj::getCaughtExceptionAsKj();
-      record(errnos->write, e);
+      record(*errnos, &SocketStreamErrnos::Names::write, e);
       kj::throwFatalException(kj::mv(e));
     }
   }
@@ -162,7 +162,7 @@ class ErrnoRecordingStream final: public kj::AsyncIoStream {
       return inner->tryWriteSync(pieces);
     } catch (...) {
       auto e = kj::getCaughtExceptionAsKj();
-      record(errnos->write, e);
+      record(*errnos, &SocketStreamErrnos::Names::write, e);
       kj::throwFatalException(kj::mv(e));
     }
   }
@@ -204,18 +204,22 @@ class ErrnoRecordingStream final: public kj::AsyncIoStream {
 
  private:
   kj::Rc<kj::AsyncIoStream> inner;
-  kj::Rc<SocketStreamErrnos> errnos;
+  kj::Arc<SocketStreamErrnos> errnos;
 
-  static void record(kj::Maybe<kj::StringPtr>& slot, const kj::Exception& e) {
-    if (slot == kj::none) {
-      slot = connectErrnoName(e);
+  static void record(const SocketStreamErrnos& errnos,
+      kj::Maybe<kj::StringPtr> SocketStreamErrnos::Names::*slot,
+      const kj::Exception& e) {
+    auto names = errnos.names.lockExclusive();
+    auto& name = (*names).*slot;
+    if (name == kj::none) {
+      name = connectErrnoName(e);
     }
   }
 
   kj::Promise<void> recordWrite(kj::Promise<void> promise) {
     return promise.catch_(
         [errnos = errnos.addRef()](kj::Exception&& e) mutable -> kj::Promise<void> {
-      record(errnos->write, e);
+      record(*errnos, &SocketStreamErrnos::Names::write, e);
       return kj::mv(e);
     });
   }
@@ -381,7 +385,8 @@ kj::Maybe<kj::String> tryGetMappedIpv4(kj::ArrayPtr<const char> host) {
 // the peer disconnects, or rejects on error.
 kj::Promise<void> handleDisconnected(
     kj::AsyncIoStream& connection, kj::Own<kj::PromiseFulfiller<bool>> fulfiller) {
-  // If this coroutine is canceled before it settles the fulfiller -- i.e. the Socket was GC'd before
+  // If this coroutine is canceled before it settles the fulfiller -- i.e. the Socket was GC'd or
+  // closed, or the watcher was canceled by cancelDisconnectWatcher(), before
   // whenWriteDisconnected() resolved -- fulfill with true so wireClosedToDisconnect() knows not to
   // resolve `closed`. On the normal paths below the fulfiller is already settled by the time this
   // runs, so `isWaiting()` is false and it becomes a no-op.
@@ -401,9 +406,9 @@ kj::Promise<void> handleDisconnected(
 
 struct DisconnectWatcher {
   // Resolves false when the connection reports write-disconnect, or true if the watch task is
-  // canceled (i.e. the Socket is GC'd) before that happens. Feed this to
-  // Socket::wireClosedToDisconnect() to resolve the `closed` promise. Awaiting it requires a
-  // JS-executing context.
+  // canceled first: the Socket was GC'd or closed, or the watcher was canceled by
+  // cancelDisconnectWatcher(). Feed this to Socket::wireClosedToDisconnect() to resolve the
+  // `closed` promise. Awaiting it requires a JS-executing context.
   kj::Promise<bool> disconnected;
   // The kj task that watches for disconnect. It must be stored in the Socket so that it is canceled
   // before the connection stream is destroyed, as required by KJ.
@@ -429,7 +434,7 @@ DisconnectWatcher watchForDisconnect(kj::AsyncIoStream& connection) {
 }
 
 // Builds a value-mode ReadableStream whose pull() performs exactly one DatagramChannel::receive()
-// call and enqueues exactly what came back as one Datagram chunk. Uses
+// call and enqueues exactly what came back as one Uint8Array chunk. Uses
 // JsReadableStream::fromPull() rather than create(), since create() requires a byte-oriented
 // ReadableStreamSource.
 JsReadableStream newDatagramReadableStream(jsg::Lock& js, IoOwn<DatagramChannel> channel) {
@@ -440,9 +445,8 @@ JsReadableStream newDatagramReadableStream(jsg::Lock& js, IoOwn<DatagramChannel>
     return ioContext.awaitIo(js, channel->receive(),
         [](jsg::Lock& js, kj::Maybe<kj::Array<kj::byte>> datagram) -> kj::Maybe<jsg::Value> {
       KJ_IF_SOME(bytes, datagram) {
-        auto& handler = KJ_ASSERT_NONNULL(js.tryGetTypeHandler<jsg::Ref<Datagram>>());
         auto data = jsg::JsUint8Array::create(js, bytes.asPtr());
-        return js.v8Ref<v8::Value>(handler.wrap(js, js.alloc<Datagram>(js, data)));
+        return js.v8Ref<v8::Value>(v8::Local<v8::Value>(data));
       }
       return kj::none;
     });
@@ -451,16 +455,15 @@ JsReadableStream newDatagramReadableStream(jsg::Lock& js, IoOwn<DatagramChannel>
 
 // Builds a value-mode WritableStream whose write() sends exactly one outbound datagram per call.
 // Unlike a byte-stream sink, chunks are never merged or split: each write() call becomes exactly
-// one DatagramChannel::send() call. Only Datagram instances are accepted -- writing a raw
-// Uint8Array or any other value is a TypeError, since UDP's chunk boundaries are packet
-// boundaries, unlike a byte stream's.
+// one DatagramChannel::send() call (including 0-byte buffers, which send an empty datagram).
+// Only BufferSource (ArrayBuffer or ArrayBufferView) chunks are accepted; other values fail
+// with a TypeError.
 JsWritableStream newDatagramWritableStream(jsg::Lock& js, IoOwn<DatagramChannel> channel) {
   return JsWritableStream::fromWrite(js,
       [channel = kj::mv(channel)](jsg::Lock& js, jsg::JsValue chunk) mutable -> jsg::Promise<void> {
-    auto& handler = KJ_ASSERT_NONNULL(js.tryGetTypeHandler<jsg::Ref<Datagram>>());
-    auto datagram = JSG_REQUIRE_NONNULL(handler.tryUnwrap(js, chunk), TypeError,
-        "This socket's writable stream only accepts Datagram instances.");
-    auto bytes = kj::heapArray<kj::byte>(datagram->getData(js).asArrayPtr());
+    const auto source = JSG_REQUIRE_NONNULL(chunk.tryCast<jsg::JsBufferSource>(), TypeError,
+        "This socket's writable stream only accepts ArrayBuffer or ArrayBufferView values.");
+    auto bytes = kj::heapArray<kj::byte>(source.asArrayPtr());
     auto sendPromise = channel->send(bytes).attach(kj::mv(bytes));
     auto& ioContext = IoContext::current();
     IoContext::AwaitIoOperation traceOperation(ioContext, "datagram_send"_kj);
@@ -754,7 +757,7 @@ jsg::Ref<Socket> setupSocket(jsg::Lock& js,
   closedPrPair.promise.markAsHandled(js);
 
   kj::Rc<kj::AsyncIoStream> refcountedConnection(kj::mv(connection));
-  auto streamErrnos = kj::rc<SocketStreamErrnos>();
+  auto streamErrnos = kj::arc<SocketStreamErrnos>();
   // Initialize the readable/writable streams with the readable/writable sides of an AsyncIoStream.
   auto sysStreams = newSystemMultiStream(
       kj::rc<ErrnoRecordingStream>(refcountedConnection.addRef(), streamErrnos.addRef()),
@@ -854,14 +857,15 @@ kj::Promise<WorkerInterface::CustomEvent::Result> UdpConnectCustomEvent::run(
   KJ_TRY {
     co_await context.run(
         [this, entrypointName, clientAddress = kj::mv(incomingRequest->clientAddress),
-            versionInfo = kj::mv(versionInfo), props = kj::mv(props), isDynamicDispatch](
+            versionInfo = kj::mv(versionInfo), props = kj::mv(props),
+            access = incomingRequest->getAccess(), isDynamicDispatch](
             Worker::Lock& lock, IoContext& context) mutable -> kj::Promise<void> {
       jsg::AsyncContextFrame::StorageScope traceScope = context.makeAsyncTraceScope(lock);
       jsg::AsyncContextFrame::StorageScope userTraceScope = context.makeUserAsyncTraceScope(lock);
 
       return lock.getGlobalScope().connectUdp(kj::mv(host), kj::mv(clientAddress), channel, lock,
           lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(props),
-              context.getActor(), isDynamicDispatch));
+              context.getActor(), kj::mv(access), isDynamicDispatch));
     });
   }
   KJ_CATCH(e) {
@@ -938,7 +942,7 @@ kj::Rc<kj::TlsStarterCallback> setupInternalTlsRendezvous(kj::TlsStarterCallback
 }
 
 jsg::Ref<Socket> connectImpl(jsg::Lock& js,
-    kj::Maybe<jsg::Ref<Fetcher>> fetcher,
+    kj::Maybe<ServiceStub> fetcher,
     AnySocketAddress address,
     jsg::Optional<SocketOptions> options) {
 
@@ -995,7 +999,7 @@ jsg::Ref<Socket> connectImpl(jsg::Lock& js,
   JSG_REQUIRE(isValidHost(addressStr), TypeError,
       "Specified address is empty string, contains unsupported characters or is too long.");
 
-  jsg::Ref<Fetcher> actualFetcher = nullptr;
+  kj::Maybe<ServiceStub> actualFetcher;
   KJ_IF_SOME(f, fetcher) {
     actualFetcher = kj::mv(f);
   } else {
@@ -1011,13 +1015,14 @@ jsg::Ref<Socket> connectImpl(jsg::Lock& js,
         return fn(js);
       }
     }
-    actualFetcher =
-        js.alloc<Fetcher>(IoContext::NULL_CLIENT_CHANNEL, Fetcher::RequiresHostAndProtocol::YES);
+    actualFetcher = newServiceStub(
+        js, ServiceTarget(IoContext::NULL_CLIENT_CHANNEL, Fetcher::RequiresHostAndProtocol::YES));
   }
 
   CfProperty cf;
-  kj::Own<WorkerInterface> client =
-      actualFetcher->getClient(ioContext, cf.serialize(js), "connect"_kjc);
+  kj::Own<WorkerInterface> client = KJ_ASSERT_NONNULL(actualFetcher)
+                                        .getServiceTarget()
+                                        .getClient(ioContext, cf.serialize(js), "connect"_kjc);
 
   // Set up the connection.
   auto headers = kj::heap<kj::HttpHeaders>(ioContext.getHeaderTable());
@@ -1071,6 +1076,16 @@ jsg::Promise<void> Socket::close(jsg::Lock& js) {
   writable.setPendingClosure(js);
   readable.setPendingClosure(js);
 
+  // Cancel the readable now rather than after the flush, so that a pending read() settles without
+  // waiting for it. Cancelling can throw, e.g. when close() is called from a request other than
+  // the one that created the socket; turn that into a rejection so it reaches catch_() below.
+  // The chain only subscribes once the flush is done, so mark it handled to avoid reporting the
+  // rejection as unhandled in the meantime.
+  auto cancelPromise = js.tryCatch([&] {
+    return readable.forceCancel(js, js.typeError("This socket has been closed."_kj));
+  }, [&](jsg::Value error) { return js.rejectedPromise<void>(kj::mv(error)); });
+  cancelPromise.markAsHandled(js);
+
   // Wait until the socket connects (successfully or otherwise)
   // Note: `self` (jsg::Ref) is captured in each continuation to prevent GC from collecting
   // this object while the promise chain is pending. Without it, the bare `this` pointer dangles.
@@ -1084,12 +1099,11 @@ jsg::Promise<void> Socket::close(jsg::Lock& js) {
     }
   })
       .then(js,
-          [self = JSG_THIS](jsg::Lock& js) mutable {
-    // Forcibly abort the readable/writable streams. Operations still queued on them (a pipe's
-    // pending close, for instance) are rejected with this reason, so it must be a real error
-    // rather than the undefined that a reasonless abort() produces.
+          [self = JSG_THIS, cancelPromise = kj::mv(cancelPromise)](jsg::Lock& js) mutable {
+    // Forcibly abort the writable stream. Operations still queued on it (a pipe's pending
+    // close, for instance) are rejected with this reason, so it must be a real error rather
+    // than the undefined that a reasonless abort() produces.
     auto reason = js.typeError("This socket has been closed."_kj);
-    auto cancelPromise = self->readable.forceCancel(js, reason);
     auto abortPromise = self->writable.forceAbort(js, reason);
 
     // The below is effectively `Promise.all(cancelPromise, abortPromise)`
@@ -1156,23 +1170,127 @@ void Socket::accept() {
   a->accept();
 }
 
-jsg::Promise<void> Socket::proxyTo(
-    jsg::Lock& js, jsg::Ref<Socket> sock, jsg::Optional<PipeToOptions> options) {
-  jsg::Optional<PipeToOptions> optionsCopy = kj::none;
+void ConnectHandlerRelay::start(kj::Promise<void> promise) {
+  KJ_REQUIRE(!handlerFinished, "connect() handler already finished");
+  KJ_REQUIRE(relay == kj::none, "connect() handler's socket is already relayed");
+  relay = kj::mv(promise);
+}
+
+kj::Promise<void> ConnectHandlerRelay::whenEnded() {
+  markHandlerFinished();
+  KJ_IF_SOME(r, relay) {
+    auto result = kj::mv(r);
+    relay = kj::none;
+    return result;
+  }
+  return kj::READY_NOW;
+}
+
+void Socket::setHandlerRelay(IoOwn<ConnectHandlerRelay> relay) {
+  handlerRelay = kj::mv(relay);
+}
+
+void Socket::requireRelayable(jsg::Lock& js) {
+  JSG_REQUIRE(protocol == SocketProtocol::TCP, TypeError,
+      "proxyTo() is not supported for datagram sockets.");
+  constexpr auto closedMessage = "proxyTo() cannot relay a socket that is closed or closing.";
+  // Checked before isRelayed, so that the sockets of a relay that has ended report being closed.
+  JSG_REQUIRE(connectionData != kj::none && !isClosing, TypeError, closedMessage);
+  JSG_REQUIRE(!isRelayed, TypeError, "The socket is already being relayed by proxyTo().");
+  // Checked before the checks below, which a finished handler's socket also fails once its
+  // neutered connection is seen to have disconnected, so that the refusal doesn't depend on when
+  // that is.
+  KJ_IF_SOME(h, handlerRelay) {
+    JSG_REQUIRE(!h->isHandlerFinished(), TypeError,
+        "proxyTo() cannot relay the socket passed to a connect() handler once the handler has "
+        "finished, since its connection closes then.");
+  }
+  // A socket can also be done without close(): its peer disconnected, its connection attempt
+  // failed, or its writable was closed, by the app on a half-open socket or on reaching EOF without
+  // allowHalfOpen. Relaying it would fail at once and tear down the other socket.
+  JSG_REQUIRE(!isDisconnected && !writable.isClosedOrClosing(js), TypeError, closedMessage);
+  JSG_REQUIRE(!readable.isLocked(js) && !writable.isLocked(js), TypeError,
+      "proxyTo() cannot relay a socket whose readable or writable is locked.");
+}
+
+void Socket::endRelay(jsg::Lock& js, kj::Maybe<jsg::Value> error) {
+  // close() settles `closed` itself, once it has finished tearing the connection down.
+  if (isClosing) return;
+  isClosing = true;
+
+  KJ_IF_SOME(e, error) {
+    KJ_IF_SOME(a, acceptance) {
+      a->fail("The connect() handler's socket closed before it accepted the connection."_kj);
+    }
+    // The other direction may still be running, so stop it.
+    auto reason = jsg::JsValue(e.getHandle(js));
+    readable.forceCancel(js, reason).markAsHandled(js);
+    writable.forceAbort(js, reason).markAsHandled(js);
+    closedResolver.reject(js, e.getHandle(js));
+  } else {
+    // Both directions have ended, so the streams are already closed.
+    closedResolver.resolve(js);
+  }
+  connectionData = kj::none;
+}
+
+void Socket::proxyTo(jsg::Lock& js, jsg::Ref<Socket> other, jsg::Optional<ProxyToOptions> options) {
+  JSG_REQUIRE(other.get() != this, TypeError, "A socket cannot be proxied to itself.");
+  // Check both before starting either direction, so that a socket that can't be relayed is
+  // reported before anything has been taken from the other.
+  requireRelayable(js);
+  other->requireRelayable(js);
+
+  kj::Maybe<jsg::Ref<AbortSignal>> signal;
   KJ_IF_SOME(o, options) {
-    optionsCopy = PipeToOptions{
-      .preventAbort = o.preventAbort,
-      .preventCancel = o.preventCancel,
-      .preventClose = o.preventClose,
-      .signal = kj::none,
+    signal = kj::mv(o.signal);
+  }
+  // A single signal aborts both directions.
+  auto pipeOptions = [&signal]() {
+    return PipeToOptions{
+      .signal = signal.map([](jsg::Ref<AbortSignal>& s) { return s.addRef(); }),
     };
-    KJ_IF_SOME(s, o.signal) {
-      KJ_ASSERT_NONNULL(optionsCopy).signal = s.addRef();
+  };
+
+  // Set before either pipe starts, so that reaching EOF doesn't close the socket's write side
+  // under the opposite direction. See maybeCloseWriteSide().
+  isRelayed = true;
+  other->isRelayed = true;
+  auto fromThem = other->readable.pipeTo(js, writable, pipeOptions());
+  auto toThem = readable.pipeTo(js, other->writable, pipeOptions());
+
+  // Resolves once the relay has ended, whatever its outcome: both sockets' `closed` report that.
+  auto otherOnFailure = other.addRef();
+  auto relay =
+      whenBothResolved(js, kj::mv(fromThem), kj::mv(toThem))
+          .then(js,
+              JSG_VISITABLE_LAMBDA((self = JSG_THIS, other = other.addRef()), (self, other),
+                  (jsg::Lock& js) {
+                    self->endRelay(js, kj::none);
+                    other->endRelay(js, kj::none);
+                    return js.resolvedPromise();
+                  }),
+              JSG_VISITABLE_LAMBDA((self = JSG_THIS, other = kj::mv(otherOnFailure)), (self, other),
+                  (jsg::Lock& js, jsg::Value error) {
+                    self->endRelay(js, error.addRef(js));
+                    other->endRelay(js, kj::mv(error));
+                    return js.resolvedPromise();
+                  }));
+
+  // A connect() handler's connection stays open until the relay ends, however soon the handler
+  // finishes. Any other relay is kept going as a ctx.waitUntil() task would be, since proxyTo()
+  // returns nothing that the application could pass to waitUntil() itself.
+  auto& context = IoContext::current();
+  bool keptByHandler = false;
+  for (Socket* socket: {this, other.get()}) {
+    KJ_IF_SOME(h, socket->handlerRelay) {
+      h->start(context.awaitJs(js, relay.whenResolved(js)));
+      keptByHandler = true;
     }
   }
-  auto fromThem = sock->readable.pipeTo(js, writable, kj::mv(options).orDefault({}));
-  auto toThem = readable.pipeTo(js, sock->writable, kj::mv(optionsCopy).orDefault({}));
-  return whenBothResolved(js, kj::mv(fromThem), kj::mv(toThem));
+  if (!keptByHandler) {
+    context.addWaitUntil(context.awaitJs(js, kj::mv(relay)));
+  }
 }
 
 jsg::Ref<Socket> Socket::startTls(jsg::Lock& js, jsg::Optional<TlsOptions> tlsOptions) {
@@ -1188,6 +1306,8 @@ jsg::Ref<Socket> Socket::startTls(jsg::Lock& js, jsg::Optional<TlsOptions> tlsOp
   JSG_REQUIRE(secureTransport == SecureTransportKind::STARTTLS, TypeError, invalidOptKindMsg);
   JSG_REQUIRE(domain != kj::none, TypeError,
       "startTls has already been called on this socket, or the socket was transferred over RPC.");
+  JSG_REQUIRE(
+      !isRelayed, TypeError, "startTls() cannot be called on a socket relayed by proxyTo().");
 
   KJ_IF_SOME(opts, tlsOptions) {
     if (opts.expectedServerHostname != kj::none) {
@@ -1559,6 +1679,7 @@ void Socket::handleProxyStatus(jsg::Lock& js, kj::Promise<kj::Maybe<kj::Exceptio
 }
 
 void Socket::handleProxyError(jsg::Lock& js, kj::Exception e) {
+  isDisconnected = true;
   resolveFulfiller(js, e.clone());
   openedResolver.reject(js, e.clone());
   readable.forceCancel(js, kj::none).markAsHandled(js);
@@ -1586,22 +1707,39 @@ void Socket::trackOpenedState(jsg::Lock& js) {
 
 void Socket::wireClosedToDisconnect(jsg::Lock& js, kj::Promise<bool> disconnected) {
   auto& context = IoContext::current();
-  // The reference to the Socket must be weak. A strong one would keep the Socket alive until the
+  // The continuations hold the Socket weakly: holding it strongly would keep it alive until the
   // peer disconnects, which for a long-lived connection means it is never collected and the
   // connection is never closed by GC.
+  //
+  // They hold `closed`'s resolver strongly, on the other hand: it keeps `closed` alive, and with it
+  // whatever awaits `closed`. An application that awaits `closed` and refers to the Socket keeps
+  // the Socket alive until the peer disconnects, as it expects, while a Socket that nothing
+  // awaits can still be collected, since nothing `closed` leads to refers back to it. If nothing
+  // held the resolver, the Socket, `closed` and its awaiter would form a cycle that nothing
+  // roots: GC would collect it, cancel the watch for the disconnect, and the awaiter would never
+  // resume.
   IoContext::AwaitIoOperation traceOperation(context, "socket_disconnect"_kj);
   context.awaitIo(js, kj::mv(disconnected))
-      .then(js, [self = JSG_THIS_WEAK(js)](jsg::Lock& js, bool canceled) mutable {
-    // Silently ignore the canceled case (the Socket was GC'd before disconnect) without resolving
-    // anything.
+      .then(js,
+          [self = JSG_THIS_WEAK(js), resolver = closedResolver.addRef(js)](
+              jsg::Lock& js, bool canceled) mutable {
+    // Silently ignore the canceled case without resolving anything: the Socket was GC'd or closed,
+    // or maybeCloseWriteSide() has already settled `closed`.
     if (canceled) return;
     KJ_IF_SOME(socket, self.tryAddRef(js)) {
-      socket->closedResolver.resolve(js);
+      socket->isDisconnected = true;
+      // A relay settles `closed` itself once it ends, with its outcome. See proxyTo().
+      if (socket->isRelayed) return;
     }
-  }, [self = JSG_THIS_WEAK(js)](jsg::Lock& js, jsg::Value exception) mutable {
+    resolver.resolve(js);
+  },
+          [self = JSG_THIS_WEAK(js), resolver = closedResolver.addRef(js)](
+              jsg::Lock& js, jsg::Value exception) mutable {
     KJ_IF_SOME(socket, self.tryAddRef(js)) {
-      socket->closedResolver.reject(js, exception.getHandle(js));
+      socket->isDisconnected = true;
+      if (socket->isRelayed) return;
     }
+    resolver.reject(js, exception.getHandle(js));
   }).markAsHandled(js);
 }
 
@@ -1622,9 +1760,18 @@ jsg::Promise<void> Socket::maybeCloseWriteSide(jsg::Lock& js) {
   // `allowHalfOpen` is false.
   KJ_ASSERT(!getAllowHalfOpen(options));
 
-  // Do not call `close` on a stream that has already been closed or is in the process
-  // of closing. Both sides are done at this point, so `closed` settles here as it does below.
+  // A relay ends each direction on its own, closing this socket's write side once the opposite
+  // direction has ended, and settles `closed` once both have. See proxyTo().
+  if (isRelayed) {
+    return js.resolvedPromise();
+  }
+
+  // The writable is closed, or has a close() or a flush() (from startTls() or
+  // internalNewHttpClient()) queued, so don't close it again. In the last two cases its write side
+  // hasn't been shut down yet. The readable has reached the peer's EOF, so resolve `closed`, and
+  // cancel the disconnect watcher, whose only job is to settle it.
   if (writable.isClosedOrClosing(js)) {
+    cancelDisconnectWatcher();
     closedResolver.resolve(js);
     return js.resolvedPromise();
   }
@@ -1640,8 +1787,21 @@ jsg::Promise<void> Socket::maybeCloseWriteSide(jsg::Lock& js) {
                 ref->closedResolver.reject(js, exc.getHandle(js));
               }))
       .then(js, JSG_VISITABLE_LAMBDA((ref = JSG_THIS), (ref), (jsg::Lock& js) {
+        ref->cancelDisconnectWatcher();
         ref->closedResolver.resolve(js);
       }));
+}
+
+void Socket::cancelDisconnectWatcher() {
+  // The watcher can't be left to finish on its own: on an in-process pipe, whenWriteDisconnected()
+  // never resolves once the local write side has been shut down. Canceling it resolves
+  // `disconnected` as canceled (see handleDisconnected()), so the task that awaits it in
+  // wireClosedToDisconnect() finishes. The connection itself stays open until close() or garbage
+  // collection, so a write or close still queued on the writable completes, and the peer sees it
+  // before the connection goes away.
+  KJ_IF_SOME(data, connectionData) {
+    data->watchForDisconnectTask = kj::none;
+  }
 }
 
 void Socket::serialize(jsg::Lock& js, jsg::Serializer& serializer) {
@@ -2061,7 +2221,7 @@ Fetcher::OutgoingFactory::Result StreamOutgoingFactory::newSingleUseClient(
   return {.client = kj::mv(client), .spanParents = kj::none};
 }
 
-jsg::Promise<jsg::Ref<Fetcher>> SocketsModule::internalNewHttpClient(
+jsg::Promise<ServiceStub> SocketsModule::internalNewHttpClient(
     jsg::Lock& js, jsg::Ref<Socket> socket) {
 
   // TODO(soon) check for nothing to read, this will require things using a promise so this function
@@ -2077,11 +2237,10 @@ jsg::Promise<jsg::Ref<Fetcher>> SocketsModule::internalNewHttpClient(
         kj::Own<Fetcher::OutgoingFactory> outgoingFactory = kj::refcounted<StreamOutgoingFactory>(
             socket->takeConnectionStream(js), ioctx.getEntropySource(), ioctx.getHeaderTable());
 
-        // Create a Fetcher that uses our custom factory
-        auto fetcher = js.alloc<Fetcher>(
-            ioctx.addObject(kj::mv(outgoingFactory)), Fetcher::RequiresHostAndProtocol::YES);
-
-        return kj::mv(fetcher);
+        // Create a service stub that uses our custom factory
+        return newServiceStub(js,
+            ServiceTarget(
+                ioctx.addObject(kj::mv(outgoingFactory)), Fetcher::RequiresHostAndProtocol::YES));
       }));
 }
 }  // namespace workerd::api

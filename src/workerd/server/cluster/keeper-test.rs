@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
 use std::sync::mpsc::Receiver;
 
 use futures::executor::block_on;
@@ -37,15 +38,22 @@ fn timing(lease_ms: u64) -> Timing {
     }
 }
 
-/// A bucket that refuses every write once `down` is set.
+/// A bucket that refuses every write once `down` is `DOWN`, and has no
+/// node record once it is `GONE`.
 struct Flaky {
     store: Memory,
-    down: Arc<AtomicBool>,
+    down: Arc<AtomicU8>,
 }
+
+const DOWN: u8 = 1;
+const GONE: u8 = 2;
 
 #[async_trait::async_trait(?Send)]
 impl Store for Flaky {
     async fn get(&self, key: &str, to: Option<&Path>) -> Result<Option<(Vec<u8>, Version)>> {
+        if self.down.load(Ordering::Relaxed) == GONE {
+            return Ok(None);
+        }
         self.store.get(key, to).await
     }
 
@@ -56,8 +64,10 @@ impl Store for Flaky {
         guard: Option<Guard>,
         metadata: &[(&str, String)],
     ) -> Result<Option<Version>> {
-        if self.down.load(Ordering::Relaxed) {
-            return Err(Error::Http("the bucket is down".into()));
+        match self.down.load(Ordering::Relaxed) {
+            DOWN => return Err(Error::Http("the bucket is down".into())),
+            GONE => return Ok(None),
+            _ => {}
         }
         self.store.put(key, body, guard, metadata).await
     }
@@ -73,7 +83,7 @@ impl Store for Flaky {
 
 /// A lease thread for node `a` with `timing`, over a bucket that works
 /// until the flag is set, and what it fenced with and when.
-fn start(timing: Timing) -> (Thread, Arc<AtomicBool>, Receiver<(String, u64, Duration)>) {
+fn start(timing: Timing) -> (Thread, Arc<AtomicU8>, Receiver<(String, u64, Duration)>) {
     start_within(timing, here())
 }
 
@@ -81,8 +91,8 @@ fn start(timing: Timing) -> (Thread, Arc<AtomicBool>, Receiver<(String, u64, Dur
 fn start_within(
     timing: Timing,
     within: Within,
-) -> (Thread, Arc<AtomicBool>, Receiver<(String, u64, Duration)>) {
-    let down = Arc::new(AtomicBool::new(false));
+) -> (Thread, Arc<AtomicU8>, Receiver<(String, u64, Duration)>) {
+    let down = Arc::new(AtomicU8::new(0));
     let (fenced, fence) = std::sync::mpsc::channel();
     let open = {
         let down = Arc::clone(&down);
@@ -146,7 +156,7 @@ fn a_lease_that_cannot_be_renewed_fences_before_it_expires() {
     let (thread, down, fence) = start(timing);
     block_on(thread.take_lease()).unwrap();
     thread.maintain();
-    down.store(true, Ordering::Relaxed);
+    down.store(DOWN, Ordering::Relaxed);
     // Nobody polls anything here either: the lease thread fences by itself.
     let (_, fenced_ms, remaining) = fence.recv_timeout(ms(10 * timing.lease_ms)).unwrap();
     // Before a peer whose clock is off from this one's by up to twice the
@@ -160,6 +170,111 @@ fn a_lease_that_cannot_be_renewed_fences_before_it_expires() {
     // when it was called.
     assert!(remaining > Duration::ZERO);
     assert!(remaining >= ms(timing.remaining_ms(until, fenced_ms)));
+}
+
+#[test]
+fn a_lease_whose_record_is_gone_fences_at_once() {
+    let timing = timing(1000);
+    let (thread, down, fence) = start(timing);
+    block_on(thread.take_lease()).unwrap();
+    thread.maintain();
+    down.store(GONE, Ordering::Relaxed);
+    let (reason, _, remaining) = fence.recv_timeout(ms(timing.lease_ms / 2)).unwrap();
+    assert!(reason.contains("replaced or deleted"), "{reason}");
+    assert!(remaining > ms(timing.lease_ms / 2), "{remaining:?}");
+}
+
+/// A bucket that pauses one renewal write in flight, then reports the node
+/// record deleted (as when a peer cleans up a deregistered node's record).
+struct PauseThenGone {
+    store: Memory,
+    pause_next: Rc<Cell<bool>>,
+    paused: Rc<Cell<bool>>,
+    release: Rc<tokio::sync::Notify>,
+    gone: Rc<Cell<bool>>,
+    saw_gone: Rc<Cell<bool>>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl Store for PauseThenGone {
+    async fn get(&self, key: &str, to: Option<&Path>) -> Result<Option<(Vec<u8>, Version)>> {
+        if self.gone.get() {
+            self.saw_gone.set(true);
+            return Ok(None);
+        }
+        self.store.get(key, to).await
+    }
+
+    async fn put(
+        &self,
+        key: &str,
+        body: Payload,
+        guard: Option<Guard>,
+        metadata: &[(&str, String)],
+    ) -> Result<Option<Version>> {
+        if self.pause_next.replace(false) {
+            self.paused.set(true);
+            self.release.notified().await;
+            return Ok(None);
+        }
+        self.store.put(key, body, guard, metadata).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<Entry>> {
+        self.store.list(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        self.store.delete(key).await
+    }
+}
+
+/// A renewal in flight when the node leaves may find its record already
+/// deleted by a peer and return `Error::Fenced`; leaving discards it
+/// rather than fencing mid-drain.
+#[test]
+fn a_node_that_left_while_a_renewal_was_in_flight_does_not_fence() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let pause_next = Rc::new(Cell::new(false));
+        let paused = Rc::new(Cell::new(false));
+        let release = Rc::new(tokio::sync::Notify::new());
+        let gone = Rc::new(Cell::new(false));
+        let saw_gone = Rc::new(Cell::new(false));
+        let store = PauseThenGone {
+            store: Memory::default(),
+            pause_next: Rc::clone(&pause_next),
+            paused: Rc::clone(&paused),
+            release: Rc::clone(&release),
+            gone: Rc::clone(&gone),
+            saw_gone: Rc::clone(&saw_gone),
+        };
+        let bucket = Bucket::new(store, "");
+        let timing = timing(60_000);
+        let registry = Rc::new(Registry::new(bucket.clone(), "a", "a:1", timing.lease_ms));
+        let keeper = Keeper::new(bucket, registry, timing);
+        keeper.take_lease().await.unwrap();
+
+        pause_next.set(true);
+        let maintain = keeper.maintain();
+        futures::pin_mut!(maintain);
+        // First poll starts a renewal round and suspends inside `put`.
+        assert!(futures::poll!(&mut maintain).is_pending());
+        assert!(paused.get(), "renewal did not reach put");
+
+        // Leave while the renewal is paused in flight, then simulate a peer
+        // deleting the expired record before the renewal rereads it.
+        keeper.deregister().await.unwrap();
+        gone.set(true);
+        release.notify_one();
+        // Next poll completes the renewal with `Error::Fenced`; with `left`
+        // checked first, `maintain` discards it and parks in `pending()`.
+        assert!(futures::poll!(&mut maintain).is_pending());
+        assert!(saw_gone.get(), "in-flight renewal did not reread");
+    });
 }
 
 #[test]
@@ -249,10 +364,12 @@ fn a_lease_thread_that_ends_unasked_fences() {
     assert!(fence.try_recv().is_err());
 }
 
-/// A panic outside the thread's tasks fences as its body unwinds.
+/// A panic outside the thread's tasks fences as its body unwinds. The
+/// lease is long because the fence comes only after the panic hook prints
+/// its backtrace, which a sanitizer's debug build symbolizes slowly.
 #[test]
 fn a_lease_thread_that_panics_fences() {
-    let timing = timing(1000);
+    let timing = timing(10_000);
     let (thread, _, fence) = start(timing);
     block_on(thread.take_lease()).unwrap();
     thread.maintain();
@@ -291,7 +408,7 @@ fn a_lease_thread_fences_once() {
     let (mut thread, down, fence) = start(timing);
     block_on(thread.take_lease()).unwrap();
     thread.maintain();
-    down.store(true, Ordering::Relaxed);
+    down.store(DOWN, Ordering::Relaxed);
     let (reason, _, _) = fence.recv_timeout(ms(10 * timing.lease_ms)).unwrap();
     assert!(reason.starts_with("its lease cannot be kept: "), "{reason}");
     assert_ne!(reason, "its lease cannot be kept: the lease thread stopped");
@@ -411,6 +528,88 @@ fn the_rounds_watch_the_loop_only_from_watch_on() {
         fenced_ms + slack(&timing) >= watched_ms + timing.stall_ms,
         "fenced at {fenced_ms}, watched since {watched_ms}"
     );
+}
+
+/// A secondary event loop watched through `WatchHandle` fences the node if
+/// it stops making progress, even while the primary loop keeps moving.
+#[test]
+fn a_stalled_secondary_loop_fences_the_node() {
+    let timing = watching();
+    let primary = moving();
+    let secondary = moving();
+    let (thread, _, fence) = start(timing);
+    block_on(thread.take_lease()).unwrap();
+    thread.maintain();
+    thread.watch(progress(&primary));
+    let (sampled_tx, sampled_rx) = std::sync::mpsc::sync_channel(1);
+    let secondary_progress = progress(&secondary);
+    let _shard_watch = thread.watch_handle().watch(Box::new(move || {
+        let n = secondary_progress();
+        let _ = sampled_tx.try_send(());
+        n
+    }));
+    sampled_rx
+        .recv_timeout(ms(10 * timing.stall_ms))
+        .expect("keeper should sample the secondary loop");
+    assert!(fence.try_recv().is_err());
+
+    secondary.moving.store(false, Ordering::Relaxed);
+    let (reason, fenced_ms, remaining) = fence.recv_timeout(ms(10 * timing.stall_ms)).unwrap();
+    assert!(
+        reason.starts_with("its event loop made no progress for "),
+        "{reason}"
+    );
+    let stuck_ms = secondary.last_ms.load(Ordering::Relaxed);
+    assert!(
+        fenced_ms + slack(&timing) >= stuck_ms + timing.stall_ms,
+        "fenced at {fenced_ms}, stuck since {stuck_ms}"
+    );
+    assert!(remaining > Duration::ZERO);
+}
+
+/// Disarming a secondary `LoopWatch` unregisters its loop cleanly during
+/// coordinated shutdown so it never trips the watchdog.
+#[test]
+fn disarming_a_loop_watch_unregisters_it() {
+    let timing = watching();
+    let primary = moving();
+    let secondary = moving();
+    let (thread, _, fence) = start(timing);
+    block_on(thread.take_lease()).unwrap();
+    thread.maintain();
+    thread.watch(progress(&primary));
+    let (sampled_tx, sampled_rx) = std::sync::mpsc::sync_channel(1);
+    let secondary_progress = progress(&secondary);
+    let shard_watch = thread.watch_handle().watch(Box::new(move || {
+        let n = secondary_progress();
+        let _ = sampled_tx.try_send(());
+        n
+    }));
+    sampled_rx
+        .recv_timeout(ms(10 * timing.stall_ms))
+        .expect("keeper should sample the secondary loop");
+    secondary.moving.store(false, Ordering::Relaxed);
+    shard_watch.disarm();
+    std::thread::sleep(ms(2 * timing.stall_ms));
+    assert!(fence.try_recv().is_err());
+    assert!(thread.held().holds(now_ms()));
+}
+
+/// Dropping an armed secondary `LoopWatch` without disarming (for example on an
+/// unexpected worker thread panic) fences the node immediately.
+#[test]
+fn dropping_an_armed_loop_watch_fences_the_node() {
+    let timing = watching();
+    let primary = moving();
+    let secondary = moving();
+    let (thread, _, fence) = start(timing);
+    block_on(thread.take_lease()).unwrap();
+    thread.maintain();
+    thread.watch(progress(&primary));
+    let watch = thread.watch_handle().watch(progress(&secondary));
+    drop(watch);
+    let (reason, _, _) = fence.recv_timeout(ms(10 * timing.stall_ms)).unwrap();
+    assert!(reason.contains("exited unexpectedly"), "{reason}");
 }
 
 /// How much earlier than `stall_ms` after a reading a fence may look, as

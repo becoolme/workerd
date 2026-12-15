@@ -19,7 +19,6 @@
 #include <workerd/jsg/unwrap-args.h>
 #include <workerd/jsg/util.h>
 #include <workerd/jsg/wrappable.h>
-#include <workerd/util/autogate.h>
 
 #include <v8-template.h>
 
@@ -1086,8 +1085,6 @@ constexpr bool HasConstructorMethod<T, std::void_t<decltype(&T::constructor)>> =
 //     };
 void exposeGlobalScopeType(v8::Isolate* isolate, v8::Local<v8::Context> context);
 
-v8::Local<v8::Symbol> getSymbolDispose(v8::Isolate* isolate);
-
 // A configuration type that can be derived from any input type, because it contains nothing.
 class NullConfiguration {
  public:
@@ -1526,9 +1523,7 @@ struct ResourceTypeBuilder {
   template <const char* name>
   inline void registerPrivateSymbol() {
     auto key = v8::Private::ForApi(isolate, v8StrIntern(isolate, name));
-    instance->SetPrivate(key, v8::True(isolate),
-        static_cast<v8::PropertyAttribute>(v8::PropertyAttribute::ReadOnly |
-            v8::PropertyAttribute::DontEnum | v8::PropertyAttribute::DontDelete));
+    instance->SetPrivate(key, v8::True(isolate));
   }
 
   template <const char* name, typename Getter, Getter getter>
@@ -1678,9 +1673,7 @@ struct ResourceTypeBuilder {
     prototype->Set(isolate, name, tmpl);
 
     if constexpr (isContext) {
-      // V8 installs its own DOMException on every global object, and rejects a global template
-      // property of the same name, so hideV8DomExceptionGlobals() installs this one instead.
-      if (getSpecCompliantPropertyAttributes(isolate) && kj::StringPtr(name) != "DOMException"_kj) {
+      if (getSpecCompliantPropertyAttributes(isolate)) {
         // Per Web IDL, [Exposed] interface objects must be own properties of the global
         // object with { writable: true, enumerable: false, configurable: true }.  When
         // building the global scope (isContext == true), also install on the instance
@@ -1733,7 +1726,7 @@ struct NewContextOptions {
   // context creation even when enableWeakRef is false. The caller takes
   // responsibility for calling deleteWeakRefGlobals() before any user code runs.
   // Used by the per-isolate bootstrap, which needs to capture these constructors
-  // (runPerIsolateBootstrap performs the deferred deletion).
+  // (runPostSnapshotBootstrap performs the deferred deletion).
   bool deferWeakRefDeletion = false;
 
   // If false, the Temporal global and Date.prototype.toTemporalInstant are deleted from
@@ -1755,11 +1748,6 @@ struct NewContextOptions {
 void deleteWeakRefGlobals(v8::Isolate* isolate, v8::Local<v8::Context> context);
 
 void deleteTemporalGlobals(v8::Isolate* isolate, v8::Local<v8::Context> context);
-
-// V8 installs DOMException and QuotaExceededError as own properties of every global object.
-// Without the V8_DOM_EXCEPTION autogate, newContext() removes them, leaving the global's
-// DOMException, if any, the one a JSG_NESTED_TYPE installs.
-void hideV8DomExceptionGlobals(v8::Isolate* isolate, v8::Local<v8::Context> context);
 
 // Whether TypeWrapper belongs to an isolate type declared with JSG_DECLARE_SPLIT_ISOLATE_TYPE.
 template <typename TypeWrapper>
@@ -1915,14 +1903,11 @@ class ResourceWrapper {
       deleteWeakRefGlobals(isolate, context);
     }
 
-    if (!options.enableTemporal) {
-      deleteTemporalGlobals(isolate, context);
-    }
-
     // A context deserialized from a startup snapshot has the globals the zygote's context had.
-    if (!util::Autogate::isEnabled(util::AutogateKey::V8_DOM_EXCEPTION) &&
-        !js.isStartingFromSnapshot()) {
-      hideV8DomExceptionGlobals(isolate, context);
+    if (!js.isStartingFromSnapshot()) {
+      if (!options.enableTemporal) {
+        deleteTemporalGlobals(isolate, context);
+      }
     }
 
     // We need to set the highest used index in every context we create to be a nullptr

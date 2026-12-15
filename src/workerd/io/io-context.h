@@ -110,6 +110,17 @@ class UserTraceAsyncContext final {
   kj::Maybe<tracing::InvocationSpanContext> invocationSpanContext;
 };
 
+// The Cloudflare Access information of one incoming request, with the request's own channels,
+// through which `ctx.access.getIdentity()` reaches the identity service, so the embedder can tell
+// which request is asking. An event's `ctx` takes it from the event's request when the event
+// starts, not from the IoContext when the `ctx` is created: the handler may run in a waitUntil
+// task after its request is gone, and an actor's IoContext serves interleaved requests, so its
+// current request may be another one.
+struct IncomingRequestAccess {
+  kj::Own<AccessInfo> info;
+  kj::Own<IoChannelFactory> channels;
+};
+
 // Represents one incoming request being handled by a IoContext. In non-actor scenarios,
 // there is only ever one IncomingRequest per IoContext, but with actors there could be many.
 //
@@ -246,10 +257,16 @@ class IoContext_IncomingRequest final: public kj::PtrTarget {
     return rootUserTraceSpan.addRef();
   }
 
-  // The Cloudflare Access auth info for this request, if any was provided by the embedder. Used
-  // to populate `ctx.access` in JavaScript.
-  kj::Maybe<AccessInfo&> getAccessInfo() {
-    return accessInfo.map([](kj::Own<AccessInfo>& p) -> AccessInfo& { return *p; });
+  // The Cloudflare Access information of this request, if the embedder provided any, which
+  // populates the `ctx.access` of the events it delivers. There is deliberately no IoContext-wide
+  // equivalent; see IncomingRequestAccess.
+  kj::Maybe<IncomingRequestAccess> getAccess() {
+    return accessInfo.map([this](kj::Own<AccessInfo>& info) {
+      return IncomingRequestAccess{
+        .info = kj::addRef(*info),
+        .channels = kj::addRef(*ioChannelFactory),
+      };
+    });
   }
 
   // The invocation span context is a unique identifier for a specific
@@ -407,13 +424,6 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   SpanParent getRootUserTraceSpan() {
     if (incomingRequests.empty()) return SpanParent(nullptr);
     return getCurrentIncomingRequest().getRootUserTraceSpan();
-  }
-
-  // The Cloudflare Access auth info for the current incoming request, if any was provided by
-  // the embedder. Used to populate `ctx.access` in JavaScript.
-  kj::Maybe<AccessInfo&> getAccessInfo() {
-    if (incomingRequests.empty()) return kj::none;
-    return getCurrentIncomingRequest().getAccessInfo();
   }
 
   LimitEnforcer& getLimitEnforcer() {
@@ -746,6 +756,18 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   // request is canceled.
   void addTask(kj::Promise<void> promise);
 
+  // Runs a WebSocket outgoing pump task that does not re-enter JavaScript. Unlike `waitUntilTasks`,
+  // these tasks survive `IncomingRequest::cancelPendingWorkForHibernation()` so messages queued by
+  // `onHibernate` can be flushed in `Worker::Actor::flushAfterOnHibernate()`. They are still
+  // canceled on `abort()` or context destruction.
+  void addWebSocketPumpTask(kj::Promise<void> promise);
+  bool hasPendingWebSocketPumps() {
+    return !webSocketPumpTasks.isEmpty();
+  }
+  kj::Promise<void> drainWebSocketPumps() {
+    return webSocketPumpTasks.onEmpty();
+  }
+
   template <typename T, typename Func>
   jsg::PromiseForResult<Func, T, true> awaitIo(jsg::Lock& js, kj::Promise<T> promise, Func&& func);
 
@@ -1025,7 +1047,7 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   // wrapper injects the current context after the `IoOwn` has verified that it is the context that
   // owns the functor. Callers therefore do not need to capture an IoContext reference themselves.
   //
-  // Rust code registers such continuations with `IoContext::then()`, `catch()` and
+  // Rust code registers such continuations with `IoContextRef::then()`, `catch()` and
   // `then_or_catch()` in the `io-context` crate (`io-context/lib.rs`), which check the context and
   // pass it in the same way.
   template <typename Func>
@@ -1123,6 +1145,10 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   void clearTimeoutImpl(TimeoutId key);
 
   size_t getTimeoutCount();
+
+  // The number of timers whose state the context still holds, including those canceled while
+  // their callback runs. Tests use it to check that cleared timers release their state.
+  size_t getTimeoutEntryCountForTest();
 
   // Access the event loop's current time point. This will remain constant between ticks.
   kj::Date now(IncomingRequest& incomingRequest);
@@ -1527,6 +1553,7 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
 
   uint addTaskCounter = 0;
   kj::TaskSet tasks;
+  kj::TaskSet webSocketPumpTasks;
 
   // This canceler will be canceled when the IoContext is destroyed. Use it to wrap promises that
   // need to be held externally but which should error if the IoContext is canceled. This is used
@@ -1534,10 +1561,10 @@ class IoContext final: public kj::Refcounted, private kj::TaskSet::ErrorHandler 
   kj::Canceler canceler;
 
   // Cancels the work that could still run JavaScript: reentry callbacks, timers, wait-until tasks
-  // and, if `clearTasks`, `tasks`. A canceled promise's destructor may throw; this keeps canceling
-  // and returns the first exception, so the caller decides whether to rethrow, log or ignore it.
-  // `makeReason` is only called if there are reentry callbacks to cancel, so that the common case
-  // doesn't allocate an exception.
+  // and, if `clearTasks`, `tasks` and `webSocketPumpTasks`. A canceled promise's destructor may
+  // throw; this keeps canceling and returns the first exception, so the caller decides whether to
+  // rethrow, log or ignore it. `makeReason` is only called if there are reentry callbacks to
+  // cancel, so that the common case doesn't allocate an exception.
   kj::Maybe<kj::Exception> cancelPendingWork(
       kj::FunctionParam<kj::Exception()> makeReason, ClearTasks clearTasks);
 
@@ -2326,7 +2353,8 @@ constexpr bool functorTakesIoContext(R (C::*)(First, Second, Rest...) const) {
   return kj::isSameType<Second, IoContext&>();
 }
 
-constexpr bool functorTakesIoContext(...) {
+template <typename T>
+constexpr bool functorTakesIoContext(T) {
   return false;
 }
 

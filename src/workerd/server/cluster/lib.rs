@@ -3,21 +3,22 @@
 //     https://opensource.org/licenses/Apache-2.0
 
 //! A Durable Object cluster whose shared state is a bucket instead of a
-//! shared filesystem: an S3-compatible one (S3, R2, `MinIO`; `s3.rs`) or a
-//! Google Cloud Storage one (`gcs.rs`).
+//! shared filesystem: an S3-compatible one (S3, R2, `MinIO`; `s3.rs`), a
+//! Google Cloud Storage one (`gcs.rs`) or an Azure Blob Storage container
+//! (`azure.rs`).
 //!
 //! Everything lives under `v1/` in the configured prefix, so a later format
 //! can tell an old bucket from its own:
 //!
 //! - `nodes/<node>.json`: one per running instance, with its address and a
 //!   lease expiry the instance renews. A peer is live while its lease is.
-//! - `do/<namespace>/<actor>/own.json`: one per Durable Object, naming its
-//!   owner and an ownership epoch. A claim is a conditional write; taking an
-//!   object over from an owner whose lease expired bumps the epoch.
+//! - `do/<namespace>/<actor>/leader.json`: one per Durable Object, naming its
+//!   leader and a leadership epoch. A claim is a conditional write; taking an
+//!   object over from a leader whose lease expired bumps the epoch.
 //! - `do/<namespace>/<actor>/{log,snapshot}/<epoch>/..`: the object's log
 //!   (`log.rs`), a session per epoch. A takeover restores the last opened
 //!   epoch's session and starts the next from a snapshot of it, so a late
-//!   write from the old owner lands where nothing reads it.
+//!   write from the old leader lands where nothing reads it.
 //! - `alarms/<node>/<time>/<namespace>/<actor>/<seq>`: an alarm `node`
 //!   wakes `actor` for no later than `time` (`alarms.rs`).
 //! - `deploy/catalog.json`: the current version of every named deployment,
@@ -30,6 +31,9 @@
 //! `<namespace>` is a hash of the namespace's `uniqueKey`, and `<actor>` the
 //! actor ID's hex, so no key's length depends on a name.
 //!
+//! On Azure, the records of multipart uploads are under `uploads/`, beside
+//! `v1/` (`azure_uploads.rs`).
+//!
 //! The clock is an argument everywhere (`now_ms`), so a test decides time.
 
 #![deny(
@@ -40,6 +44,12 @@
 )]
 
 mod alarms;
+mod aws_auth;
+pub mod azure;
+mod azure_auth;
+#[cfg(test)]
+mod azure_fake;
+mod azure_uploads;
 mod bucket;
 mod capture;
 mod client;
@@ -54,13 +64,18 @@ pub mod gcs;
 mod google_auth;
 mod http;
 mod keeper;
+mod leader;
+mod leadership;
 mod log;
 #[cfg(test)]
 mod log_tests;
-mod owner;
-mod ownership;
+mod oauth;
+mod options;
+mod refresh;
 mod registry;
 pub mod s3;
+#[cfg(test)]
+mod testing;
 
 pub use alarms::Adopted;
 pub use bucket::Body;
@@ -79,18 +94,24 @@ pub use bucket::refused;
 pub use cluster::Cluster;
 pub use cluster::Route;
 pub use cluster::Setup;
+pub use cluster::SharedCluster;
 pub use cluster::now_ms;
 pub use cluster::open_bucket;
+pub use http::parse_endpoint;
 pub use keeper::Fence;
+pub use keeper::LoopWatch;
 pub use keeper::Progress;
 pub use keeper::Within;
+pub use leader::Layout;
+pub use leader::Leaders;
+pub use leadership::Claim;
+pub use leadership::Leadership;
 pub use log::DB;
 pub use log::facet_path;
 pub use log::facet_prefix;
-pub use owner::Layout;
-pub use owner::Owners;
-pub use ownership::Claim;
-pub use ownership::Ownership;
+pub use options::BUCKET_SCHEMES;
+pub use options::bucket_url_forms;
+pub use options::split_bucket_url;
 pub use registry::NodeRecord;
 pub use registry::Registry;
 
@@ -100,11 +121,11 @@ pub enum Error {
     #[error("bucket config: {0}")]
     Config(String),
     /// A claim or a commit could not proceed: its capture failed, the
-    /// object is not open here, or another owner took it over.
+    /// object is not open here, or another leader took it over.
     #[error("replica: {0}")]
     Replica(String),
     /// This instance does not serve the object and cannot claim it: it is draining, or the
-    /// object's owner is this address's previous instance. Nothing ran, so a request may follow
+    /// object's leader is this address's previous instance. Nothing ran, so a request may follow
     /// the object to whichever instance serves it next.
     #[error("{0}")]
     NotHere(String),
@@ -123,9 +144,9 @@ pub enum Error {
     /// Another writer kept winning the conditional write to the key named.
     #[error("{0} is contended")]
     Contended(String),
-    /// Someone else rewrote this node's own record: this process no longer
-    /// holds its identity and must stop serving.
-    #[error("node record {0} was rewritten by another writer")]
+    /// This node's own record was replaced or deleted: this process no
+    /// longer holds its identity and must stop serving.
+    #[error("node record {0} was replaced or deleted")]
     Fenced(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
@@ -142,7 +163,11 @@ pub enum Error {
     /// `code`, for the calls whose refusals their callers tell apart: 416
     /// (`InvalidRange`) to a read of a range past the object's end; 404
     /// `NoSuchUpload`, 400 `InvalidPart`, `InvalidPartOrder` or
-    /// `EntityTooSmall` to a multipart call. `what` names the request.
+    /// `EntityTooSmall` to a multipart call; 400 (`InvalidArgument`),
+    /// unsent, to a write whose metadata names one name twice or, on Azure,
+    /// a name that is not a C# identifier or is reserved; and 501
+    /// (`NotImplemented`), unsent, to a call the store does not make
+    /// (`bucket::unsupported`). `what` names the request.
     #[error("bucket: {what}: {status} {code}")]
     Refused {
         what: String,
@@ -156,7 +181,7 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// An ownership epoch: each takeover of an object bumps it.
+/// A leadership epoch: each takeover of an object bumps it.
 pub type Epoch = u64;
 /// A position in an epoch's session of the log: the sequence of the frame
 /// after it.

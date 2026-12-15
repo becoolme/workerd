@@ -11,7 +11,6 @@
 
 #include "ffi.h"
 
-#include <workerd/jsg/dom-exception.h>
 #include <workerd/jsg/ser.h>
 #include <workerd/jsg/setup.h>
 #include <workerd/rust/jsg/ffi-inl.h>
@@ -248,10 +247,7 @@ class Serializer final: public v8::ValueSerializer::Delegate {
     auto [data, size] = ser.Release();
     KJ_DEFER(free(data));
     ::rust::Vec<uint8_t> result;
-    result.reserve(size);
-    for (auto byte: kj::arrayPtr(data, size)) {
-      result.push_back(byte);
-    }
+    vec_u8_extend(result, ::rust::Slice<const uint8_t>(data, size));
     return result;
   }
 
@@ -736,6 +732,79 @@ class Deserializer final: public v8::ValueDeserializer::Delegate {
 }  // namespace
 
 // Serialization
+void value_serializer_write_uint32(ValueSerializer& ser, uint32_t value) {
+  ser.WriteUint32(value);
+}
+
+void value_serializer_write_uint64(ValueSerializer& ser, uint64_t value) {
+  ser.WriteUint64(value);
+}
+
+void value_serializer_write_raw_bytes(ValueSerializer& ser, ::rust::Slice<const uint8_t> bytes) {
+  ser.WriteRawBytes(bytes.data(), bytes.size());
+}
+
+bool value_serializer_write_value(Isolate* isolate, ValueSerializer& ser, const Local& value) {
+  if (exceptionPending(isolate)) return false;
+  return ser.WriteValue(isolate->GetCurrentContext(), local_as_ref_from_ffi<v8::Value>(value))
+      .IsJust();
+}
+
+bool value_deserializer_read_uint32(ValueDeserializer& deser, uint32_t& value) {
+  return deser.ReadUint32(&value);
+}
+
+bool value_deserializer_read_uint64(ValueDeserializer& deser, uint64_t& value) {
+  return deser.ReadUint64(&value);
+}
+
+bool value_deserializer_read_raw_bytes(ValueDeserializer& deser, size_t size, size_t& data) {
+  const void* bytes;
+  if (!deser.ReadRawBytes(size, &bytes)) return false;
+  data = reinterpret_cast<size_t>(bytes);
+  return true;
+}
+
+MaybeLocal value_deserializer_read_value(Isolate* isolate, ValueDeserializer& deser) {
+  if (exceptionPending(isolate)) return {};
+  return maybe_local_to_ffi(::workerd::jsg::readValueInHostObject(isolate, deser));
+}
+
+uint32_t value_deserializer_wire_format_version(const ValueDeserializer& deser) {
+  return deser.GetWireFormatVersion();
+}
+
+void after_read_sink_add(AfterReadSink& sink, ::rust::Box<AfterReadCallback> callback) {
+  sink([callback = kj::Maybe<::rust::Box<AfterReadCallback>>(kj::mv(callback))](
+           v8::Isolate* isolate) mutable -> bool {
+    auto run = KJ_ASSERT_NONNULL(kj::mv(callback), "an after-read callback runs once");
+    callback = kj::none;
+    v8::HandleScope scope(isolate);
+    return after_read_callback_run(kj::mv(run), isolate);
+  });
+}
+
+v8::Maybe<bool> deserializeRustResource(v8::Isolate* isolate,
+    uint32_t tag,
+    v8::ValueDeserializer& deser,
+    AfterReadSink& afterRead,
+    v8::Local<v8::Object>& result) {
+  v8::EscapableHandleScope scope(isolate);
+  MaybeLocal read;
+  switch (deserialize_resource(isolate, tag, deser, afterRead, read)) {
+    case DeserializeOutcome::UnknownTag:
+      return v8::Just(false);
+    case DeserializeOutcome::Read:
+      // Rust reads only resources, whose wrappers are objects.
+      result = scope.Escape(maybe_local_from_ffi<v8::Value>(kj::mv(read)).ToLocalChecked())
+                   .As<v8::Object>();
+      return v8::Just(true);
+    case DeserializeOutcome::Threw:
+      return v8::Nothing<bool>();
+  }
+  KJ_UNREACHABLE;
+}
+
 bool local_serialize(Isolate* isolate,
     const Local& value,
     bool errors_are_host_objects,

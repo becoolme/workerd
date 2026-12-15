@@ -11,12 +11,12 @@
 
 #include <workerd/api/memory-cache.h>
 #include <workerd/io/io-thread-context.h>
-#include <workerd/server/alarm-scheduler.h>
-#include <workerd/server/container-client.h>
+#include <workerd/io/otlp-span-submitter.h>
 #include <workerd/server/facet-tree-index.h>
 #include <workerd/server/server/bridge.rs.h>
 #include <workerd/server/of-limits.h>
 #include <workerd/server/workerd.capnp.h>
+#include <workerd/util/strong-bool.h>
 
 #include <capnp/rpc-twoparty.h>
 #include <capnp/serialize.h>
@@ -65,6 +65,10 @@ class InspectorServiceIsolateRegistrar final {
 
   void registerIsolate(kj::StringPtr name, Worker::Isolate& isolate);
 
+  // Ends the inspector's sessions and stops it listening (`InspectorService::stop()`); resolves
+  // once the sessions are gone. Called on the isolate thread.
+  kj::Promise<void> stop();
+
  private:
   void attach(InspectorService& service);
   void detach();
@@ -73,8 +77,13 @@ class InspectorServiceIsolateRegistrar final {
   friend class InspectorService;
 };
 
+// Whether the inspector stops on `workerd serve`'s drain signal (`drain_signal()`).
+WD_STRONG_BOOL(StopOnDrainSignal);
+
 // Starts the inspector on `address` on its own thread and returns the port it listens on.
-uint startInspector(kj::String address, InspectorServiceIsolateRegistrar& registrar);
+uint startInspector(kj::String address,
+    InspectorServiceIsolateRegistrar& registrar,
+    StopOnDrainSignal stopOnDrainSignal);
 
 // =======================================================================================
 
@@ -94,8 +103,6 @@ class WorkerFactory::Impl final: private kj::TaskSet::ErrorHandler {
   kj::Timer& timer;
   const kj::MonotonicClock& monotonicClock;
   kj::Network& network;
-  // Expires with this factory, which owns every container cleanup that uses `network`.
-  WeakOwner<kj::Network&> weakNetwork;
   kj::EntropySource& entropySource;
   kj::Filesystem& fs;
   kj::Own<Options> options;
@@ -111,24 +118,10 @@ class WorkerFactory::Impl final: private kj::TaskSet::ErrorHandler {
   ThreadContext threadContext;
   kj::Own<kj::HttpHeaderTable> headerTable;
 
-  kj::Own<api::MemoryCacheProvider> memoryCacheProvider;
+  kj::Maybe<kj::Own<api::MemoryCacheProvider>> ownedMemoryCacheProvider;
   ChannelTokenHandler channelTokenHandler;
   kj::Maybe<::rust::Box<ServerHandle>> server;
   kj::Maybe<kj::Own<InspectorServiceIsolateRegistrar>> inspectorRegistrar;
-
-  // The Docker client of an actor's container. Actors and `setInactivityTimeout()` timers own the
-  // client; while one lives, the actor's next incarnation takes the same one.
-  struct Container {
-    kj::Maybe<ContainerClient&> client;
-    // Cancels `cleanup` when the next client takes the container over.
-    kj::Canceler canceler;
-    // Docker removing the container, once the last client to hold it has shut down.
-    kj::ForkedPromise<void> cleanup = kj::Promise<void>(kj::READY_NOW).fork();
-  };
-  // By container id. A callback of each client points at its entry.
-  kj::HashMap<kj::String, kj::Own<Container>> containers;
-  // Set by factory_shutdown_containers: no actor may acquire a container client any more.
-  bool containerShutdownStarted = false;
 
   // Background work no request owns: container cleanup, trace delivery, and the Rust server's
   // tasks (factory_spawn). Declared last, so that it is destroyed first: a task may hold anything
@@ -137,6 +130,12 @@ class WorkerFactory::Impl final: private kj::TaskSet::ErrorHandler {
   // How many tasks factory_spawn has added; factory_settle_tasks waits for it to stop growing.
   uint64_t spawnCount = 0;
 
+  api::MemoryCacheProvider& getMemoryCacheProvider() {
+    KJ_IF_SOME(shared, options->memoryCacheProvider) {
+      return shared;
+    }
+    return *KJ_ASSERT_NONNULL(ownedMemoryCacheProvider);
+  }
   const ServerHandle& getServer() const;
 
  private:
@@ -153,21 +152,15 @@ class CompiledWorker::Impl final: public kj::Refcounted, private kj::TaskSet::Er
   kj::String name;
   WorkerTimerChannel timerChannel;
   kj::Maybe<kj::Rc<OtlpSpanExporter>> otlpExporter;
+  bool otlpExportsLogs = false;
+  double otlpSampleRatio = 1;
+  kj::String otlpInstanceId;
   kj::TaskSet waitUntilTasks;
 
   // The compiled compatibility flags of a config worker; a dynamic worker's live in its source.
   kj::Own<capnp::MallocMessageBuilder> flagsArena;
   // A dynamic worker's source: its `env`, its tails and the content its script points into.
   kj::Maybe<DynamicWorkerSource> dynamicSource;
-  // A dynamic worker's I/O channel tables, numbered as the runtime numbers channels: the
-  // subrequest table starts with `IoContext::SPECIAL_SUBREQUEST_CHANNEL_COUNT` slots for the
-  // global outbound (or a null outbound when the source gave none), then the capabilities the
-  // `env` held in cap-table order; actor classes and RPC channels start from zero. The Rust
-  // channel factory serves the numbers past these tables (the worker's own `ctx.exports`). Empty
-  // for a config worker, whose whole table is the Rust side's.
-  kj::Vector<kj::Rc<IoChannelFactory::SubrequestChannel>> subrequestChannels;
-  kj::Vector<kj::Rc<IoChannelFactory::ActorClassChannel>> actorClassChannels;
-  kj::Vector<kj::Rc<IoChannelFactory::RpcChannel>> rpcChannels;
   kj::Maybe<kj::String> accessBlobHeader;
   bool isDynamic = false;
 
@@ -197,7 +190,8 @@ class CompiledWorker::Impl final: public kj::Refcounted, private kj::TaskSet::Er
   void taskFailed(kj::Exception&& exception) override;
 };
 
-// The storage of a namespace: its directory (none in memory), the VFS, and the alarm scheduler.
+// The storage of a namespace: its directory (none in memory) and the VFS, through which the
+// actors' databases and the scheduler's (`server/alarm_store.rs`) open.
 class ActorStorage::Impl final: public kj::Refcounted {
  public:
   Impl(const WorkerFactory& factory,
@@ -205,7 +199,7 @@ class ActorStorage::Impl final: public kj::Refcounted {
       kj::String uniqueKey,
       ::rust::Box<ActorNamespaceHandle> actors);
 
-  // Declared first: the VFS's hooks and the alarm scheduler call into it.
+  // Declared first: the VFS's hooks call into it.
   ::rust::Box<ActorNamespaceHandle> actors;
   kj::Maybe<kj::Own<const kj::Directory>> directory;
   kj::Own<const kj::Directory> vfsDirectory;  // the in-memory directory when there is none
@@ -214,7 +208,6 @@ class ActorStorage::Impl final: public kj::Refcounted {
   kj::Own<const kj::Directory> sqliteDirectory;
   SqliteDatabase::Vfs vfs;
   kj::String uniqueKey;
-  kj::Own<AlarmScheduler> alarmScheduler;
 
   // The facet index of the root actor `rootKey`, read from disk for one operation; none when it
   // does not exist (so no facet can have storage).

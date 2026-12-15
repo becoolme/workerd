@@ -7,8 +7,8 @@
 #include "cpp-interop.h"
 
 #include <workerd/io/features.h>
+#include <workerd/io/worker-interface.capnp.h>
 #include <workerd/jsg/async-context.h>
-#include <workerd/jsg/dom-exception.h>
 #include <workerd/jsg/ser.h>
 #include <workerd/jsg/setup.h>
 #include <workerd/jsg/snapshot.h>
@@ -25,6 +25,7 @@
 
 #include <capnp/message.h>
 #include <kj/common.h>
+#include <kj/exception.h>
 #include <kj/map.h>
 
 using namespace kj_rs;
@@ -59,8 +60,9 @@ namespace {
 // protection key that it allocates as the platform is created. Only the allocating thread gets
 // access to the key, and threads inherit their access from the thread that creates them, so V8
 // must start before any thread that will use it. `--allow-natives-syntax` lets tests optimize
-// functions on demand to reach fast callbacks.
-::workerd::jsg::V8System v8System({"--allow-natives-syntax"});
+// functions on demand to reach fast callbacks, and `--js-immutable-arraybuffer`, which V8 stages
+// and workerd does not set, lets tests make immutable buffers, which C++ JSG handles.
+::workerd::jsg::V8System v8System({"--allow-natives-syntax", "--js-immutable-arraybuffer"});
 }  // namespace
 
 TestHarness::TestHarness(
@@ -244,6 +246,33 @@ EvalResult EvalContext::call_builtin_module(
   };
 }
 
+namespace {
+// Describes the types Rust registers, as the RTTI encoder does.
+struct DescribingModuleRegistry final: public ::workerd::rust::jsg::ModuleRegistry {
+  explicit DescribingModuleRegistry(::rust::Box<::workerd::rust::jsg::RttiContext> types)
+      : types(kj::mv(types)) {}
+  ~DescribingModuleRegistry() noexcept override = default;
+
+  void addBuiltinModule(::rust::Str,
+      ::workerd::rust::jsg::ModuleCallback,
+      ::workerd::rust::jsg::ModuleDescribeCallback,
+      ::workerd::rust::jsg::ModuleType) override {}
+
+  void addType(::workerd::rust::jsg::TypeDescribeCallback describe) override {
+    describe(*types);
+  }
+
+  ::rust::Box<::workerd::rust::jsg::RttiContext> types;
+};
+}  // namespace
+
+::rust::Vec<uint8_t> describe_registered_types(::rust::Slice<const uint8_t> flags,
+    ::rust::Fn<void(::workerd::rust::jsg::ModuleRegistry&)> registerTypes) {
+  DescribingModuleRegistry registry(::workerd::rust::jsg::new_rtti_context(flags));
+  registerTypes(registry);
+  return registry.types->encode("test");
+}
+
 void TestHarness::run_in_context(
     size_t data, ::rust::Fn<void(size_t, Isolate*, EvalContext&)> callback) const {
   isolate->runInLockScope([&](TestIsolate::Lock& lock) {
@@ -277,7 +306,7 @@ void TestHarness::run_in_context(
       zygote->runInLockScope([&](TestIsolate::Lock& lock) {
         auto realm = ::workerd::rust::jsg::realm_create(lock.v8Isolate, flags);
         ::workerd::jsg::WrappablesSerializeMetadata metadata;
-        uint32_t badTagFieldsCount = 0;
+        uint32_t unexpectedFieldsCount = 0;
         auto& isolateBase = IsolateBase::from(lock.v8Isolate);
         failure = kj::runCatchingExceptions([&] {
           v8::Global<v8::Context> contextHandle;
@@ -285,19 +314,18 @@ void TestHarness::run_in_context(
             auto jsContext = lock.newContext<TestContext>();
             auto context = jsContext.getHandle(lock);
             v8::Context::Scope contextScope(context);
-            isolateBase.setSnapshotDefaultContext(context, &badTagFieldsCount, &metadata);
+            isolateBase.setSnapshotDefaultContext(context, &unexpectedFieldsCount, &metadata);
             {
               EvalContext evalContext(lock.v8Isolate, context);
               topLevel(topLevelData, lock.v8Isolate, evalContext);
             }
             isolateBase.settleFinalizationRegistriesForSnapshot(lock);
-            isolateBase.removeRestoreTimeGlobalsBeforeSnapshot(lock, context);
             contextHandle = jsContext.extractContextGlobalForSnapshot();
           });
           auto rustTemplates =
               ::workerd::rust::jsg::pinResourceTemplatesIntoSnapshot(lock.v8Isolate);
           isolateBase.createSnapshotBlob(
-              kj::mv(contextHandle), kj::mv(rustTemplates), &badTagFieldsCount, &metadata);
+              kj::mv(contextHandle), kj::mv(rustTemplates), &unexpectedFieldsCount, &metadata);
         });
       });
       KJ_IF_SOME(e, failure) {
@@ -458,21 +486,22 @@ int64_t external_memory(Isolate* isolate) {
   return ::rust::String(serialized.begin(), serialized.size());
 }
 
+kj::Own<TestAsyncObject> new_test_async_object() {
+  return kj::heap<TestAsyncObject>();
+}
+
+void print_stack_trace_on_crash() {
+  kj::printStackTraceOnCrash();
+}
+
 size_t rust_wrappable_size() {
   return sizeof(::workerd::rust::jsg::Wrappable);
 }
 
-::workerd::rust::jsg::Local create_cpp_tagged_object(Isolate* isolate) {
+::workerd::rust::jsg::Local create_unwrapped_jsg_shaped_object(Isolate* isolate) {
   auto tmpl = v8::ObjectTemplate::New(isolate);
   tmpl->SetInternalFieldCount(::workerd::jsg::Wrappable::INTERNAL_FIELD_COUNT);
   auto obj = ::workerd::jsg::check(tmpl->NewInstance(isolate->GetCurrentContext()));
-
-  // Set the C++ wrappable tag (NOT the Rust tag) to simulate a C++ JSG object
-  auto tagAddress = const_cast<uint16_t*>(&::workerd::jsg::Wrappable::WORKERD_WRAPPABLE_TAG);
-  obj->SetAlignedPointerInInternalField(::workerd::jsg::Wrappable::WRAPPABLE_TAG_FIELD_INDEX,
-      tagAddress,
-      static_cast<v8::EmbedderDataTypeTag>(::workerd::jsg::Wrappable::WRAPPABLE_TAG_FIELD_INDEX));
-
   return ::workerd::rust::jsg::to_ffi(v8::Local<v8::Value>::Cast(obj));
 }
 
@@ -513,6 +542,59 @@ bool cpp_serialize(
   } catch (::workerd::jsg::JsExceptionThrown&) {
     return false;
   }
+}
+
+namespace {
+// Writes a marker for every function and Proxy, as an RPC ExternalHandler writes a stub for one.
+class AcceptingExternalHandler final: public ::workerd::jsg::Serializer::ExternalHandler {
+ public:
+  void serializeFunction(::workerd::jsg::Lock& js,
+      ::workerd::jsg::Serializer& serializer,
+      v8::Local<v8::Function> func) override {
+    serializer.writeRawUint32(MARKER);
+  }
+  void serializeProxy(::workerd::jsg::Lock& js,
+      ::workerd::jsg::Serializer& serializer,
+      v8::Local<v8::Proxy> proxy) override {
+    serializer.writeRawUint32(MARKER);
+  }
+
+ private:
+  static constexpr uint32_t MARKER = 0xe7e7;
+};
+}  // namespace
+
+bool cpp_serialize_with_external_handler(
+    Isolate* isolate, ::workerd::rust::jsg::Local value, ::rust::Vec<uint8_t>& result) {
+  auto& js = ::workerd::jsg::Lock::from(isolate);
+  try {
+    AcceptingExternalHandler handler;
+    ::workerd::jsg::Serializer serializer(js, {.externalHandler = handler});
+    serializer.write(js,
+        ::workerd::jsg::JsValue(::workerd::rust::jsg::local_from_ffi<v8::Value>(kj::mv(value))));
+    for (auto byte: serializer.release().data) {
+      result.push_back(byte);
+    }
+    return true;
+  } catch (::workerd::jsg::JsExceptionThrown&) {
+    return false;
+  }
+}
+
+::rust::Vec<uint32_t> cpp_reserved_serialization_tags() {
+  using Tag = ::workerd::rpc::SerializationTag;
+  static_assert(::workerd::jsg::SERIALIZATION_TAG_JS_SERIALIZABLE ==
+      static_cast<uint32_t>(Tag::JS_SERIALIZABLE));
+  static_assert(::workerd::jsg::SERIALIZATION_TAG_DOM_EXCEPTION_V3 ==
+      static_cast<uint32_t>(Tag::DOM_EXCEPTION_V3));
+  static_assert(::workerd::jsg::SERIALIZATION_TAG_QUOTA_EXCEEDED_ERROR ==
+      static_cast<uint32_t>(Tag::QUOTA_EXCEEDED_ERROR));
+  ::rust::Vec<uint32_t> tags;
+  for (auto tag: {Tag::INVALID, Tag::NATIVE_ERROR, Tag::JS_SERIALIZABLE, Tag::DOM_EXCEPTION_V3,
+         Tag::QUOTA_EXCEEDED_ERROR}) {
+    tags.push_back(static_cast<uint32_t>(tag));
+  }
+  return tags;
 }
 
 ::workerd::rust::jsg::MaybeLocal cpp_deserialize(
@@ -649,6 +731,12 @@ void run_in_async_context(Isolate* isolate,
 
 bool cpp_sees_root_frame(Isolate* isolate) {
   return ::workerd::jsg::AsyncContextFrame::current(isolate) == kj::none;
+}
+
+void set_array_buffer_detach_key(
+    ::workerd::rust::jsg::Local buffer, ::workerd::rust::jsg::Local key) {
+  ::workerd::rust::jsg::local_from_ffi<v8::ArrayBuffer>(kj::mv(buffer))
+      ->SetDetachKey(::workerd::rust::jsg::local_from_ffi<v8::Value>(kj::mv(key)));
 }
 
 }  // namespace rust::jsg_test

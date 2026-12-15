@@ -4,12 +4,16 @@ load("//:build/wd_test.bzl", "wd_test")
 # cache-cpp against the C++ implementation, cache-ts against the
 # TypeScript implementation. Both wire a loopback cache backend that
 # records puts for integrity verification.
+#
+# The C++ cells' @all-autogates variants leave out the ts-web-streams
+# autogate, which would swap in the TypeScript implementation.
 
 cache_suite_srcs = glob(["*.js"]) + ["cache-modules.capnp"]
 
 wd_test(
     size = "large",
     src = "cache-cpp.wd-test",
+    all_autogates_variant_excludes = ["ts-web-streams"],
     data = cache_suite_srcs,
 )
 
@@ -20,13 +24,22 @@ wd_test(
     data = cache_suite_srcs,
 )
 
-# Retains the clone-put regression under the original TransformStream alias.
+# Retain the clone-put regression under the original TransformStream alias,
+# in both implementations.
 # The all-compat-flags variant would enable streams_enable_constructors,
 # allowing the modern path selected by transformstream_enable_standard_constructor
 # and duplicating the main C++ cell.
 wd_test(
     size = "large",
     src = "cache-cpp-legacy.wd-test",
+    all_autogates_variant_excludes = ["ts-web-streams"],
+    data = cache_suite_srcs,
+    generate_all_compat_flags_variant = False,
+)
+
+wd_test(
+    size = "large",
+    src = "cache-ts-legacy.wd-test",
     data = cache_suite_srcs,
     generate_all_compat_flags_variant = False,
 )

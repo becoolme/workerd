@@ -8,6 +8,7 @@
 
 import { strictEqual, ok, throws } from 'node:assert';
 import { usingTsImpl } from 'which-impl';
+import { rejectionOf } from 'helpers';
 
 async function collectGarbage() {
   for (let i = 0; i < 3; i++) {
@@ -229,11 +230,28 @@ export const teeBranchesCollectedReleaseBacklog = {
   },
 };
 
-// One branch cancelled, the other collected (parity), observed in the same
-// job as the gc(), before any finalization callback can run: the
-// controller's own queries notice the collected consumer. Either branch may
-// be the survivor. enqueue() drops and desiredSize stays at the high-water
-// mark.
+// Collects the branch teeSurvivorBranchCollected leaves behind. A TypeScript
+// branch is a V8 heap object, which a synchronous gc() does not look for on
+// the native stack, so it is collected in the caller's job, before any
+// FinalizationRegistry callback can run. A C++ branch is a C++ heap object,
+// for which a synchronous gc() scans the native stack conservatively, so a
+// stale stack slot can keep it alive. The C++ implementation registers no
+// finalization callback, so its GC runs from a V8 task instead, queued
+// before yielding so that it runs before this test resumes.
+async function collectTeeSurvivor() {
+  if (usingTsImpl) {
+    gc();
+    return;
+  }
+  const collected = gc({ type: 'major', execution: 'async' });
+  await scheduler.wait(0);
+  await collected;
+}
+
+// One branch cancelled, the other collected (parity): the controller's own
+// queries notice the collected consumer, under TypeScript in the same job as
+// the gc(), before any finalization callback can run. Either branch may be
+// the survivor. enqueue() drops and desiredSize stays at the high-water mark.
 export const teeSurvivorBranchCollected = {
   async test() {
     for (const cancelFirst of [true, false]) {
@@ -252,7 +270,7 @@ export const teeSurvivorBranchCollected = {
         (cancelFirst ? a : b).cancel('bye');
       })();
       await scheduler.wait(1);
-      gc();
+      await collectTeeSurvivor();
       strictEqual(controller.desiredSize, 4, `cancelFirst=${cancelFirst}`);
       for (let i = 0; i < 16; i++) controller.enqueue(i);
       strictEqual(controller.desiredSize, 4, `cancelFirst=${cancelFirst}`);
@@ -368,5 +386,80 @@ export const sourceReleasedOnceEnded = {
         strictEqual(stream.locked, false, label);
       }
     }
+  },
+};
+
+// Starts reads on a stream whose only references the caller can keep are
+// the controller, the first reader and the read promises. The reads stay
+// pending across gc().
+function pendingReadsOnDroppedStream({ tee = false } = {}) {
+  let controller;
+  let cancelReason;
+  const rs = new ReadableStream({
+    start(c) {
+      controller = c;
+    },
+    cancel(reason) {
+      cancelReason = reason;
+    },
+  });
+  const branches = tee ? rs.tee() : [rs];
+  const readers = branches.map((b) => b.getReader());
+  return {
+    controller,
+    reads: readers.map((r) => r.read()),
+    reader: readers[0],
+    cancelReason: () => cancelReason,
+  };
+}
+
+// A pending read collected over, then errored by the held controller,
+// rejects with the error (parity), for a lone reader and for both tee
+// branches.
+export const pendingReadRejectsOnErrorAfterGc = {
+  async test() {
+    for (const tee of [false, true]) {
+      const { controller, reads } = pendingReadsOnDroppedStream({ tee });
+      await collectGarbage();
+      const boom = new Error('boom');
+      controller.error(boom);
+      for (const read of reads) {
+        strictEqual(await rejectionOf(read), boom, `tee=${tee}`);
+      }
+    }
+  },
+};
+
+// A pending read collected over, then canceled through its held reader,
+// resolves done, and the source sees the reason (parity).
+export const pendingReadSettlesOnCancelAfterGc = {
+  async test() {
+    const { reads, reader, cancelReason } = pendingReadsOnDroppedStream();
+    await collectGarbage();
+    await reader.cancel('bye');
+    const { value, done } = await reads[0];
+    ok(done);
+    strictEqual(value, undefined);
+    strictEqual(cancelReason(), 'bye');
+  },
+};
+
+// A body read (Response.text()) pending across gc() rejects when the held
+// controller errors the stream (parity).
+export const responseTextRejectsOnErrorAfterGc = {
+  async test() {
+    let controller;
+    const text = new Response(
+      new ReadableStream({
+        start(c) {
+          controller = c;
+        },
+      })
+    ).text();
+    await collectGarbage();
+    controller.enqueue(new TextEncoder().encode('partial'));
+    const boom = new Error('boom');
+    controller.error(boom);
+    strictEqual(await rejectionOf(text), boom);
   },
 };

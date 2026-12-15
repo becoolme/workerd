@@ -59,6 +59,7 @@ import {
   copyFile,
   realpathSync,
   mkdtempSync,
+  mkdtempDisposableSync,
   constants,
   promises,
   createWriteStream,
@@ -362,8 +363,15 @@ export const ftruncateTest = {
     const stat3 = fstatSync(fd, { bigint: true });
     strictEqual(stat3.size, 0n);
 
-    // Truncate to a negative size throws an error
-    throws(() => ftruncateSync(fd, -1), kErrOutOfRange);
+    // Like Node.js, a negative integer size truncates to 0, and a
+    // non-integer or non-number size still throws.
+    ftruncateSync(fd, 10);
+    ftruncateSync(fd, -1);
+    strictEqual(fstatSync(fd).size, 0);
+    throws(() => ftruncateSync(fd, -1.5), kErrOutOfRange);
+    throws(() => ftruncateSync(fd, 1.5), kErrOutOfRange);
+    throws(() => ftruncateSync(fd, -Infinity), kErrOutOfRange);
+    throws(() => ftruncateSync(fd, null), kErrInvalidArgType);
 
     {
       const { promise, resolve, reject } = Promise.withResolvers();
@@ -376,11 +384,20 @@ export const ftruncateTest = {
       await promise;
     }
 
-    {
-      throws(() => ftruncate(fd, -1, () => {}), {
-        code: 'ERR_OUT_OF_RANGE',
+    // An undefined or negative size truncates to 0.
+    for (const len of [undefined, -1]) {
+      ftruncateSync(fd, 5);
+      const { promise, resolve, reject } = Promise.withResolvers();
+      ftruncate(fd, len, (err) => {
+        if (err) return reject(err);
+        strictEqual(fstatSync(fd).size, 0);
+        resolve();
       });
+      await promise;
     }
+
+    throws(() => ftruncate(fd, -1.5, () => {}), kErrOutOfRange);
+    throws(() => ftruncate(fd, null, () => {}), kErrInvalidArgType);
 
     {
       throws(() => ftruncateSync(fd, 0xffffffff), {
@@ -429,8 +446,13 @@ export const truncateTest = {
     stat = statSync('/tmp/test.txt');
     strictEqual(stat.size, 0);
 
-    // Truncate to a negative size throws an error
-    throws(() => truncateSync('/tmp/test.txt', -1), kErrOutOfRange);
+    // Like Node.js, a negative integer size truncates to 0, and a
+    // non-integer or non-number size still throws.
+    truncateSync('/tmp/test.txt', 10);
+    truncateSync('/tmp/test.txt', -1);
+    strictEqual(statSync('/tmp/test.txt').size, 0);
+    throws(() => truncateSync('/tmp/test.txt', -1.5), kErrOutOfRange);
+    throws(() => truncateSync('/tmp/test.txt', null), kErrInvalidArgType);
 
     {
       const { promise, resolve, reject } = Promise.withResolvers();
@@ -443,7 +465,25 @@ export const truncateTest = {
       await promise;
     }
 
-    throws(() => truncate('/tmp/test.txt', -1), kErrOutOfRange);
+    // An undefined or negative size truncates to 0.
+    for (const len of [undefined, -1]) {
+      truncateSync('/tmp/test.txt', 5);
+      const { promise, resolve, reject } = Promise.withResolvers();
+      truncate('/tmp/test.txt', len, (err) => {
+        if (err) return reject(err);
+        strictEqual(statSync('/tmp/test.txt').size, 0);
+        resolve();
+      });
+      await promise;
+    }
+
+    throws(() => truncate('/tmp/test.txt', -1.5, () => {}), kErrOutOfRange);
+    throws(() => truncate('/tmp/test.txt', null, () => {}), kErrInvalidArgType);
+
+    truncateSync('/tmp/test.txt', 5);
+    await promises.truncate('/tmp/test.txt', -1);
+    strictEqual(statSync('/tmp/test.txt').size, 0);
+    await rejects(promises.truncate('/tmp/test.txt', -1.5), kErrOutOfRange);
   },
 };
 
@@ -1369,6 +1409,31 @@ export const fsRelativeSymlinkIgnoresCwdTest = {
     }
     strictEqual(readlinkSync('/tmp/cwd-link/sub/rel'), 'x.txt');
     strictEqual(readFileSync('/tmp/cwd-link/sub/rel', 'utf8'), 'x');
+  },
+};
+
+export const mkdtempDisposableChdirTest = {
+  async test() {
+    // The directory is removed by the path it was created at, even after the
+    // working directory changes.
+    mkdirSync('/tmp/disposable-cwd', { recursive: true });
+    process.chdir('/tmp/disposable-cwd');
+    let first, second;
+    try {
+      first = mkdtempDisposableSync('first.');
+      second = await promises.mkdtempDisposable('second.');
+      ok(existsSync(first.path));
+      ok(existsSync(second.path));
+      process.chdir(first.path);
+      await second.remove();
+      ok(!existsSync(second.path));
+      process.chdir('/tmp');
+      first.remove();
+      ok(!existsSync(first.path));
+      ok(existsSync('/tmp/disposable-cwd'));
+    } finally {
+      process.chdir('/bundle');
+    }
   },
 };
 

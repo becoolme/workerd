@@ -4,16 +4,18 @@
 // handle.
 //
 // The file semantics are done by a native context obtained from
-// utils.createFileSystemWriteContext(); this module owns only the stream
-// wiring. See FileSystemWriteContextHandle in src/workerd/api/filesystem.h.
+// nativeOps('filesystem').createFileSystemWriteContext(); this module owns only
+// the stream wiring. See FileSystemWriteContextHandle in
+// src/workerd/api/filesystem.h.
 //
 // CONSTRUCTION
 //
 // Nothing constructs this from JavaScript: the class has no user-reachable
 // constructor and instances come only from FileSystemFileHandle.createWritable().
 // That method is a C++ JSG method, so the TypeScript version is installed over
-// it on the prototype by main.ts, and createWritable() below is what runs. The
-// C++ createWritable() stays in place and is what runs when the flag is off.
+// it on the prototype by main-post.ts, through webstreams/installer, and
+// createWritable() below is what runs. The C++ createWritable() stays in place
+// and is what runs when the TypeScript streams are off.
 //
 // WRITES BYPASS THE QUEUE
 //
@@ -40,6 +42,7 @@ import type {
   WritableStream as WritableStreamType,
   WritableStreamDefaultWriter as WritableStreamDefaultWriterType,
 } from '../webstreams/types';
+import type { RuntimeClassHelpers } from '../runtime-class';
 
 const {
   DOMException,
@@ -50,9 +53,15 @@ const {
   TypeError,
 } = primordials;
 
-const { createFileSystemWriteContext } = utils;
+const { createFileSystemWriteContext } = nativeOps('filesystem');
 
-const { kNullProtoObject, kEnumerable } = require('webstreams/common');
+const {
+  kNullProtoObject,
+  kEnumerable,
+  UnderlyingSinkRecord,
+} = require('webstreams/common');
+const { markAsInternalClass, removeToStringTagUnlessFlagged } =
+  require('runtime-class') as RuntimeClassHelpers;
 
 const {
   WritableStream,
@@ -78,25 +87,26 @@ function isActualObject(value: unknown): boolean {
 class FileSystemWritableFileStream extends WritableStream<unknown> {
   #context: FileSystemWriteContext;
 
-  constructor(marker?: unknown, context?: FileSystemWriteContext) {
-    if (marker !== kConstruct) {
+  // A rest parameter, so that the constructor's length is 0, as WebIDL gives an
+  // interface without a constructor operation.
+  constructor(...args: [marker?: unknown, context?: FileSystemWriteContext]) {
+    if (args[0] !== kConstruct) {
       throw new TypeError('Illegal constructor');
     }
     // The sink closures capture the context rather than `this`, which is in its
     // temporal dead zone until super() returns.
-    const ctx = context as FileSystemWriteContext;
-    const sink = {
-      __proto__: kNullProtoObject,
-      write(chunk: unknown): Promise<void> {
-        return ctx.write(chunk as ArrayBuffer);
-      },
-      close(): Promise<void> {
-        return ctx.commit();
-      },
-      abort(): void {
+    const ctx = args[1] as FileSystemWriteContext;
+    // A record, as the webstreams' own sinks are: the stream is the runtime's,
+    // which a worker without streams_enable_constructors can make, as in C++.
+    const sink = new UnderlyingSinkRecord(
+      (): void => {
         ctx.discard();
-      },
-    } as UnderlyingSink<unknown>;
+      }, // abort
+      (): Promise<void> => ctx.commit(), // close
+      undefined, // start
+      undefined, // type
+      (chunk: unknown): Promise<void> => ctx.write(chunk as ArrayBuffer) // write
+    ) as UnderlyingSink<unknown>;
     super(sink);
     this.#context = ctx;
   }
@@ -136,10 +146,8 @@ class FileSystemWritableFileStream extends WritableStream<unknown> {
   }
 }
 
-// The tag is set unconditionally, as it is throughout the TypeScript streams
-// implementation. JSG instead gates it on the set_tostring_tag compat flag, so a
-// worker with a compatibility date before that flag's 2024-09-26 default sees a
-// tag here where the C++ implementation exposes none.
+// JSG sets the tag only under set_tostring_tag; without the flag, it is
+// removed below.
 ObjectDefineProperties(FileSystemWritableFileStream.prototype, {
   __proto__: kNullProtoObject,
   write: kEnumerable,
@@ -153,6 +161,11 @@ ObjectDefineProperties(FileSystemWritableFileStream.prototype, {
     configurable: true,
   },
 });
+// JSG's mark, which the C++ FileSystemWritableFileStream carries; see
+// markAsRuntimeClass().
+markAsInternalClass(FileSystemWritableFileStream.prototype);
+// main-post.ts loads this module, so the flags are known.
+removeToStringTagUnlessFlagged(FileSystemWritableFileStream.prototype);
 
 // Mirrors how JSG unwraps `jsg::Optional<FileSystemCreateWritableOptions>`:
 // undefined and null give an empty bag, any object has its field read with
@@ -171,7 +184,7 @@ function readKeepExistingData(options: unknown): boolean {
   return !!(options as { keepExistingData?: unknown }).keepExistingData;
 }
 
-// Installed over FileSystemFileHandle.prototype.createWritable by main.ts.
+// Installed over FileSystemFileHandle.prototype.createWritable by main-post.ts.
 //
 // Deliberately not an async function. JSG unwraps arguments before the method
 // body runs, so a bad option bag is a synchronous throw in C++, while a file

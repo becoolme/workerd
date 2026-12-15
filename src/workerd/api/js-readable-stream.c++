@@ -172,6 +172,14 @@ struct NativeCollection {
     return collectNativeSource(kj::mv(source), bound, declared);
   }
 
+  kj::Maybe<kj::ArrayPtr<const kj::byte>> tryGetBufferedBody() {
+    KJ_IF_SOME(bytes, source->tryGetBufferedBody()) {
+      // Let the collector handle limit and declared-length failures, including cancellation.
+      if (declared ? bytes.size() == bound : bytes.size() <= bound) return bytes;
+    }
+    return kj::none;
+  }
+
   static void signalEof(jsg::Lock& js, kj::Maybe<jsg::JsRef<jsg::JsFunction>>& onEof) {
     KJ_IF_SOME(resolve, onEof) {
       resolve.getHandle(js).call(js, js.undefined());
@@ -212,6 +220,11 @@ kj::Maybe<NativeCollection> tryExtractNativeSourceForCollection(
 template <typename Func>
 auto consumeReadableStreamArrayBuffer(jsg::Lock& js, jsg::JsObject obj, uint64_t limit, Func func) {
   KJ_IF_SOME(collection, tryExtractNativeSourceForCollection(js, obj, limit)) {
+    KJ_IF_SOME(bytes, collection.tryGetBufferedBody()) {
+      auto buffer = jsg::JsArrayBuffer::create(js, bytes);
+      NativeCollection::signalEof(js, collection.onEof);
+      return js.resolvedPromise(func(js, buffer));
+    }
     // The source may be fed by JavaScript in this isolate, so collecting it holds no pending
     // event; see awaitIoWithoutPendingEvent(). The legacy readAllBytes() waits the same way.
     return IoContext::current().awaitIoWithoutPendingEvent(js, collection.collect(),
@@ -229,11 +242,14 @@ auto consumeReadableStreamArrayBuffer(jsg::Lock& js, jsg::JsObject obj, uint64_t
   });
 }
 
-// The text of a body's bytes, with a UTF-8 byte order mark removed, as the legacy readAllText()
-// builds it: see JsReadableStream::text().
-kj::String consumedText(kj::ArrayPtr<const kj::byte> bytes) {
-  if (hasUtf8Bom(bytes)) {
-    bytes = bytes.slice(UTF8_BOM_SIZE);
+// The text of a body's bytes, as the legacy readAllText() builds it: under the
+// strip_bom_in_read_all_text compatibility flag, less a leading UTF-8 byte order mark. See
+// JsReadableStream::text().
+kj::String consumedText(jsg::Lock& js, kj::ArrayPtr<const kj::byte> bytes) {
+  KJ_IF_SOME(flags, FeatureFlags::tryGet(js)) {
+    if (flags.getStripBomInReadAllText() && hasUtf8Bom(bytes)) {
+      bytes = bytes.slice(UTF8_BOM_SIZE);
+    }
   }
   return kj::heapString(bytes.asChars());
 }
@@ -256,21 +272,26 @@ jsg::Promise<kj::String> getReadableStreamText(jsg::Lock& js, jsg::JsObject obj,
   // Collects bytes rather than decoded text, matching the legacy readAllText(): see
   // JsReadableStream::text(). Bytes collected in C++ never become an ArrayBuffer.
   KJ_IF_SOME(collection, tryExtractNativeSourceForCollection(js, obj, limit)) {
+    KJ_IF_SOME(bytes, collection.tryGetBufferedBody()) {
+      auto text = consumedText(js, bytes);
+      NativeCollection::signalEof(js, collection.onEof);
+      return js.resolvedPromise(kj::mv(text));
+    }
     // As in consumeReadableStreamArrayBuffer(), collecting holds no pending event.
     return IoContext::current().awaitIoWithoutPendingEvent(js, collection.collect(),
         [onEof = kj::mv(collection.onEof)](jsg::Lock& js, CollectedNativeBytes collected) mutable {
       NativeCollection::signalEof(js, onEof);
       if (collected.parts.size() == 1) {
         auto& part = collected.parts[0];
-        return consumedText(part.buffer.first(part.filled));
+        return consumedText(js, part.buffer.first(part.filled));
       }
       auto bytes = kj::heapArray<kj::byte>(collected.length);
       collected.copyTo(bytes);
-      return consumedText(bytes);
+      return consumedText(js, bytes);
     });
   }
   return consumeReadableStreamBuffer(js, obj, limit).then(js, [](jsg::Lock& js, jsg::Value record) {
-    return consumedText(consumedBuffer(js, record).asArrayPtr());
+    return consumedText(js, consumedBuffer(js, record).asArrayPtr());
   });
 }
 
@@ -558,6 +579,27 @@ kj::Promise<DeferredProxy<void>> pumpExtractedSource(
   return pumpOwnedSourceToSink(kj::mv(source), kj::mv(sink), end);
 }
 
+// The reason a queued pump gives its source when the destination goes away: the pump is dropped
+// before it settles, or the sink fails with a plain disconnect (see isPlainDisconnect()). When a
+// client disconnects, the drop, the sink's disconnect watch and a failed write race to cancel the
+// source, so all three report it this way, whichever comes first. A sink failure that carries a
+// JavaScript error, such as an RPC peer's cancel reason, gives the source that error instead. The
+// C++ streams' pump gives the source the sink's exception, which for a plain disconnect
+// JavaScript sees as "Network connection lost.", or, when the pump is dropped, undefined.
+kj::Exception destinationDisconnected() {
+  return JSG_KJ_EXCEPTION(
+      DISCONNECTED, DOMAbortError, "The stream's destination was disconnected.");
+}
+
+// Whether `exception` says only that the destination went away: a DISCONNECTED failure that
+// carries no JavaScript error, either tunneled or serialized as a cancel reason.
+bool isPlainDisconnect(const kj::Exception& exception) {
+  return exception.getType() == kj::Exception::Type::DISCONNECTED &&
+      !jsg::isTunneledException(exception.getDescription()) &&
+      exception.getDetail(jsg::TUNNELED_EXCEPTION_DETAIL_ID) == kj::none &&
+      exception.getDetail(SERIALIZED_CANCEL_REASON_DETAIL_ID) == kj::none;
+}
+
 // Writes one drained batch to the sink and, when this is the final batch, ends it.
 kj::Promise<void> queuedWriteStep(
     kj::Ptr<WritableStreamSink> sink, kj::Array<kj::Array<const kj::byte>> pieces, EndStream end) {
@@ -577,6 +619,11 @@ struct QueuedPumpState {
 
   jsg::JsRef<jsg::JsObject> reader;
   IoOwn<WritableStreamSink> sink;
+  // Set when a sink operation fails with a plain disconnect (see isPlainDisconnect()), so that the
+  // pump cancels the reader with destinationDisconnected() rather than the sink's exception. The
+  // pump itself still fails with the sink's exception, which is what its consumer sees. Set from
+  // within the operation's promise, through a weak reference to the state; see queuedPumpStep().
+  bool sinkDisconnected = false;
   // Wraps each sink operation so that dropping the pump can cancel the one in flight. Declared
   // after `sink` so that it is destroyed first.
   kj::Canceler writeCanceler;
@@ -621,7 +668,8 @@ void cancelReaderOfDroppedPump(IoContext::WeakRef& weakContext, jsg::JsRef<jsg::
         context
             .run([reader = kj::mv(reader)](Worker::Lock& lock) mutable -> kj::Promise<void> {
       jsg::Lock& js = lock;
-      auto result = webstreams::invokeMethod(js, reader.getHandle(js), "cancel"_kj, js.undefined());
+      auto reason = exceptionToCancelReason(js, destinationDisconnected());
+      auto result = webstreams::invokeMethod(js, reader.getHandle(js), "cancel"_kj, reason);
       KJ_IF_SOME(promise, JSG_TRY_CAST_PROMISE(result)) {
         return IoContext::current().awaitJs(js, js.toVoidPromise(promise));
       }
@@ -633,7 +681,7 @@ void cancelReaderOfDroppedPump(IoContext::WeakRef& weakContext, jsg::JsRef<jsg::
 // Awaits the queued pump's JS loop. Dropping the returned promise before the loop settles (for
 // example, because the client disconnected and the HTTP layer dropped the response body) cancels
 // the sink operation in flight, stops the loop from writing to or ending the sink, and cancels the
-// reader with an undefined reason, so that the source's cancel algorithm runs and it stops
+// reader with destinationDisconnected(), so that the source's cancel algorithm runs and it stops
 // producing data. Dropping the promise alone would do none of this: the JS loop, which owns the
 // pump state, would stay parked on its pending read, or go on writing to a sink nothing consumes.
 //
@@ -694,8 +742,17 @@ jsg::Promise<void> queuedPumpStep(jsg::Lock& js, kj::Rc<QueuedPumpState> state, 
       }
     }
 
-    auto writeStep = state->writeCanceler.wrap(queuedWriteStep(
-        state->sink->getPtr(), pieces.releaseAsArray(), done ? end : EndStream::NO));
+    // The continuation refers to the state weakly. A strong reference could make it the state's
+    // last owner and so destroy the canceler from within a promise the canceler wraps.
+    auto writeStep = state->writeCanceler.wrap(
+        queuedWriteStep(state->sink->getPtr(), pieces.releaseAsArray(), done ? end : EndStream::NO)
+            .catch_(
+                [weakState = state.downgrade()](kj::Exception&& exception) -> kj::Promise<void> {
+      KJ_IF_SOME(s, weakState.tryGet()) {
+        s.sinkDisconnected = isPlainDisconnect(exception);
+      }
+      return kj::mv(exception);
+    }));
     // The sink may be consumed by JavaScript in this isolate, such as HTMLRewriter's handlers, so
     // the write holds no pending event; see awaitIoWithoutPendingEvent(). The legacy pump writes
     // the same way.
@@ -730,7 +787,8 @@ kj::Promise<DeferredProxy<void>> pumpQueuedTsStream(jsg::Lock& js,
               [](kj::Exception&& exception) { return kj::mv(exception); })
           .then([weakContext = context.getWeakRef(), reader = reader.addRef(js)](
                     kj::Exception exception) mutable {
-    cancelReaderFromKj(*weakContext, kj::mv(reader), kj::mv(exception));
+    cancelReaderFromKj(*weakContext, kj::mv(reader),
+        isPlainDisconnect(exception) ? destinationDisconnected() : kj::mv(exception));
   }).eagerlyEvaluate(nullptr)));
 
   auto loop = queuedPumpStep(js, state.addRef(), end)
@@ -745,8 +803,10 @@ kj::Promise<DeferredProxy<void>> pumpQueuedTsStream(jsg::Lock& js,
     auto reason = jsg::JsValue(exception.getHandle(js));
     state->sink->abort(js.exceptionToKj(reason));
 
+    auto cancelReason =
+        state->sinkDisconnected ? exceptionToCancelReason(js, destinationDisconnected()) : reason;
     auto cancelResult =
-        webstreams::invokeMethod(js, state->reader.getHandle(js), "cancel"_kj, reason);
+        webstreams::invokeMethod(js, state->reader.getHandle(js), "cancel"_kj, cancelReason);
     KJ_IF_SOME(promise, JSG_TRY_CAST_PROMISE(cancelResult)) {
       promise.markAsHandled(js);
     }
@@ -788,7 +848,7 @@ namespace {
 // bootstrap's cpp_exports module. Otherwise the legacy C++ ReadableStream is used.
 JsReadableStream::StreamImpl newBackingStream(
     jsg::Lock& js, IoContext& ioContext, kj::Own<ReadableStreamSource> source) {
-  if (FeatureFlags::get(js).getTypeScriptImplementedStreams()) {
+  if (isTypeScriptStreamsEnabled(js)) {
     auto& handler = KJ_ASSERT_NONNULL(js.tryGetTypeHandler<jsg::Ref<ReadableStreamNativeSource>>());
     auto sourceObj = jsg::JsValue(
         handler.wrap(js, js.alloc<ReadableStreamNativeSource>(ioContext, kj::mv(source))));
@@ -850,7 +910,7 @@ JsReadableStream JsReadableStream::create(
 }
 
 JsReadableStream JsReadableStream::from(jsg::Lock& js, jsg::AsyncGenerator<jsg::Value> generator) {
-  if (!FeatureFlags::get(js).getTypeScriptImplementedStreams()) {
+  if (!isTypeScriptStreamsEnabled(js)) {
     return JsReadableStream(ReadableStream::from(js, kj::mv(generator)));
   }
 
@@ -922,7 +982,7 @@ JsReadableStream JsReadableStream::from(jsg::Lock& js, jsg::AsyncGenerator<jsg::
 
 JsReadableStream JsReadableStream::fromPull(
     jsg::Lock& js, kj::Function<jsg::Promise<kj::Maybe<jsg::Value>>(jsg::Lock&)> pull) {
-  if (!FeatureFlags::get(js).getTypeScriptImplementedStreams()) {
+  if (!isTypeScriptStreamsEnabled(js)) {
     UnderlyingSource underlyingSource;
     underlyingSource.pull = [pull = kj::mv(pull)](jsg::Lock& js,
                                 UnderlyingSource::Controller c) mutable -> jsg::Promise<void> {
@@ -979,7 +1039,7 @@ kj::Maybe<JsReadableStream> JsReadableStream::tryUnwrapTs(
   // Without the flag there is no TypeScript implementation (and no bootstrap export to
   // ask), so nothing can match. This also keeps the flag-off unwrap path allocation- and
   // JS-call-free.
-  if (!FeatureFlags::get(js).getTypeScriptImplementedStreams()) {
+  if (!isTypeScriptStreamsEnabled(js)) {
     return kj::none;
   }
   KJ_IF_SOME(obj, JSG_TRY_CAST_OBJECT(jsg::JsValue(handle))) {

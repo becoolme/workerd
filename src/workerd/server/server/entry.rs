@@ -6,19 +6,23 @@
 //! schedule.
 //!
 //! The command line (cli/lib.rs) parses the arguments into [`RunOptions`] and calls
-//! [`serve`] / [`test`] / [`bench`]. Each creates the event loop -- a `kj_rs_tokio::Runtime`, the
-//! KJ loop with tokio running whenever it sleeps -- has the C++ bootstrap
-//! (bootstrap.c++) set up the process (logging, perfetto, V8) and build the worker factory on that
-//! loop, then blocks on `server_serve` / `server_test` / `server_bench`, which run the server
+//! [`serve`] / [`test`] / [`bench`]. Each sets up the process's logging (`with_process_context`),
+//! creates the event loop -- a `kj_rs_tokio::Runtime`, the KJ loop with tokio running whenever it
+//! sleeps -- sets up the process (`process_start`: perfetto, autogates, V8; `process.rs` reads its
+//! settings out of the config), builds the loop's I/O (`loop_io_new`) and the worker factory on
+//! the process and that I/O (`factory_new`),
+//! then blocks on `server_serve` / `server_test` / `server_bench`, which run the server
 //! (`run.rs`). Every config error is printed, and the server then does not serve; unless
 //! `--watch` is on, in which case it serves what it can, waits for the config to change and the
 //! process re-executes itself.
 //!
 //! Exit: status 0 when the run completes, 1 if any error was reported or the run failed (the
-//! failure is printed as `*** Uncaught exception ***`). However the run ended, the factory has
-//! been dropped by then and, with it, V8 and the perfetto session. Unless `KJ_CLEAN_SHUTDOWN` is
-//! set the process ends right there, without running the remaining destructors, like
-//! `kj::ProcessContext::exit()`; with it, the Runtime is torn down and `main` returns the status.
+//! failure is printed as `*** Uncaught exception ***`). However the run ended, the factory, the
+//! loop's I/O and the process's handle have been dropped by then and, with them, V8 and the
+//! perfetto session.
+//! Unless `KJ_CLEAN_SHUTDOWN` is set the process ends right there, without running the remaining
+//! destructors, like `kj::ProcessContext::exit()`; with it, the Runtime is torn down and `main`
+//! returns the status.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -27,6 +31,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use futures::Stream;
+use futures::StreamExt;
 use futures::future::Either;
 use futures::future::LocalBoxFuture;
 use kj_rs::KjOwn;
@@ -39,6 +44,12 @@ use crate::config::Deployments;
 use crate::config::Factory;
 use crate::config::Reporter;
 use crate::log::Severity;
+use crate::multithread::MultithreadHost;
+use crate::process::BenchOptions;
+use crate::process::ServeOrTestOptions;
+use crate::process::TestOptions;
+use crate::process::command_options;
+use crate::process::config_settings;
 use crate::run::RunOptions;
 
 /// `--watch`: fails if watching does; a config change replaces the process with a fresh run of
@@ -48,16 +59,33 @@ pub type Watch = LocalBoxFuture<'static, Result<Infallible>>;
 /// Whether an error was reported (`error`): the exit status is then 1.
 static HAD_ERRORS: AtomicBool = AtomicBool::new(false);
 
+/// Threading mode for `workerd serve`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServeMode {
+    SingleThreaded,
+    Multithreaded,
+}
+
+enum CommandMode {
+    Serve(ServeMode),
+    Test(TestOptions),
+    Bench(BenchOptions),
+}
+
 /// Runs `workerd serve` (see the module doc); the exit status, if the process is to go on.
 pub fn serve(
     verbose: bool,
     config: Vec<u64>,
-    options: ffi::ServeOrTestOptions,
-    run_options: RunOptions,
+    options: ServeOrTestOptions,
+    mut run_options: RunOptions,
+    mode: ServeMode,
     watch: Option<Watch>,
 ) -> Result<i32> {
-    let command = move |factory, structured| server_serve(factory, run_options, watch, structured);
-    run(verbose, config, options, None, None, command)
+    let command = move |factory, structured, host| {
+        run_options.multithread_host = host;
+        server_serve(factory, run_options, watch, structured)
+    };
+    run(verbose, config, options, CommandMode::Serve(mode), command)
 }
 
 /// Runs `workerd test` (see the module doc); the exit status, if the process is to go on.
@@ -65,15 +93,16 @@ pub fn serve(
 pub fn test(
     verbose: bool,
     config: Vec<u64>,
-    options: ffi::ServeOrTestOptions,
-    test: ffi::TestOptions,
+    options: ServeOrTestOptions,
+    test: TestOptions,
     run_options: RunOptions,
     patterns: (String, String),
     watch: Option<Watch>,
 ) -> Result<i32> {
-    let command =
-        move |factory, structured| server_test(factory, run_options, patterns, watch, structured);
-    run(verbose, config, options, Some(test), None, command)
+    let command = move |factory, structured, _| {
+        server_test(factory, run_options, patterns, watch, structured)
+    };
+    run(verbose, config, options, CommandMode::Test(test), command)
 }
 
 /// Runs `workerd bench` (see the module doc); the exit status, if the process is to go on.
@@ -81,7 +110,7 @@ pub fn test(
 pub fn bench(
     verbose: bool,
     config: Vec<u64>,
-    options: ffi::ServeOrTestOptions,
+    options: ServeOrTestOptions,
     bench: bench::Options,
     run_options: RunOptions,
     patterns: (String, String),
@@ -89,7 +118,7 @@ pub fn bench(
 ) -> Result<i32> {
     let dates = bench.compat_dates()?;
     let process = bench.process(&dates);
-    let command = move |factory, structured| {
+    let command = move |factory, structured, _| {
         server_bench(
             factory,
             run_options,
@@ -99,67 +128,80 @@ pub fn bench(
             structured,
         )
     };
-    run(verbose, config, options, None, Some(process), command)
+    run(
+        verbose,
+        config,
+        options,
+        CommandMode::Bench(process),
+        command,
+    )
 }
 
 /// Runs `command`, a command that serves no config of its own (`workerd repl`).
 ///
 /// The process's logging is set up around it as for `serve`: the crash handler, and info logging
-/// if `verbose`. The command's result is the result.
+/// if `verbose`; logging is not structured. The command's result is the result.
 pub fn without_config(
     verbose: bool,
     command: impl FnOnce() -> Result<i32> + 'static,
 ) -> Result<i32> {
-    // An empty config, which asks for no structured logging.
-    let mut message = capnp::message::Builder::new_default();
-    message.init_root::<workerd_capnp::config::Builder>();
-    let config = capnp::serialize::write_message_to_words(&message)
-        .chunks_exact(8)
-        .map(|chunk| u64::from_ne_bytes(chunk.try_into().unwrap_or_default()))
-        .collect();
-    let command = Box::new(PendingCommand(Box::new(move |_, _| command())));
-    Ok(ffi::with_process_context(verbose, config, command)?)
+    let command = Box::new(PendingCommand(Box::new(command)));
+    Ok(ffi::with_process_context(verbose, false, command)?)
 }
 
 /// A command's Rust half, for the C++ frame that sets up the process's logging around it
-/// (`with_process_context`), which passes it the config and whether logging is structured.
-pub struct PendingCommand(Box<dyn FnOnce(Vec<u64>, bool) -> Result<i32>>);
+/// (`with_process_context`).
+pub struct PendingCommand(Box<dyn FnOnce() -> Result<i32>>);
 
 #[expect(
     clippy::boxed_local,
     reason = "the bridge hands an opaque Rust type to C++ and back as a Box"
 )]
-pub fn run_pending_command(
-    command: Box<PendingCommand>,
-    config: Vec<u64>,
-    structured_logging: bool,
-) -> Result<i32> {
-    (command.0)(config, structured_logging)
+pub fn run_pending_command(command: Box<PendingCommand>) -> Result<i32> {
+    (command.0)()
 }
 
-/// The process's schedule (see the module doc): the logging, the loop, the bootstrap, the
-/// command, the exit. `test` and `bench` are the bootstrap's options for those commands.
+/// The process's schedule (see the module doc): the logging, the loop, the process, the
+/// factory, the command, the exit.
 fn run<Fut: Future<Output = Result<()>> + 'static>(
     verbose: bool,
     config: Vec<u64>,
-    options: ffi::ServeOrTestOptions,
-    test: Option<ffi::TestOptions>,
-    bench: Option<ffi::BenchOptions>,
-    command: impl FnOnce(KjOwn<ffi::WorkerFactory>, bool) -> Fut + 'static,
+    options: ServeOrTestOptions,
+    mode: CommandMode,
+    command: impl FnOnce(KjOwn<ffi::WorkerFactory>, bool, Option<MultithreadHost>) -> Fut + 'static,
 ) -> Result<i32> {
-    let command = move |config, structured| {
+    let settings = config_settings(&config)?;
+    let structured = settings.structured_logging;
+    let command = move || {
         crate::log::set_structured(structured);
         let mut runtime = kj_rs_tokio::Runtime::new()?;
-        let factory = ffi::bootstrap(
-            runtime.context(),
-            config,
-            &options,
-            test.as_ref().into(),
-            bench.as_ref().into(),
-        )?;
-        // The command owns the factory and drops it when it completes (`shutdown`); if it does not
-        // complete, `block_on` drops it, and the factory with it, before returning.
-        let result = runtime.block_on(command(factory, structured));
+        let (test, bench, serve_options) = match mode {
+            CommandMode::Serve(ServeMode::SingleThreaded) => (None, None, None),
+            CommandMode::Serve(ServeMode::Multithreaded) => (None, None, Some(options.clone())),
+            CommandMode::Test(test) => (Some(test), None, None),
+            CommandMode::Bench(bench) => (None, Some(bench), None),
+        };
+        let (process_options, mut factory_options) =
+            command_options(settings, options, test, bench)?;
+        let process = ffi::process_start(&process_options)?;
+        let io = ffi::loop_io_new(runtime.context())?;
+        let host = serve_options.map(|serve_options| MultithreadHost {
+            process: process.clone(),
+            config: config.clone(),
+            serve_options,
+        });
+        factory_options.share_process_state = host.is_some();
+        let factory = ffi::factory_new(&process, io.clone(), config, &factory_options)?;
+        // The command owns the factory and drops it when it completes (`shutdown`), then the
+        // loop's I/O and the process's handle go after it: the factory holds both too, so each is
+        // torn down with whichever of its references goes last, V8 with the process. If the
+        // command does not complete, `block_on` drops all three before returning.
+        let result = runtime.block_on(async move {
+            let result = command(factory, structured, host).await;
+            drop(io);
+            drop(process);
+            result
+        });
         if let Err(failure) = result.and_then(|result| result) {
             let failure = ffi::exception_text(cxx::KjException::from(failure));
             let message = format!("*** Uncaught exception ***\n{failure}");
@@ -173,7 +215,7 @@ fn run<Fut: Future<Output = Result<()>> + 'static>(
         Ok(code)
     };
     let command = Box::new(PendingCommand(Box::new(command)));
-    Ok(ffi::with_process_context(verbose, config, command)?)
+    Ok(ffi::with_process_context(verbose, structured, command)?)
 }
 
 /// Reports an error -- a config error, failed tests, the run's failure -- and makes the exit
@@ -259,6 +301,14 @@ fn sigterm() -> impl Stream<Item = ()> {
         let received = signal.recv().await;
         Some(((), received.map(|()| signal)))
     })
+}
+
+/// The next drain signal (`sigterm`), on the inspector's thread (`factory_start_inspector`).
+///
+/// A Worker paused in the debugger blocks the thread that would take the signal and drain, so the
+/// inspector takes it too, and ends its sessions to resume the Worker.
+pub async fn drain_signal() {
+    std::pin::pin!(sigterm()).next().await;
 }
 
 /// `workerd serve`: serves `factory`'s config until SIGTERM drains it (or a `--watch` reload

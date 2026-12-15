@@ -4,6 +4,7 @@
 
 #include <workerd/jsg/jsg-test.h>
 #include <workerd/jsg/setup.h>
+#include <workerd/server/factory/single-tenant-policy.h>
 #include <workerd/server/factory/worker-factory.h>
 #include <workerd/server/server/bridge.rs.h>
 #include <workerd/server/workerd.capnp.h>
@@ -21,6 +22,7 @@
 #include <kj/compat/gzip.h>
 #include <kj/encoding.h>
 #include <kj/test.h>
+#include <kj/timer.h>
 
 #include <cstdlib>
 #include <filesystem>
@@ -29,6 +31,8 @@
 #if __linux__
 #include <unistd.h>
 #endif
+
+using namespace kj_rs;
 
 namespace workerd::server {
 namespace {
@@ -228,16 +232,15 @@ class TestStream {
     }
   }
 
-  void upgradeToWebSocket() {
-    send(R"(
-      GET / HTTP/1.1
-      Host: foo
-      Upgrade: websocket
-      Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==
-      Sec-WebSocket-Version: 13
-
-    )"_blockquote,
-        {});
+  void upgradeToWebSocket(kj::StringPtr path = "/"_kj, kj::SourceLocation loc = {}) {
+    send(kj::str("GET ", path,
+             " HTTP/1.1\n"
+             "Host: foo\n"
+             "Upgrade: websocket\n"
+             "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\n"
+             "Sec-WebSocket-Version: 13\n"
+             "\n"),
+        loc);
 
     recv(R"(
       HTTP/1.1 101 Switching Protocols
@@ -246,7 +249,7 @@ class TestStream {
       Sec-WebSocket-Accept: ICX+Yqv66kxgM0FcWaLWlFLwTAI=
 
     )"_blockquote,
-        {});
+        loc);
   }
 
   kj::AsyncIoStream& getStream() {
@@ -439,6 +442,9 @@ class Server: public kj::PtrTarget {
   void setTestCompatibilityDateOverride(kj::String date) {
     options->testCompatibilityDateOverride = kj::mv(date);
   }
+  void forceNewModuleRegistry() {
+    options->forceNewModuleRegistry = true;
+  }
   void enableDebugPort(kj::String addr) {
     debugPort = kj::str("loopback:", addr);
   }
@@ -462,7 +468,7 @@ class Server: public kj::PtrTarget {
                      .then([weakThis = addWeakToThis()]() {
       KJ_REQUIRE_NONNULL(weakThis.tryGet(), "test server destroyed before drain").get().drain();
     }).eagerlyEvaluate(nullptr);
-    return server.run(debugPort.asPtr().as<kj_rs::RustUncheckedUtf8>())
+    return server.run(debugPort.asPtr().as<RustUncheckedUtf8>())
         .attach(kj::mv(drain), reports(server));
   }
 
@@ -477,8 +483,7 @@ class Server: public kj::PtrTarget {
       kj::StringPtr entrypointPattern) {
     auto& server = start(v8System, config);
     return server
-        .test(servicePattern.as<kj_rs::RustUncheckedUtf8>(),
-            entrypointPattern.as<kj_rs::RustUncheckedUtf8>())
+        .test(servicePattern.as<RustUncheckedUtf8>(), entrypointPattern.as<RustUncheckedUtf8>())
         .attach(reports(server));
   }
 
@@ -494,14 +499,14 @@ class Server: public kj::PtrTarget {
     paramsMessage.setRoot(params);
     auto paramsWords = capnp::messageToFlatArray(paramsMessage);
     auto outcome = co_await server
-                       .bench(servicePattern.as<kj_rs::RustUncheckedUtf8>(),
-                           entrypointPattern.as<kj_rs::RustUncheckedUtf8>(),
+                       .bench(servicePattern.as<RustUncheckedUtf8>(),
+                           entrypointPattern.as<RustUncheckedUtf8>(),
                            kj::arrayPtr(reinterpret_cast<const uint64_t*>(paramsWords.begin()),
                                paramsWords.size())
-                               .as<kj_rs::Rust>())
+                               .as<Rust>())
                        .attach(reports(server));
     // A report can be larger than capnp's default traversal limit.
-    capnp::FlatArrayMessageReader reportMessage(asWords(kj::from<kj_rs::Rust>(outcome.report)),
+    capnp::FlatArrayMessageReader reportMessage(asWords(outcome.report.as<Kj>()),
         capnp::ReaderOptions{.traversalLimitInWords = kj::maxValue});
     report.setGroups(reportMessage.getRoot<bench::BenchReport>().getGroups());
     co_return outcome.passed;
@@ -510,10 +515,10 @@ class Server: public kj::PtrTarget {
   // The two ends of a connection to `addr`: the server's listener or the test take what the
   // other makes.
   kj::Own<kj::AsyncIoStream> connect(kj::StringPtr addr) {
-    return get().connect(addr.as<kj_rs::RustUncheckedUtf8>());
+    return get().connect(addr.as<RustUncheckedUtf8>());
   }
   kj::Promise<kj::Own<kj::AsyncIoStream>> accept(kj::StringPtr addr) {
-    return get().accept(addr.as<kj_rs::RustUncheckedUtf8>());
+    return get().accept(addr.as<RustUncheckedUtf8>());
   }
 
   // Takes the server apart. A service that still holds the factory afterwards is logged as an
@@ -552,16 +557,16 @@ class Server: public kj::PtrTarget {
     auto factory = kj::heap<WorkerFactory>(v8System, timer, monotonicClock, network, entropySource,
         fs, kj::mv(options),
         kj::arrayPtr(reinterpret_cast<const uint64_t*>(words.begin()), words.size())
-            .as<kj_rs::RustCopy>());
+            .as<RustCopy>());
     auto& started = *server.emplace(new_in_process_server(kj::mv(factory)));
     started.mock_internet();
     for (auto& [deployment, service]: deploymentServices) {
-      started.add_deployment_service(deployment.asPtr().as<kj_rs::RustUncheckedUtf8>(),
-          service.asPtr().as<kj_rs::RustUncheckedUtf8>());
+      started.add_deployment_service(
+          deployment.asPtr().as<RustUncheckedUtf8>(), service.asPtr().as<RustUncheckedUtf8>());
     }
     for (auto& [deployment, service]: skippedDeploymentServices) {
-      started.add_skipped_deployment_service(deployment.asPtr().as<kj_rs::RustUncheckedUtf8>(),
-          service.asPtr().as<kj_rs::RustUncheckedUtf8>());
+      started.add_skipped_deployment_service(
+          deployment.asPtr().as<RustUncheckedUtf8>(), service.asPtr().as<RustUncheckedUtf8>());
     }
     return started;
   }
@@ -692,6 +697,12 @@ class TestServer final: private kj::EntropySource {
 
   SentDatagram receiveUdp(kj::StringPtr addr);
 
+  // A TCP listener on a free loopback port, for a peer the server reaches through the kernel
+  // rather than a `loopback:` name.
+  kj::Own<kj::ConnectionReceiver> listenTcp() {
+    return kernelNetwork.parseAddress("127.0.0.1").wait(ws)->listen();
+  }
+
   // Try to connect to the address and return whether or not this connection attempt hangs,
   // i.e. a listener exists but connections are not being accepted. A connection is queued until
   // the listener takes it, so "hangs" is: a request on it gets no answer.
@@ -723,8 +734,9 @@ class TestServer final: private kj::EntropySource {
   void wait(size_t seconds) {
     auto delayPromise = timer.afterDelay(seconds * kj::SECONDS).eagerlyEvaluate(nullptr);
     while (!delayPromise.poll(ws)) {
-      // Since this test has no external I/O at all other than time, we know no events could
-      // possibly occur until the next timer event. So just advance directly to it and continue.
+      // Only virtual time advances here: the loop has run every event that was ready, so jump
+      // to the next timer event. I/O through the kernel that is still in flight is not waited
+      // for.
       timer.advanceTo(KJ_ASSERT_NONNULL(timer.nextEvent()));
     }
     delayPromise.wait(ws);
@@ -739,9 +751,10 @@ class TestServer final: private kj::EntropySource {
   kj::WaitScope& ws = io.getWaitScope();
 
  private:
-  // The sockets the test speaks UDP from. UDP is the one thing here that crosses the kernel.
-  kj_rs_io::TokioAsyncIoProvider udpProvider{io.getTimer()};
-  kj::Network& udpNetwork = udpProvider.getNetwork();
+  // The network the test reaches the server through the kernel on: the UDP sockets it speaks
+  // from, and the TCP listeners of peers the server dials by address (listenTcp()).
+  kj_rs_io::TokioAsyncIoProvider kernelProvider{io.getTimer()};
+  kj::Network& kernelNetwork = kernelProvider.getNetwork();
   // The port of each UDP socket of the config, by its address there.
   kj::HashMap<kj::String, uint> udpPorts;
   struct UdpPeer {
@@ -786,19 +799,25 @@ class TestServer final: private kj::EntropySource {
       if (service.isExternal()) {
         auto external = service.getExternal();
         external.setAddress(kj::str("loopback:", external.getAddress()));
+      } else if (service.isWorker()) {
+        auto engine = service.getWorker().getContainerEngine();
+        if (engine.isLocalDocker()) {
+          auto docker = engine.getLocalDocker();
+          docker.setSocketPath(kj::str("loopback:", docker.getSocketPath()));
+        }
       }
     }
     return capnp::clone(conf.asReader());
   }
 
   kj::Own<kj::DatagramPort> bindUdp() {
-    return udpNetwork.parseAddress("127.0.0.1").wait(ws)->bindDatagramPort();
+    return kernelNetwork.parseAddress("127.0.0.1").wait(ws)->bindDatagramPort();
   }
 
   // ---------------------------------------------------------------------------
   // implements Network
   //
-  // The network the factory's own clients dial through (Docker, the debug port): every address
+  // The network the factory's own clients dial through (the debug port): every address
   // is a name the server or the test listens on.
 
   class MockAddress final: public kj::NetworkAddress {
@@ -876,7 +895,8 @@ void TestServer::sendUdp(
   }
   std::swap(udpPeers[i], udpPeers.back());
   auto destination =
-      udpNetwork.parseAddress("127.0.0.1", KJ_REQUIRE_NONNULL(udpPorts.find(addr), addr)).wait(ws);
+      kernelNetwork.parseAddress("127.0.0.1", KJ_REQUIRE_NONNULL(udpPorts.find(addr), addr))
+          .wait(ws);
   udpPeers.back().port->send(content, *destination).wait(ws);
 }
 
@@ -995,8 +1015,14 @@ KJ_TEST("Server: UDP listener survives connect() handler exceptions") {
   }
 }
 
-// `compatibilityFlags` is a config list literal.
-void testClientDisconnectCancelsResponseBody(kj::StringPtr compatibilityFlags) {
+// How a test worker gets its streams implementation: the default, which the TS_WEB_STREAMS
+// autogate decides, or the TypeScript streams, through the typescript_implemented_streams flag.
+enum class StreamsSelection { DEFAULT, TYPESCRIPT_FLAG };
+
+void testClientDisconnectCancelsResponseBody(StreamsSelection streams) {
+  auto compatibilityFlags = streams == StreamsSelection::TYPESCRIPT_FLAG
+      ? R"(["typescript_implemented_streams"])"_kj
+      : "[]"_kj;
   TestServer test(singleWorker(kj::str(R"((
     compatibilityDate = "2024-10-01",
     compatibilityFlags = )"_kj,
@@ -1039,16 +1065,24 @@ void testClientDisconnectCancelsResponseBody(kj::StringPtr compatibilityFlags) {
     // Dropping the connection here disconnects the client while the body is still open.
   }
 
+  // The C++ streams cancel the source of a dropped pump with undefined; the TypeScript streams,
+  // with the AbortError they give a destination that went away. workerd's streams suite records
+  // the divergence (src/tests/streams/readable/AGENTS.md, divergence 38). The autogate is read
+  // here, once the server's config has initialized it.
+  bool typescriptStreams = streams == StreamsSelection::TYPESCRIPT_FLAG ||
+      util::Autogate::isEnabled(util::AutogateKey::TS_WEB_STREAMS);
   auto conn = test.connect("test-addr");
-  conn.httpGet200("/state", "canceled:undefined");
+  conn.httpGet200("/state",
+      typescriptStreams ? "canceled:AbortError: The stream's destination was disconnected."_kj
+                        : "canceled:undefined"_kj);
 }
 
 KJ_TEST("Server: client disconnect cancels a JavaScript ReadableStream response body") {
-  testClientDisconnectCancelsResponseBody("[]");
+  testClientDisconnectCancelsResponseBody(StreamsSelection::DEFAULT);
 }
 
 KJ_TEST("Server: client disconnect cancels a TypeScript-implemented ReadableStream response body") {
-  testClientDisconnectCancelsResponseBody(R"(["typescript_implemented_streams"])");
+  testClientDisconnectCancelsResponseBody(StreamsSelection::TYPESCRIPT_FLAG);
 }
 
 KJ_TEST("Server: serve basic Service Worker") {
@@ -1129,6 +1163,40 @@ KJ_TEST("Server: module registry enabled by date starts without experimental mod
 
   auto conn = test.connect("test-addr");
   conn.httpGet200("/", "date-default:true");
+}
+
+KJ_TEST("Server: a factory can force the new module registry over the worker's flags") {
+  auto config = [](kj::StringPtr flags) {
+    return singleWorker(kj::str(R"((
+    compatibilityDate = "2022-08-17",
+    compatibilityFlags = [)",
+        flags, R"(],
+    modules = [
+      ( name = "worker",
+        esModule =
+          `export default {
+          `  fetch() { return new Response("main:" + import.meta.main); }
+          `}
+      )
+    ]
+  ))"));
+  };
+
+  // The original registry has no `import.meta.main`.
+  {
+    TestServer test(config(""));
+    test.start();
+    auto conn = test.connect("test-addr");
+    conn.httpGet200("/", "main:undefined");
+  }
+  // Forced, the new registry is used by default and over the flag that disables it.
+  for (const auto& flags: {""_kj, "\"legacy_module_registry\""_kj}) {
+    TestServer test(config(flags));
+    test.server.forceNewModuleRegistry();
+    test.start();
+    auto conn = test.connect("test-addr");
+    conn.httpGet200("/", "main:true");
+  }
 }
 
 // Note: Python workers ignore the new_module_registry flag entirely — they
@@ -1813,6 +1881,57 @@ KJ_TEST("Server: WebCrypto bindings") {
       "Requested key usage \"verify\" does not match any usage listed in this CryptoKey.\n"
       "ec verification: true\n"
       "ec extractable? false, true");
+}
+
+KJ_TEST("Server: limit timeouts start at the call, not the last event loop poll") {
+  kj::EventLoop loop;
+  kj::WaitScope waitScope(loop);
+  kj::TimerImpl timer(kj::origin<kj::TimePoint>());
+  kj::TimerImpl clock(timer.now() + 500 * kj::MILLISECONDS);
+  WorkerTimerChannel channel(timer, clock);
+  auto timeout = channel.afterLimitTimeout(1 * kj::SECONDS);
+  timer.advanceTo(timer.now() + 1 * kj::SECONDS);
+  KJ_EXPECT(!timeout.poll(waitScope));
+  timer.advanceTo(clock.now() + 1 * kj::SECONDS);
+  KJ_EXPECT(timeout.poll(waitScope));
+}
+
+KJ_TEST("Server: EventSource schedules the exact retry delay and ignores malformed retry fields") {
+  TestServer test(singleWorker(R"((
+    compatibilityDate = "2025-01-01",
+    bindings = [(name = "self", service = "hello")],
+    modules = [(name = "main.js", esModule =
+      `export default {
+      `  async fetch(request, env) {
+      `    if (request.headers.get('Accept') === 'text/event-stream') {
+      `      const fields = decodeURIComponent(new URL(request.url).pathname.slice(1));
+      `      return new Response(fields + '\ndata:x\n\n', {
+      `        headers: { 'Content-Type': 'text/event-stream' },
+      `      });
+      `    }
+      `    const source = new EventSource(request.url, { fetcher: env.self });
+      `    await new Promise(resolve => { source.onerror = resolve; });
+      `    await new Promise(resolve => { source.onopen = resolve; });
+      `    source.close();
+      `    return new Response('reconnected');
+      `  }
+      `}
+    )]
+  ))"_kj));
+  test.start();
+  auto check = [&](kj::StringPtr path, size_t seconds) {
+    KJ_EXPECT_LOG(INFO, "The server disconnected.");
+    auto conn = test.connect("test-addr");
+    conn.sendHttpGet(path);
+    test.ws.poll();
+    auto delay = KJ_ASSERT_NONNULL(test.timer.nextEvent()) - test.timer.now();
+    KJ_ASSERT(delay == seconds * kj::SECONDS, path);
+    test.wait(seconds);
+    conn.recvHttp200("reconnected");
+  };
+  check("/retry:03000", 3);
+  check("/retry:3000%0Aretry:1000x", 3);
+  check("/retry:1000%0Aretry:5000x", 1);
 }
 
 KJ_TEST("Server: subrequest to default outbound") {
@@ -3125,6 +3244,665 @@ KJ_TEST("Server: named images and directory snapshots are not startup sources") 
   conn.httpGet200("/", "Container failed to start; Docker requests: 0");
 }
 
+// A Docker Engine the test plays, for the container client's handling of what Docker answers:
+// the test answers each request the client sends to `docker-addr`, and serves the networking
+// sidecar's API on a real TCP port, since the client reaches the sidecar through the kernel.
+class FakeDocker {
+ public:
+  explicit FakeDocker(TestServer& test): test(test), sidecarListener(test.listenTcp()) {}
+
+  // An HTTP message's start line, head and body.
+  struct Message {
+    kj::String line;
+    kj::String head;
+    kj::String body;
+
+    // The value of header `name`, if the head has it.
+    kj::Maybe<kj::String> header(kj::StringPtr name) const {
+      std::cmatch match;
+      if (!std::regex_search(head.cStr(), match,
+              std::regex(kj::str("\r\n", name, ": *([^\r]*)").cStr(), std::regex::icase))) {
+        return kj::none;
+      }
+      return kj::str(match[1].str().c_str());
+    }
+
+    void expectBody(kj::StringPtr pattern, kj::SourceLocation loc = {}) const {
+      KJ_EXPECT_AT(
+          std::regex_match(body.cStr(), std::regex(pattern.cStr())), loc, line, body, pattern);
+    }
+  };
+
+  struct Request: Message {
+    TestStream stream;
+
+    void respond(kj::StringPtr status, kj::StringPtr content = ""_kj) {
+      stream.send(kj::str(
+          "HTTP/1.1 ", status, "\r\nContent-Length: ", content.size(), "\r\n\r\n", content));
+    }
+  };
+
+  // The next request to Docker, whose request line must match `expected`; `{name}` stands for
+  // the container's name. The process-wide stale-volume scan a client may send first is
+  // answered on the way.
+  Request receive(kj::StringPtr expected, kj::SourceLocation loc = {}) {
+    for (;;) {
+      auto request = accept(test.server.accept("docker-addr"), "Docker request", loc);
+      if (!answeredScan(request)) {
+        check(request, expected, loc);
+        return request;
+      }
+    }
+  }
+
+  // Waits for the client to close `request`'s connection, which it does once it has read the
+  // answer. A test that advances virtual time right after answering the sidecar waits for this
+  // first: the answer crosses the kernel, and a timer the client sets on reading it would
+  // otherwise be set only after time has moved on.
+  void expectClosed(Request& request, kj::SourceLocation loc = {}) {
+    char c;
+    KJ_EXPECT_AT(
+        within(request.stream.getStream().tryRead(&c, 1, 1), "close", loc) == 0, loc, request.line);
+  }
+
+  // The next request to the sidecar's API.
+  Request receiveSidecar(kj::StringPtr expected, kj::SourceLocation loc = {}) {
+    auto request = accept(sidecarListener->accept(), "sidecar request", loc);
+    check(request, expected, loc);
+    return request;
+  }
+
+  // Fails if a request to Docker is waiting, saying `why` it should not be. A request through
+  // the kernel may still be in flight, so for the sidecar this cannot fail when it should,
+  // though it cannot fail when it should not.
+  void expectNoRequest(kj::StringPtr why = "unexpected request"_kj, kj::SourceLocation loc = {}) {
+    for (;;) {
+      auto promise = test.server.accept("docker-addr");
+      if (!promise.poll(test.ws)) return;
+      auto request = read(TestStream(test.ws, promise.wait(test.ws)));
+      if (!answeredScan(request)) {
+        KJ_FAIL_EXPECT_AT(loc, why, request.line);
+        return;
+      }
+    }
+  }
+  void expectNoSidecarRequest(kj::StringPtr why, kj::SourceLocation loc = {}) {
+    auto promise = sidecarListener->accept();
+    if (promise.poll(test.ws)) {
+      KJ_FAIL_EXPECT_AT(loc, why, read(TestStream(test.ws, promise.wait(test.ws))).line);
+    }
+  }
+
+  // The result of `promise`, which may wait on the kernel. The bound only matters to a failing
+  // test.
+  template <typename T>
+  T within(kj::Promise<T> promise, kj::StringPtr what, kj::SourceLocation loc = {}) {
+    return promise
+        .exclusiveJoin(test.io.getTimer().afterDelay(10 * kj::SECONDS).then([what, loc]() -> T {
+      KJ_FAIL_REQUIRE_AT(loc, "never came", what);
+    })).wait(test.ws);
+  }
+
+  // Reads one HTTP message, its head and its body (by `Content-Length` or chunked), from
+  // `stream`.
+  Message readMessage(kj::AsyncIoStream& stream, kj::SourceLocation loc = {}) {
+    auto text = readLine(stream, "\r\n\r\n", loc);
+    auto line = kj::str(text.first(KJ_ASSERT_NONNULL(text.find("\r\n"_kj))));
+    Message message{kj::mv(line), kj::mv(text), nullptr};
+    KJ_IF_SOME(encoding, message.header("Transfer-Encoding")) {
+      KJ_REQUIRE_AT(encoding == "chunked", loc, encoding);
+      kj::Vector<kj::String> chunks;
+      for (;;) {
+        auto size = readLine(stream, "\r\n", loc);
+        auto length = KJ_ASSERT_NONNULL(
+            kj::str("0x", size.first(size.size() - 2)).tryParseAs<size_t>(), size);
+        auto chunk = kj::heapString(length + 2);
+        within(stream.read(chunk.asBytes()), "chunk", loc);
+        if (length == 0) break;
+        chunks.add(kj::str(chunk.first(length)));
+      }
+      message.body = kj::strArray(chunks, "");
+      return message;
+    }
+    size_t length = 0;
+    KJ_IF_SOME(value, message.header("Content-Length")) {
+      length = KJ_ASSERT_NONNULL(value.tryParseAs<size_t>());
+    }
+    message.body = kj::heapString(length);
+    if (length > 0) within(stream.read(message.body.asBytes()), "message body", loc);
+    return message;
+  }
+
+  // Reads from `stream` up to and including `end`.
+  kj::String readLine(kj::AsyncIoStream& stream, kj::StringPtr end, kj::SourceLocation loc) {
+    kj::Vector<char> text;
+    while (
+        text.size() < end.size() || memcmp(text.end() - end.size(), end.begin(), end.size()) != 0) {
+      char c;
+      KJ_REQUIRE_AT(within(stream.tryRead(&c, 1, 1), "message", loc) == 1, loc,
+          "message ended early", kj::str(text.asPtr()));
+      text.add(c);
+    }
+    return kj::str(text.asPtr());
+  }
+
+  // The actor's question, when it starts, whether its container is running: not, unless
+  // `status` gives Docker's state.
+  void actorStarts(kj::StringPtr status = nullptr, kj::SourceLocation loc = {}) {
+    auto request = receive("GET /containers/[^/ ]+/json HTTP/1.1", loc);
+    auto path = request.line.slice("GET /containers/"_kj.size());
+    name = kj::str(path.first(KJ_ASSERT_NONNULL(path.findFirst('/'))));
+    if (status == nullptr) {
+      request.respond("404 Not Found");
+    } else {
+      request.respond("200 OK", kj::str(R"({"State":{"Status":")", status, R"("}})"));
+    }
+  }
+
+  // Answers a start() that succeeds: the egress listener, a fresh sidecar, the egress config,
+  // and the container.
+  void start(kj::SourceLocation loc = {}) {
+    sidecarStarts(loc);
+    sidecarConfigured(FULL_EGRESS_CONFIG, loc);
+    egressConfigUpdated(loc);
+    containerStarts(loc);
+  }
+
+  // The egress listener, then a fresh sidecar up to its inspection.
+  void sidecarStarts(kj::SourceLocation loc = {}) {
+    receive("GET /networks/bridge HTTP/1.1", loc).respond("200 OK", BRIDGE);
+    receive("DELETE /containers/{name}-proxy\\?force=true HTTP/1.1", loc).respond("404 Not Found");
+    receive("GET /networks/bridge HTTP/1.1", loc).respond("200 OK", BRIDGE);
+    receive("GET /networks/bridge HTTP/1.1", loc).respond("200 OK", BRIDGE);
+    auto create = receive("POST /containers/create\\?name={name}-proxy HTTP/1.1", loc);
+    create.respond("201 Created", R"({"Id":"sidecar"})");
+    sidecarCreate = kj::mv(create.body);
+    receive("POST /containers/{name}-proxy/start HTTP/1.1", loc).respond("204 No Content");
+    sidecarInspected(loc);
+  }
+
+  // The sidecar's inspection, which finds it running.
+  void sidecarInspected(kj::SourceLocation loc = {}) {
+    receive("GET /containers/{name}-proxy/json HTTP/1.1", loc)
+        .respond("200 OK",
+            kj::str(R"({"State":{"Status":"running"},"NetworkSettings":{"Ports":{"39001/tcp":)",
+                R"([{"HostIp":"0.0.0.0","HostPort":")", sidecarListener->getPort(), R"("}]}}})"));
+  }
+
+  // The sidecar's egress config, `pattern` its body, then the sidecar's CA certificate.
+  void sidecarConfigured(kj::StringPtr pattern = FULL_EGRESS_CONFIG, kj::SourceLocation loc = {}) {
+    auto config = receiveSidecar("PUT /egress HTTP/1.1", loc);
+    config.expectBody(pattern, loc);
+    config.respond("200 OK");
+    egressConfigs.add(kj::mv(config.body));
+    receiveSidecar("GET /ca HTTP/1.1", loc).respond("200 OK", "CERT");
+  }
+
+  // The egress config every start() pushes.
+  void egressConfigUpdated(kj::SourceLocation loc = {}) {
+    auto config = receiveSidecar("PUT /egress HTTP/1.1", loc);
+    config.expectBody(FULL_EGRESS_CONFIG, loc);
+    config.respond("200 OK");
+    egressConfigs.add(kj::mv(config.body));
+  }
+
+  // The container's creation and start.
+  void containerStarts(kj::SourceLocation loc = {}) {
+    auto create = receive("POST /containers/create\\?name={name} HTTP/1.1", loc);
+    create.respond("201 Created", R"({"Id":"container"})");
+    containerCreate = kj::mv(create.body);
+    receive("POST /containers/{name}/start HTTP/1.1", loc).respond("204 No Content");
+  }
+
+  // A container's removal: by a failed start(), destroy() or the client's shutdown.
+  void containerRemoved(kj::StringPtr suffix = ""_kj, kj::SourceLocation loc = {}) {
+    receive(kj::str("DELETE /containers/{name}", suffix, "\\?force=true HTTP/1.1"), loc)
+        .respond("204 No Content");
+    receive(kj::str("POST /containers/{name}", suffix, "/wait\\?condition=removed HTTP/1.1"), loc)
+        .respond("200 OK", R"({"StatusCode":0})");
+  }
+
+  // The runtime's own wait for the container, which it sends once the container is started or
+  // recovered. Hold it unanswered to keep the container running.
+  Request monitored(kj::SourceLocation loc = {}) {
+    return receive("POST /containers/{name}/wait HTTP/1.1", loc);
+  }
+
+  // The name Docker knows the container by, once the actor has started.
+  kj::String name;
+  // The bodies of the last creates of the sidecar and the container, and of each egress config.
+  kj::String sidecarCreate;
+  kj::String containerCreate;
+  kj::Vector<kj::String> egressConfigs;
+
+  // The bridge network. On Linux the egress listener binds the gateway's address, so it is the
+  // loopback address the test can reach.
+  static constexpr kj::StringPtr BRIDGE =
+      R"({"IPAM":{"Config":[{"Gateway":"127.0.0.1","Subnet":"172.17.0.0/16"}]}})"_kj;
+  // What a start() tells the sidecar: the egress listener's port, the DNS allow-list and
+  // whether the container may reach the internet.
+  static constexpr kj::StringPtr FULL_EGRESS_CONFIG =
+      R"(\{"port":[1-9][0-9]*,"dns":\{"allowHostnames":\[\]\},"internet":\{"enabled":false\}\})"_kj;
+  // What a recovered sidecar is told: only the egress listener's port.
+  static constexpr kj::StringPtr PORT_ONLY_EGRESS_CONFIG = R"(\{"port":[1-9][0-9]*\})"_kj;
+
+ private:
+  TestServer& test;
+  kj::Own<kj::ConnectionReceiver> sidecarListener;
+
+  Request accept(
+      kj::Promise<kj::Own<kj::AsyncIoStream>> promise, kj::StringPtr what, kj::SourceLocation loc) {
+    return read(TestStream(test.ws, within(kj::mv(promise), what, loc)), loc);
+  }
+
+  Request read(TestStream stream, kj::SourceLocation loc = {}) {
+    auto message = readMessage(stream.getStream(), loc);
+    return {kj::mv(message), kj::mv(stream)};
+  }
+
+  bool answeredScan(Request& request) {
+    if (!request.line.startsWith("GET /volumes?")) return false;
+    request.respond("404 Not Found");
+    return true;
+  }
+
+  // Stops the test at the first request that is not the one expected: what follows would only
+  // repeat the failure.
+  void check(const Message& request, kj::StringPtr expected, kj::SourceLocation loc) {
+    // A name is `workerd-` and a URI-encoded key, so it has no character a regex treats as
+    // special.
+    auto pattern = std::regex_replace(std::string(expected.cStr()), std::regex("\\{name\\}"),
+        std::string(name == nullptr ? "[^/ ]+" : name.cStr()));
+    KJ_REQUIRE_AT(
+        std::regex_match(request.line.cStr(), std::regex(pattern)), loc, request.line, expected);
+  }
+};
+
+// Durable Objects with containers on the Docker the test plays (FakeDocker). The request's path
+// names the scenario `Scenarios` runs; the response is what the scenario returns, or the error
+// it threw, marked if it is retryable.
+const kj::StringPtr FAKE_DOCKER_CONFIG = R"CONFIG((
+  services = [
+    ( name = "hello",
+      worker = (
+        compatibilityDate = "2026-08-01",
+        modules = [
+          ( name = "main.js",
+            esModule =
+              `import { DurableObject } from "cloudflare:workers";
+              `const settle = (promise) => promise.then((value) => `ok ${value}`, (error) =>
+              `    `${error.name}${error.retryable ? " (retryable)" : ""}: ${error.message}`);
+              `export default {
+              `  async fetch(request, env) {
+              `    return new Response(await settle(
+              `        env.ns.get(env.ns.idFromName("test")).fetch(request).then((r) => r.text())));
+              `  }
+              `}
+              `const snapshot = (id) => ({
+              `  directorySnapshots: [{snapshot: {id, size: 0, dir: "/data"}}],
+              `});
+              `export class Scenarios extends DurableObject {
+              `  async fetch(request) {
+              `    const scenario = new URL(request.url).pathname.slice(1);
+              `    return new Response(await settle(this[scenario](this.ctx.container)));
+              `  }
+              `  async running(container) {
+              `    return container.running;
+              `  }
+              `  async abort(container) {
+              `    this.ctx.abort(new Error("stopped"));
+              `  }
+              `  async retriedStart(container) {
+              `    const results = [];
+              `    for (const id of ["00000000-0000-4000-8000-00000000000a",
+              `                      "00000000-0000-4000-8000-00000000000b"]) {
+              `      container.start(snapshot(id));
+              `      results.push(await settle(container.monitor()));
+              `    }
+              `    return results.join("; ");
+              `  }
+              `  async startAndMonitor(container) {
+              `    container.start();
+              `    return container.monitor();
+              `  }
+              `  async destroyWithReason(container) {
+              `    await container.destroy(new Error("aborted"));
+              `    return "destroyed";
+              `  }
+              `  async restartAfterDestroy(container) {
+              `    container.start();
+              `    const monitor = settle(container.monitor());
+              `    await container.inspect();
+              `    await container.destroy();
+              `    const first = await monitor;
+              `    container.start();
+              `    return `${first}; ${await settle(container.monitor())}`;
+              `  }
+              `  async exec(container) {
+              `    container.start();
+              `    const process = await container.exec(["true"], {stdout: "ignore", stderr: "ignore"});
+              `    // exitCode is asked for later, so that the process's stdin ends without it.
+              `    await scheduler.wait(1000);
+              `    return `pid ${process.pid}, exit ${await process.exitCode}`;
+              `  }
+              `  async fetchPort(container) {
+              `    container.start();
+              `    const response = await container.getTcpPort(8080).fetch("http://container/");
+              `    return response.status;
+              `  }
+              `}
+          )
+        ],
+        bindings = [(name = "ns", durableObjectNamespace = "Scenarios")],
+        durableObjectNamespaces = [
+          ( className = "Scenarios",
+            uniqueKey = "scenarios",
+            container = (imageName = "app"),
+          ),
+        ],
+        durableObjectStorage = (inMemory = void),
+        containerEngine = (localDocker = (
+          socketPath = "docker-addr",
+          containerEgressInterceptorImage = "interceptor",
+        )),
+      )
+    ),
+  ],
+  sockets = [
+    ( name = "main", address = "test-addr", service = "hello" ),
+  ],
+))CONFIG"_kj;
+
+// A server on FAKE_DOCKER_CONFIG, running `scenario`. The server closes without the client's
+// shutdown cleanup having run, so the test need not answer it.
+struct FakeDockerTest {
+  explicit FakeDockerTest(kj::StringPtr scenario): test(FAKE_DOCKER_CONFIG), docker(test) {
+    test.server.allowExperimental();
+    test.start();
+    run(scenario);
+  }
+
+  // Runs `scenario` on a new connection, which becomes `conn`.
+  void run(kj::StringPtr scenario) {
+    conn = test.connect("test-addr");
+    KJ_ASSERT_NONNULL(conn).sendHttpGet(kj::str("/", scenario));
+  }
+
+  // The scenario's result, `expected`.
+  void expectResult(kj::StringPtr expected, kj::SourceLocation loc = {}) {
+    auto response = docker.readMessage(KJ_ASSERT_NONNULL(conn).getStream(), loc);
+    KJ_EXPECT_AT(response.line == "HTTP/1.1 200 OK", loc, response.line);
+    KJ_EXPECT_AT(response.body == expected, loc, response.body, expected);
+  }
+
+  TestServer test;
+  FakeDocker docker;
+  kj::Maybe<TestStream> conn;
+};
+
+KJ_TEST(
+    "Server: a container's start asks Docker in order, and wires the container to its sidecar") {
+  FakeDockerTest t("startAndMonitor");
+  t.docker.actorStarts();
+  t.docker.start();
+  // The sidecar sends the container's connections to the egress listener, whose port it is told,
+  // and the container shares the sidecar's network.
+  auto port = kj::str(t.docker.egressConfigs[0].slice(8).first(
+      KJ_ASSERT_NONNULL(t.docker.egressConfigs[0].findFirst(',')) - 8));
+  KJ_EXPECT(t.docker.sidecarCreate.contains(kj::str(R"("--http-egress-port",")", port, R"(")")),
+      t.docker.sidecarCreate, port);
+  KJ_EXPECT(t.docker.containerCreate.contains(R"("Image":"app")"), t.docker.containerCreate);
+  KJ_EXPECT(t.docker.containerCreate.contains(
+                kj::str(R"("NetworkMode":"container:)", t.docker.name, R"(-proxy")")),
+      t.docker.containerCreate);
+  t.docker.monitored().respond("200 OK", R"({"StatusCode":3})");
+  t.expectResult("ok Error: Container exited with unexpected exit code: 3");
+  t.docker.expectNoRequest();
+}
+
+KJ_TEST("Server: a container Docker restarts is running, and gets its sidecar back") {
+  FakeDockerTest t("running");
+  t.docker.actorStarts("restarting");
+  // A container that outlived the last server keeps its sidecar, which is pointed at this
+  // server's egress listener.
+  t.docker.sidecarInspected();
+  t.docker.receive("GET /networks/bridge HTTP/1.1").respond("200 OK", FakeDocker::BRIDGE);
+  t.docker.sidecarConfigured(FakeDocker::PORT_ONLY_EGRESS_CONFIG);
+  t.expectResult("ok ok true");
+  auto monitor = t.docker.monitored();
+  t.docker.expectNoRequest();
+}
+
+KJ_TEST("Server: a container's create retries while Docker still has the name") {
+  FakeDockerTest t("startAndMonitor");
+  t.docker.actorStarts();
+  t.docker.sidecarStarts();
+  t.docker.sidecarConfigured();
+  t.docker.egressConfigUpdated();
+  t.docker.receive("POST /containers/create\\?name={name} HTTP/1.1").respond("409 Conflict");
+  t.docker.containerRemoved();
+  t.docker.expectNoRequest("the retry waits 100 ms for Docker to release the name");
+  t.test.wait(1);
+  t.docker.containerStarts();
+  t.docker.monitored().respond("200 OK", R"({"StatusCode":0})");
+  t.expectResult("ok ok undefined");
+  t.docker.expectNoRequest();
+}
+
+KJ_TEST("Server: a container's create gives up after three retries") {
+  FakeDockerTest t("startAndMonitor");
+  t.docker.actorStarts();
+  t.docker.sidecarStarts();
+  t.docker.sidecarConfigured();
+  t.docker.egressConfigUpdated();
+  t.docker.receive("POST /containers/create\\?name={name} HTTP/1.1").respond("409 Conflict");
+  for (auto i KJ_UNUSED: kj::zeroTo(3)) {
+    t.docker.containerRemoved();
+    t.test.wait(1);
+    t.docker.receive("POST /containers/create\\?name={name} HTTP/1.1").respond("409 Conflict");
+  }
+  // The failed start removes the container.
+  t.docker.containerRemoved();
+  t.expectResult("ok Error: Container failed to start");
+  t.docker.expectNoRequest();
+}
+
+KJ_TEST("Server: a container Docker reports as already started fails to start") {
+  FakeDockerTest t("startAndMonitor");
+  t.docker.actorStarts();
+  t.docker.sidecarStarts();
+  t.docker.sidecarConfigured();
+  t.docker.egressConfigUpdated();
+  t.docker.receive("POST /containers/create\\?name={name} HTTP/1.1")
+      .respond("201 Created", R"({"Id":"container"})");
+  t.docker.receive("POST /containers/{name}/start HTTP/1.1").respond("304 Not Modified");
+  t.docker.containerRemoved();
+  t.expectResult("ok Error: Container failed to start");
+  t.docker.expectNoRequest();
+}
+
+KJ_TEST("Server: a new sidecar gets its egress config again until it takes it") {
+  FakeDockerTest t("startAndMonitor");
+  t.docker.actorStarts();
+  t.docker.sidecarStarts();
+  // The sidecar's HTTP server may not be up yet: the config is sent again 200 ms later.
+  auto refused = t.docker.receiveSidecar("PUT /egress HTTP/1.1");
+  refused.respond("503 Service Unavailable", "starting");
+  t.docker.expectClosed(refused);
+  t.docker.expectNoSidecarRequest("the config is sent again only after a pause");
+  t.test.wait(1);
+  t.docker.sidecarConfigured();
+  t.docker.egressConfigUpdated();
+  t.docker.containerStarts();
+  t.docker.monitored().respond("200 OK", R"({"StatusCode":0})");
+  t.expectResult("ok ok undefined");
+}
+
+KJ_TEST("Server: a new sidecar that never takes its egress config fails the start") {
+  FakeDockerTest t("startAndMonitor");
+  t.docker.actorStarts();
+  t.docker.sidecarStarts();
+  // Each attempt gets 2 s, and the next comes 200 ms after it; the tenth's failure is the
+  // start's, which the runtime logs. The attempts' requests stay unanswered, as a sidecar that
+  // hangs leaves them.
+  KJ_EXPECT_LOG(ERROR, "operation timed out");
+  kj::Vector<FakeDocker::Request> attempts;
+  for (auto i KJ_UNUSED: kj::zeroTo(10)) {
+    attempts.add(t.docker.receiveSidecar("PUT /egress HTTP/1.1"));
+    t.test.wait(3);
+  }
+  t.docker.expectNoSidecarRequest("ten attempts are all a sidecar gets");
+  // No container was created, so its removal finds none.
+  t.docker.receive("DELETE /containers/{name}\\?force=true HTTP/1.1").respond("404 Not Found");
+  t.expectResult("ok Error: Container failed to start");
+  t.docker.expectNoRequest();
+}
+
+KJ_TEST("Server: a destroyed container's sidecar serves the next start") {
+  FakeDockerTest t("restartAfterDestroy");
+  t.docker.actorStarts();
+  t.docker.start();
+  auto monitor = t.docker.monitored();
+  t.docker.receive("GET /containers/{name}/json HTTP/1.1")
+      .respond("200 OK", R"({"State":{"Status":"running"},"Config":{"Image":"app"}})");
+  t.docker.containerRemoved();
+  monitor.respond("200 OK", R"({"StatusCode":137})");
+  // The next start only tells the sidecar the egress config, then creates the container.
+  t.docker.egressConfigUpdated();
+  t.docker.containerStarts();
+  t.docker.monitored().respond("200 OK", R"({"StatusCode":0})");
+  t.expectResult("ok ok Error: Container exited with unexpected exit code: 137; ok undefined");
+  t.docker.expectNoRequest();
+}
+
+KJ_TEST("Server: destroy() cancels an in-flight start() and preserves its reason") {
+  FakeDockerTest t("startAndMonitor");
+  auto monitorConn = kj::mv(t.conn);
+  t.docker.actorStarts();
+  auto bridge = t.docker.receive("GET /networks/bridge HTTP/1.1");
+  t.run("destroyWithReason");
+  char c;
+  KJ_EXPECT(t.docker.within(bridge.stream.getStream().tryRead(&c, 1, 1), "cancellation") == 0);
+  // Canceling start() triggers its cleanup removal, then destroy() runs its own removal.
+  t.docker.receive("DELETE /containers/{name}\\?force=true HTTP/1.1").respond("404 Not Found");
+  t.docker.receive("DELETE /containers/{name}\\?force=true HTTP/1.1").respond("404 Not Found");
+  t.expectResult("ok ok destroyed");
+  t.conn = kj::mv(monitorConn);
+  t.expectResult("ok Error: aborted");
+  t.docker.expectNoRequest();
+}
+
+KJ_TEST("Server: a stopped actor's container is removed, then its sidecar") {
+  FakeDockerTest t("abort");
+  t.docker.actorStarts();
+  t.expectResult("Error: Error: stopped");
+  t.docker.containerRemoved();
+  t.docker.receive("DELETE /containers/{name}-proxy\\?force=true HTTP/1.1")
+      .respond("404 Not Found");
+  t.docker.expectNoRequest();
+}
+
+KJ_TEST("Server: the next actor of a container cancels the last one's cleanup") {
+  FakeDockerTest t("abort");
+  t.docker.actorStarts();
+  t.expectResult("Error: Error: stopped");
+  auto removal = t.docker.receive("DELETE /containers/{name}\\?force=true HTTP/1.1");
+  // The next actor's client cancels the removal rather than waiting for it, and asks whether
+  // the container is running.
+  t.run("running");
+  t.docker.actorStarts();
+  char c;
+  KJ_EXPECT(t.docker.within(removal.stream.getStream().tryRead(&c, 1, 1), "cancellation") == 0);
+  t.expectResult("ok ok false");
+  t.docker.expectNoRequest("the cancelled cleanup does not go on to the sidecar");
+}
+
+KJ_TEST("Server: a monitored container whose wait fails rejects with Docker's answer") {
+  FakeDockerTest t("startAndMonitor");
+  t.docker.actorStarts();
+  t.docker.start();
+  t.docker.monitored().respond("500 Internal Server Error", "boom");
+  t.expectResult("ok Error: Monitoring container failed with: 500 boom");
+  t.docker.expectNoRequest();
+}
+
+KJ_TEST(
+    "Server: a process without stdin sees it end, and its state is polled until Docker has it") {
+  FakeDockerTest t("exec");
+  t.docker.actorStarts();
+  t.docker.start();
+  auto monitor = t.docker.monitored();
+  t.docker.receive("POST /containers/{name}/exec HTTP/1.1")
+      .respond("201 Created", R"({"Id":"exec"})");
+  auto attach = t.docker.receive("POST /exec/exec/start HTTP/1.1");
+  attach.stream.send("HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n");
+  // Docker may report the exec before it has spawned the process: exec() asks again.
+  t.docker.receive("GET /exec/exec/json HTTP/1.1").respond("200 OK", R"({"Running":true,"Pid":0})");
+  t.docker.expectNoRequest("exec() asks again only after a pause");
+  t.test.wait(1);
+  t.docker.receive("GET /exec/exec/json HTTP/1.1")
+      .respond("200 OK", R"({"Running":true,"Pid":42})");
+  // Without a stdin option, the process's stdin ends at once, before the Worker asks for its
+  // exit code (a second later).
+  char c;
+  KJ_EXPECT(t.docker.within(attach.stream.getStream().tryRead(&c, 1, 1), "stdin's end") == 0);
+  attach.stream.getStream().shutdownWrite();
+  t.docker.expectNoRequest("nothing asks for the exit code yet");
+  // Then the exit code waits for Docker, whose state may lag behind the stream's end.
+  t.test.wait(1);
+  t.docker.receive("GET /exec/exec/json HTTP/1.1")
+      .respond("200 OK", R"({"Running":true,"Pid":42})");
+  t.docker.expectNoRequest("the exit code is asked for again only after a pause");
+  t.test.wait(1);
+  t.docker.receive("GET /exec/exec/json HTTP/1.1")
+      .respond("200 OK", R"({"Running":false,"Pid":42,"ExitCode":7})");
+  t.expectResult("ok ok pid 42, exit 7");
+  t.docker.expectNoRequest();
+}
+
+KJ_TEST("Server: a port the container does not listen on is a retryable disconnection") {
+  FakeDockerTest t("fetchPort");
+  t.docker.actorStarts();
+  t.docker.start();
+  auto monitor = t.docker.monitored();
+  auto connect = t.docker.receiveSidecar("CONNECT 127.0.0.1:8080 HTTP/1.1");
+  KJ_EXPECT(KJ_ASSERT_NONNULL(connect.header("X-Dst-Addr")) == "127.0.0.1:8080");
+  connect.respond("400 Bad Request");
+  t.expectResult("ok Error (retryable): Container is not listening to port 8080");
+}
+
+KJ_TEST("Server: a port the sidecar cannot reach fails with the sidecar's answer") {
+  FakeDockerTest t("fetchPort");
+  t.docker.actorStarts();
+  t.docker.start();
+  auto monitor = t.docker.monitored();
+  t.docker.receiveSidecar("CONNECT 127.0.0.1:8080 HTTP/1.1").respond("502 Bad Gateway", "nope");
+  t.expectResult(
+      "ok Error: Connecting to container port through proxy-everything failed: [502] Bad Gateway "
+      "nope");
+}
+
+KJ_TEST("Server: a failed container start keeps the turn while it removes its container") {
+  FakeDockerTest t("retriedStart");
+  t.docker.actorStarts();
+  // Each start fails on its snapshot's missing volume, then removes its container. monitor()
+  // waits for the removal, so the start after it sends nothing while the removal runs.
+  for (auto id: {"a"_kj, "b"_kj}) {
+    t.docker
+        .receive(kj::str(
+            "GET /volumes/workerd-snap-00000000-0000-4000-8000-00000000000", id, " HTTP/1.1"))
+        .respond("404 Not Found");
+    auto removal = t.docker.receive("DELETE /containers/{name}\\?force=true HTTP/1.1");
+    t.docker.expectNoRequest("a Docker request came while a failed start removed its container");
+    removal.respond("204 No Content");
+    auto wait = t.docker.receive("POST /containers/{name}/wait\\?condition=removed HTTP/1.1");
+    t.docker.expectNoRequest("a Docker request came while a failed start removed its container");
+    wait.respond("200 OK", R"({"StatusCode":0})");
+  }
+  t.expectResult("ok ok Error: Container failed to start; Error: Container failed to start");
+  t.docker.expectNoRequest();
+}
+
 KJ_TEST("Server: call queue handler on service binding") {
   TestServer test(R"((
     services = [
@@ -4074,6 +4852,73 @@ KJ_TEST("Server: a tail worker gets the outcome of an onHibernate handler that r
   tail.send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
 }
 
+KJ_TEST("Server: a tail worker gets canceled when an onHibernate handler is aborted") {
+  TestServer test(R"((
+    services = [
+      (name = "main", worker = (
+        compatibilityDate = "2026-01-01",
+        compatibilityFlags = ["experimental", "unsafe_module"],
+        modules = [(name = "main.js", esModule =
+          `import { DurableObject } from "cloudflare:workers";
+          `import { onHibernate } from "cloudflare:durable-objects";
+          `import unsafe from "workerd:unsafe";
+          `// Named "test" to also verify that a Durable Object class of that name is still traced.
+          `export class test extends DurableObject {
+          `  fetch() { return new Response("OK"); }
+          `  async [onHibernate]() {
+          `    await this.env.GATE.fetch("http://hook/");
+          `  }
+          `}
+          `export default {
+          `  async fetch(request, env) {
+          `    if (new URL(request.url).pathname === "/abort") {
+          `      await unsafe.abortAllDurableObjects();
+          `      return new Response("aborted");
+          `    }
+          `    return env.NS.getByName("actor").fetch(request);
+          `  }
+          `};
+        )],
+        bindings = [
+          (name = "NS", durableObjectNamespace = "test"),
+          (name = "GATE", service = "gate"),
+        ],
+        durableObjectNamespaces = [(className = "test", uniqueKey = "on-hibernate-abort-tail")],
+        durableObjectStorage = (inMemory = void),
+        tails = ["tail"],
+      )),
+      (name = "tail", worker = (
+        compatibilityDate = "2026-01-01",
+        modules = [(name = "main.js", esModule =
+          `export default {
+          `  async tail(traces, env) {
+          `    for (const trace of traces.filter((trace) => trace.event.reason)) {
+          `      await env.OUT.fetch(`http://tail/${trace.event.reason}/${trace.outcome}`);
+          `    }
+          `  }
+          `};
+        )],
+        bindings = [(name = "OUT", service = "tail-out")],
+      )),
+      (name = "gate", external = (address = "hook-addr")),
+      (name = "tail-out", external = (address = "tail-addr")),
+    ],
+    sockets = [(name = "http", address = "test-addr", service = "main")],
+  ))"_kj);
+  test.server.allowExperimental();
+  test.start();
+  test.connect("test-addr").httpGet200("/", "OK");
+
+  test.wait(10);
+  auto hook = test.receiveSubrequest("hook-addr");
+  hook.recvRegex("GET / HTTP/1.1\n[\\s\\S]*\n\n");
+  test.connect("test-addr").httpGet200("/abort", "aborted");
+
+  auto tail = test.receiveSubrequest("tail-addr");
+  tail.recvRegex("GET /inactive/canceled HTTP/1.1\n[\\s\\S]*\n\n");
+  tail.send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+}
+
 KJ_TEST("Server: a stub that onHibernate restores reaches the actor's next instance") {
   TestServer test(R"((
     services = [
@@ -4136,6 +4981,193 @@ KJ_TEST("Server: a stub that onHibernate restores reaches the actor's next insta
   // Waits for the retirement, then starts the next instance.
   test.connect("test-addr").httpGet200("/", "OK");
   test.connect("test-addr").httpGet200("/call", "2:report");
+}
+
+KJ_TEST("Server: onHibernate flushes ws.send() and ws.close() after storage writes") {
+  TestServer test(R"((
+    services = [
+      (name = "main", worker = (
+        compatibilityDate = "2026-01-01",
+        compatibilityFlags = ["experimental"],
+        modules = [(name = "main.js", esModule =
+          `import { DurableObject } from "cloudflare:workers";
+          `import { onHibernate } from "cloudflare:durable-objects";
+          `let nextInstance = 0;
+          `export class Actor extends DurableObject {
+          `  instance = ++nextInstance;
+          `  async fetch(request) {
+          `    const path = new URL(request.url).pathname;
+          `    if (path === "/ws-send" || path === "/ws-close") {
+          `      const [client, server] = Object.values(new WebSocketPair());
+          `      this.ctx.acceptWebSocket(server, [path.slice(1)]);
+          `      return new Response(null, { status: 101, webSocket: client });
+          `    }
+          `    const checkpoint = await this.ctx.storage.get("checkpoint") ?? "none";
+          `    return new Response(`${this.instance}:${checkpoint}`);
+          `  }
+          `  webSocketMessage(ws, message) {
+          `    ws.send(`echo:${this.instance}:${message}`);
+          `  }
+          `  [onHibernate]() {
+          `    this.ctx.storage.put("checkpoint", `saved-${this.instance}`);
+          `    for (const ws of this.ctx.getWebSockets("ws-send")) {
+          `      ws.send(`hibernating-${this.instance}`);
+          `    }
+          `    for (const ws of this.ctx.getWebSockets("ws-close")) {
+          `      ws.send(`goodbye-${this.instance}`);
+          `      ws.close(1000, "hibernating");
+          `    }
+          `  }
+          `}
+          `export default {
+          `  fetch(request, env) {
+          `    return env.NS.getByName("test").fetch(request);
+          `  }
+          `};
+        )],
+        bindings = [(name = "NS", durableObjectNamespace = "Actor")],
+        durableObjectNamespaces = [(className = "Actor", uniqueKey = "on-hibernate-ws")],
+        durableObjectStorage = (localDisk = "my-disk"),
+      )),
+      (name = "my-disk", disk = (path = "../../do-storage", writable = true)),
+    ],
+    sockets = [(name = "http", address = "test-addr", service = "main")],
+  ))"_kj);
+  test.root->openSubdir(kj::Path({"do-storage"_kj}), kj::WriteMode::CREATE);
+  test.server.allowExperimental();
+  test.start();
+
+  auto sendWs = test.connect("test-addr");
+  sendWs.upgradeToWebSocket("/ws-send");
+
+  auto closeWs = test.connect("test-addr");
+  closeWs.upgradeToWebSocket("/ws-close");
+
+  test.wait(10);
+
+  sendWs.recvWebSocket("hibernating-1");
+  closeWs.recvWebSocket("goodbye-1");
+  closeWs.recvWebSocketClose(1000);
+
+  // The non-closed WebSocket stayed hibernated and wakes a fresh instance when it sends a message.
+  sendWs.send(kj::str("\x81\x04", "ping"_kj));
+  sendWs.recvWebSocket("echo:2:ping");
+
+  // Storage write from onHibernate was flushed and is visible to instance 2.
+  test.connect("test-addr").httpGet200("/state", "2:saved-1");
+}
+
+KJ_TEST("Server: onHibernate gives up on a stalled WebSocket drain after its timeout") {
+  TestServer test(R"((
+    services = [
+      (name = "main", worker = (
+        compatibilityDate = "2026-01-01",
+        compatibilityFlags = ["experimental"],
+        modules = [(name = "main.js", esModule =
+          `import { DurableObject } from "cloudflare:workers";
+          `import { onHibernate } from "cloudflare:durable-objects";
+          `let nextInstance = 0;
+          `export class Actor extends DurableObject {
+          `  instance = ++nextInstance;
+          `  fetch() { return new Response(`${this.instance}`); }
+          `  [onHibernate]() {
+          `    // Sending to a WebSocketPair whose peer never accepts stalls pump() indefinitely.
+          `    const [client, server] = Object.values(new WebSocketPair());
+          `    this.stalledPeer = client;
+          `    server.accept();
+          `    server.send("stalled");
+          `  }
+          `}
+          `export default {
+          `  fetch(request, env) {
+          `    return env.NS.getByName("test").fetch(request);
+          `  }
+          `};
+        )],
+        bindings = [(name = "NS", durableObjectNamespace = "Actor")],
+        durableObjectNamespaces = [(className = "Actor", uniqueKey = "on-hibernate-ws-stall")],
+        durableObjectStorage = (localDisk = "my-disk"),
+      )),
+      (name = "my-disk", disk = (path = "../../do-storage", writable = true)),
+    ],
+    sockets = [(name = "http", address = "test-addr", service = "main")],
+  ))"_kj);
+  test.root->openSubdir(kj::Path({"do-storage"_kj}), kj::WriteMode::CREATE);
+  test.server.allowExperimental();
+  test.start();
+
+  test.connect("test-addr").httpGet200("/", "1");
+
+  // Idle timeout runs onHibernate, then flushAfterOnHibernate() waits up to 2s on the stalled pump.
+  test.wait(10);
+  KJ_EXPECT_LOG(WARNING, "onHibernate WebSocket drain exceeded its allowed time");
+  test.wait(2);
+
+  // The timeout is best-effort: hibernation finishes and the next request reaches a fresh instance.
+  test.connect("test-addr").httpGet200("/", "2");
+}
+
+KJ_TEST("Server: aborted onHibernate drops queued ws.send()") {
+  TestServer test(R"((
+    services = [
+      (name = "main", worker = (
+        compatibilityDate = "2026-01-01",
+        compatibilityFlags = ["experimental", "unsafe_module"],
+        modules = [(name = "main.js", esModule =
+          `import { DurableObject } from "cloudflare:workers";
+          `import { onHibernate } from "cloudflare:durable-objects";
+          `import unsafe from "workerd:unsafe";
+          `export class Actor extends DurableObject {
+          `  async fetch(request) {
+          `    const path = new URL(request.url).pathname;
+          `    if (path === "/ws") {
+          `      const [client, server] = Object.values(new WebSocketPair());
+          `      this.ctx.acceptWebSocket(server);
+          `      return new Response(null, { status: 101, webSocket: client });
+          `    }
+          `    return new Response(await this.ctx.storage.get("checkpoint") ?? "none");
+          `  }
+          `  [onHibernate]() {
+          `    this.ctx.storage.put("checkpoint", "should-not-flush");
+          `    for (const ws of this.ctx.getWebSockets()) {
+          `      ws.send("should-not-deliver");
+          `    }
+          `    this.ctx.abort("boom");
+          `  }
+          `}
+          `export default {
+          `  async fetch(request, env) {
+          `    const path = new URL(request.url).pathname;
+          `    if (path === "/evict") {
+          `      try {
+          `        await unsafe.evict(env.NS.getByName("test"));
+          `        return new Response("evicted");
+          `      } catch {
+          `        return new Response("aborted");
+          `      }
+          `    }
+          `    return env.NS.getByName("test").fetch(request);
+          `  }
+          `};
+        )],
+        bindings = [(name = "NS", durableObjectNamespace = "Actor")],
+        durableObjectNamespaces = [(className = "Actor", uniqueKey = "on-hibernate-ws-abort")],
+        durableObjectStorage = (localDisk = "my-disk"),
+      )),
+      (name = "my-disk", disk = (path = "../../do-storage", writable = true)),
+    ],
+    sockets = [(name = "http", address = "test-addr", service = "main")],
+  ))"_kj);
+  test.root->openSubdir(kj::Path({"do-storage"_kj}), kj::WriteMode::CREATE);
+  test.server.allowExperimental();
+  test.start();
+
+  auto wsConn = test.connect("test-addr");
+  wsConn.upgradeToWebSocket("/ws");
+
+  test.connect("test-addr").httpGet200("/evict", "aborted");
+  KJ_EXPECT(wsConn.isEof());
+  test.connect("test-addr").httpGet200("/state", "none");
 }
 
 KJ_TEST("Server: Durable Objects (ephemeral) eviction") {
@@ -4699,9 +5731,97 @@ KJ_TEST("Server: Durable Objects websocket hibernation") {
   KJ_EXPECT(wsConn.isEof());
 }
 
+KJ_TEST("Server: Durable Objects websocket close() persists across hibernations") {
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2023-08-17",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export default {
+                `  async fetch(request, env) {
+                `    let id = env.ns.idFromName("closed-across-hibernation");
+                `    return await env.ns.get(id).fetch(request);
+                `  }
+                `}
+                `
+                `export class MyActorClass {
+                `  constructor(state) {
+                `    this.state = state;
+                `    // Counts requests served by this instance. A count of 1 on a later request
+                `    // shows the actor was evicted and constructed again in between.
+                `    this.reqCount = 0;
+                `  }
+                `
+                `  async fetch(request) {
+                `    this.reqCount += 1;
+                `    if (request.url.endsWith("/")) {
+                `      let pair = new WebSocketPair();
+                `      this.state.acceptWebSocket(pair[1]);
+                `      return new Response(null, {status: 101, webSocket: pair[0]});
+                `    }
+                `
+                `    let [ws] = this.state.getWebSockets();
+                `    if (request.url.endsWith("/close")) {
+                `      ws.close(1000, "closed by DO");
+                `    }
+                `    let sendThrew = false;
+                `    try { ws.send("sent after close"); } catch (e) { sendThrew = true; }
+                `    return new Response(
+                `        `readyState=${ws.readyState} sendThrew=${sendThrew} reqCount=${this.reqCount}`);
+                `  }
+                `}
+            )
+          ],
+          bindings = [(name = "ns", durableObjectNamespace = "MyActorClass")],
+          durableObjectNamespaces = [
+            ( className = "MyActorClass",
+              uniqueKey = "mykey",
+            )
+          ],
+          durableObjectStorage = (inMemory = void)
+        )
+      ),
+    ],
+    sockets = [
+      ( name = "main",
+        address = "test-addr",
+        service = "hello"
+      )
+    ]
+  ))"_kj);
+
+  test.start();
+  auto wsConn = test.connect("test-addr");
+  wsConn.upgradeToWebSocket();
+
+  // The actor closes the WebSocket. The client reads the Close frame but never sends one back, so
+  // the WebSocket stays CLOSING.
+  {
+    auto conn = test.connect("test-addr");
+    conn.httpGet200("/close", "readyState=2 sendThrew=true reqCount=2");
+  }
+  wsConn.recvWebSocketClose(1000);
+
+  // Force hibernation by waiting 10 seconds.
+  test.wait(10);
+  {
+    auto conn = test.connect("test-addr");
+    conn.httpGet200("/state", "readyState=2 sendThrew=true reqCount=1");
+  }
+
+  // Force hibernation again. This one saves the state that the previous wake-up restored.
+  test.wait(10);
+  {
+    auto conn = test.connect("test-addr");
+    conn.httpGet200("/state", "readyState=2 sendThrew=true reqCount=1");
+  }
+}
+
 KJ_TEST("Server: Durable Objects websocket constructor throws after send") {
-  // This is a regression test for https://jira.cfdata.org/browse/VULN-146323,
-  // It should be run under ASAN.
+  // This is a regression test for a memory-safety bug. It should be run under ASAN.
   TestServer test(R"((
     services = [(
       name = "main",
@@ -7409,6 +8529,101 @@ KJ_TEST("Server: bench command") {
   }
 }
 
+KJ_TEST("Server: bench drains the request, so its waitUntil tasks continue") {
+  setBenchMode();
+  KJ_DEFER(unsetBenchModeForTest());
+
+  // The default entrypoint's group runs first. Its case's teardown, the last thing its bench()
+  // does, starts a waitUntil task whose subrequest makes subrequests until the next group opens a
+  // gate, so the task can finish only once the first group's request is draining. The next group's
+  // setup opens the gate and makes subrequests until the task has run, and its case checks that it
+  // did.
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2024-01-01",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `const once = {warmup: 0, batch: 1, samples: 1};
+                `const ping = async (env) => (await env.SELF.fetch("http://x/")).text();
+                `export default {
+                `  async fetch(request, env) {
+                `    if (new URL(request.url).pathname == "/wait") {
+                `      while (!globalThis.open) await ping(env);
+                `    }
+                `    return new Response("ok");
+                `  },
+                `  bench(b, env, ctx) {
+                `    b.run("starts a waitUntil task", () => {}, {...once, teardown() {
+                `      ctx.waitUntil(env.SELF.fetch("http://x/wait").then((r) => r.text())
+                `          .then(() => { globalThis.drained = true; }));
+                `    }});
+                `  }
+                `}
+                `export let check = {
+                `  bench(b, env) {
+                `    b.run("the waitUntil task ran", () => {
+                `      if (!globalThis.drained) throw new Error("the waitUntil task did not run");
+                `    }, {...once, async setup() {
+                `      globalThis.open = true;
+                `      for (let i = 0; i < 100 && !globalThis.drained; i++) await ping(env);
+                `    }});
+                `  }
+                `}
+            )
+          ],
+          bindings = [( name = "SELF", service = "hello" )]
+        )
+      ),
+    ]
+  ))"_kj);
+  capnp::MallocMessageBuilder paramsMessage;
+  auto params = paramsMessage.initRoot<bench::BenchParams>();
+  params.setSkipStartup(true);
+  capnp::MallocMessageBuilder reportMessage;
+  auto report = reportMessage.initRoot<bench::BenchReport>();
+  KJ_EXPECT(test.server.bench(v8System, *test.config, params.asReader(), report, "hello", "*")
+                .wait(test.ws));
+  auto groups = report.getGroups();
+  KJ_ASSERT(groups.size() == 2);
+  KJ_EXPECT(groups[1].getName() == "hello:check");
+  KJ_ASSERT(groups[1].getCases().size() == 1);
+  KJ_EXPECT(groups[1].getCases()[0].getStatus() == bench::BenchReport::Case::Status::OK,
+      groups[1].getCases()[0].getError());
+}
+
+KJ_TEST("Server: bench fails under Service Workers syntax") {
+  setBenchMode();
+  KJ_DEFER(unsetBenchModeForTest());
+
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2024-01-01",
+          serviceWorkerScript = `addEventListener("bench", () => {});
+        )
+      ),
+    ]
+  ))"_kj);
+  capnp::MallocMessageBuilder paramsMessage;
+  auto params = paramsMessage.initRoot<bench::BenchParams>();
+  params.setSkipStartup(true);
+  capnp::MallocMessageBuilder reportMessage;
+  auto report = reportMessage.initRoot<bench::BenchReport>();
+  KJ_EXPECT_LOG(DBG, "jsg.Error: Benchmarks are not currently supported with Service Workers");
+  KJ_EXPECT(!test.server.bench(v8System, *test.config, params.asReader(), report, "hello", "*")
+                 .wait(test.ws));
+  auto groups = report.getGroups();
+  KJ_ASSERT(groups.size() == 1);
+  KJ_EXPECT(groups[0].getError() ==
+          "expected exportedHandler != nullptr; jsg.Error: Benchmarks are not currently supported "
+          "with Service Workers syntax."_kj,
+      groups[0].getError());
+}
+
 KJ_TEST("Server: bench groups can be larger than capnp's default traversal limit") {
   setBenchMode();
   KJ_DEFER(unsetBenchModeForTest());
@@ -9844,53 +11059,6 @@ KJ_TEST("Server: structured logging with console methods") {
   });
 }
 
-#ifdef WORKERD_USE_TRANSPILER
-KJ_TEST("Server: transpiled typescript") {
-  TestServer test(singleWorker(R"((
-    compatibilityDate = "2025-08-01",
-    compatibilityFlags = ["typescript_strip_types"],
-    modules = [
-      ( name = "main.ts",
-        esModule =
-          `export default {
-          `  async fetch(request): Promise<Response> {
-          `    return new Response("Hello from typescript");
-          `  }
-          `} satisfies ExportedHandler<Env>;
-      )
-    ]
-  ))"_kj));
-  test.server.allowExperimental();
-  test.start();
-  auto conn = test.connect("test-addr");
-  conn.httpGet200("/", "Hello from typescript");
-}
-
-KJ_TEST("Server: transpiled typescript failure") {
-  TestServer test(singleWorker(R"((
-    compatibilityDate = "2025-08-01",
-    compatibilityFlags = ["typescript_strip_types"],
-    modules = [
-      ( name = "main.ts",
-        esModule =
-          `enum Foo { A, B }
-          `export default {
-          `  async fetch(request): Promise<Response> {
-          `    return new Response("Hello from typescript");
-          `  }
-          `} satisfies ExportedHandler<Env>;
-      )
-    ]
-  ))"_kj));
-  test.server.allowExperimental();
-
-  test.expectErrors(R"(service hello: Error transpiling main.ts : Unsupported syntax
-    TypeScript enum is not supported in strip-only mode
-service hello: Uncaught TypeError: Main module must be an ES module.
-)");
-}
-#endif  // defined(WORKERD_USE_TRANSPILER)
-
 #endif  // __linux__
 
 // Helper types for V8 serialization in tests
@@ -10509,6 +11677,106 @@ KJ_TEST("Server: workerdDebugPort binding getActor") {
   conn.httpGet200("/", "DO actor test passed!");
 }
 
+KJ_TEST("Server: actor body over the debug port keeps its order when returned over JS RPC") {
+  // A WorkerEntrypoint gets a streamed body from a Durable Object reached over a capnp connection
+  // and returns it over JS RPC. Returning it pumps one ByteStream into another, which shortens the
+  // path while the object's writes are still arriving; the bytes must still arrive in order.
+  TestServer test(R"((
+    services = [
+      ( name = "main",
+        worker = (
+          compatibilityDate = "2024-01-01",
+          compatibilityFlags = ["experimental"],
+          modules = [
+            ( name = "worker.js",
+              esModule =
+                `import {DurableObject, WorkerEntrypoint} from "cloudflare:workers";
+                `
+                `// 32-bit words that count up, so a misplaced chunk is easy to spot.
+                `const words = new Uint32Array(128 * 1024);
+                `for (let i = 0; i < words.length; i++) words[i] = i;
+                `const bytes = new Uint8Array(words.buffer);
+                `
+                `export class Relay extends DurableObject {
+                `  fetch(request) {
+                `    const params = new URL(request.url).searchParams;
+                `    const chunks = Number(params.get("chunks"));
+                `    const size = Number(params.get("size"));
+                `    const {readable, writable} = new IdentityTransformStream();
+                `    const writer = writable.getWriter();
+                `    this.ctx.waitUntil((async () => {
+                `      const writes = [];
+                `      for (let i = 0; i < chunks; i++) {
+                `        writes.push(writer.write(bytes.subarray(i * size, (i + 1) * size)));
+                `      }
+                `      writes.push(writer.write(bytes.subarray(chunks * size)));
+                `      await Promise.all(writes);
+                `      await writer.close();
+                `    })());
+                `    return new Response(readable);
+                `  }
+                `}
+                `
+                `export class Noop extends WorkerEntrypoint {
+                `  noop() {}
+                `}
+                `
+                `export class Rpc extends WorkerEntrypoint {
+                `  async relayBody(chunks, size, hops) {
+                `    const client = await this.env.debugPort.connect("debug-addr");
+                `    const actor = client.getActor("main", "Relay", "0".repeat(64));
+                `    const response = await actor.fetch(
+                `        `http://relay/?chunks=${chunks}&size=${size}`);
+                `    for (let i = 0; i < hops; i++) await this.env.NOOP.noop();
+                `    return new Response(response.body);
+                `  }
+                `}
+                `
+                `export default {
+                `  async fetch(request, env) {
+                `    const failures = [];
+                `    for (const [chunks, size] of [[64, 4096], [512, 16]]) {
+                `      for (let hops = 0; hops < 15; hops++) {
+                `        const response = await env.RPC.relayBody(chunks, size, hops);
+                `        const got = new Uint32Array(await response.arrayBuffer());
+                `        const first = got.findIndex((word, i) => word !== i);
+                `        if (got.length !== words.length || first !== -1) {
+                `          failures.push(`size=${size} hops=${hops}: length ${got.length}, ` +
+                `              `word ${first} is ${got[first]}`);
+                `        }
+                `      }
+                `    }
+                `    return new Response(failures.length ? failures.join("\n") : "in order");
+                `  }
+                `}
+            )
+          ],
+          durableObjectNamespaces = [
+            ( className = "Relay", uniqueKey = "relay-key" )
+          ],
+          durableObjectStorage = (inMemory = void),
+          bindings = [
+            ( name = "debugPort", workerdDebugPort = void ),
+            ( name = "RPC", service = ( name = "main", entrypoint = "Rpc" ) ),
+            ( name = "NOOP", service = ( name = "main", entrypoint = "Noop" ) )
+          ]
+        )
+      )
+    ],
+    sockets = [
+      ( name = "main", address = "test-addr", service = "main" )
+    ]
+  ))"_kj);
+
+  test.server.enableDebugPort(kj::str("debug-addr"));
+  test.server.allowExperimental();
+
+  test.start();
+
+  auto conn = test.connect("test-addr");
+  conn.httpGet200("/", "in order");
+}
+
 KJ_TEST("Server: workerdDebugPort WebSocket passthrough via WorkerEntrypoint") {
   // This test verifies that a WebSocket obtained via the debug port can be passed through
   // a service binding response (from a WorkerEntrypoint). This was previously broken because
@@ -10752,6 +12020,128 @@ MF-Access-Blob: {"app_aud":"test-aud-12345","jwt_claims":{"email":"test@example.
 
   // Request without the header — ctx.access should be undefined.
   conn.httpGet200("/", "no-access");
+}
+
+KJ_TEST("Server: ctx.access belongs to the request its ctx was created for") {
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2025-08-01",
+          accessBlobHeader = "MF-Access-Blob",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `let stashed;
+                `export default {
+                `  async fetch(request, env, ctx) {
+                `    if (new URL(request.url).pathname == "/stash") {
+                `      stashed = ctx;
+                `      return new Response("stashed");
+                `    }
+                `    let stashedAud;
+                `    try {
+                `      stashedAud = String(stashed.access?.aud);
+                `    } catch (e) {
+                `      stashedAud = e.message.startsWith(
+                `          "Cannot perform I/O on behalf of a different request") ? "threw" : e.message;
+                `    }
+                `    return new Response(stashedAud + " " + ctx.access?.aud);
+                `  }
+                `}
+            )
+          ],
+        )
+      )
+    ],
+    sockets = [
+      ( name = "main",
+        address = "test-addr",
+        service = "hello",
+        http = ()
+      )
+    ]
+  ))"_kj);
+
+  test.server.allowExperimental();
+  test.start();
+  auto conn = test.connect("test-addr");
+
+  // The stashed ctx's `access` is first read during the second request. It must still describe
+  // the first request, so reading its audience throws rather than reporting the reader's.
+  conn.send(R"(GET /stash HTTP/1.1
+Host: foo
+MF-Access-Blob: {"app_aud":"aud-a"}
+
+)"_kj);
+  conn.recvHttp200("stashed");
+  conn.send(R"(GET /read HTTP/1.1
+Host: foo
+MF-Access-Blob: {"app_aud":"aud-b"}
+
+)"_kj);
+  conn.recvHttp200("threw aud-b");
+
+  // A stashed ctx whose request had no Access stays without it, even when read from a request
+  // that has Access.
+  conn.httpGet200("/stash", "stashed");
+  conn.send(R"(GET /read HTTP/1.1
+Host: foo
+MF-Access-Blob: {"app_aud":"aud-c"}
+
+)"_kj);
+  conn.recvHttp200("undefined aud-c");
+}
+
+KJ_TEST("Server: a ctx shared by every request has no ctx.access") {
+  // Under nonclass_entrypoint_reuses_ctx_across_invocations every request gets the ctx created
+  // when the Worker started, which belongs to no request, so it must not take on the Access
+  // identity of whichever request reads it first.
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2025-08-01",
+          compatibilityFlags = ["nonclass_entrypoint_reuses_ctx_across_invocations"],
+          accessBlobHeader = "MF-Access-Blob",
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `export default {
+                `  async fetch(request, env, ctx) {
+                `    return new Response(String(ctx.access?.aud));
+                `  }
+                `}
+            )
+          ],
+        )
+      )
+    ],
+    sockets = [
+      ( name = "main",
+        address = "test-addr",
+        service = "hello",
+        http = ()
+      )
+    ]
+  ))"_kj);
+
+  test.server.allowExperimental();
+  test.start();
+  auto conn = test.connect("test-addr");
+
+  conn.send(R"(GET / HTTP/1.1
+Host: foo
+MF-Access-Blob: {"app_aud":"aud-a"}
+
+)"_kj);
+  conn.recvHttp200("undefined");
+  conn.send(R"(GET / HTTP/1.1
+Host: foo
+MF-Access-Blob: {"app_aud":"aud-b"}
+
+)"_kj);
+  conn.recvHttp200("undefined");
 }
 
 KJ_TEST("Server: ctx.access.getIdentity() dispatches to accessBindingService") {
@@ -11011,6 +12401,63 @@ KJ_TEST("Server: handler validation does not evaluate unrelated getters") {
   test.start();
   auto conn = test.connect("test-addr");
   conn.httpGet200("/", "ok");
+}
+
+KJ_TEST("Server: a dynamic worker a Durable Object holds does not leak") {
+  TestServer test(R"((
+    services = [
+      ( name = "hello",
+        worker = (
+          compatibilityDate = "2025-01-01",
+          compatibilityFlags = ["experimental"],
+          modules = [
+            ( name = "main.js",
+              esModule =
+                `import {DurableObject} from "cloudflare:workers";
+                `export class Holder extends DurableObject {
+                `  async fetch(req) {
+                `    this.worker = this.env.LOADER.load({
+                `      compatibilityDate: "2025-01-01",
+                `      mainModule: "main.js",
+                `      modules: {
+                `        "main.js": "export default { fetch() { return new Response('OK'); } }",
+                `      },
+                `    });
+                `    return this.worker.getEntrypoint().fetch(req);
+                `  }
+                `}
+                `export default {
+                `  fetch(req, env) {
+                `    return env.HOLDER.get(env.HOLDER.idFromName("holder")).fetch(req);
+                `  }
+                `}
+            )
+          ],
+          bindings = [
+            ( name = "LOADER", workerLoader = () ),
+            ( name = "HOLDER", durableObjectNamespace = "Holder" ),
+          ],
+          durableObjectNamespaces = [( className = "Holder", uniqueKey = "holder" )],
+          durableObjectStorage = (inMemory = void),
+        )
+      ),
+    ],
+    sockets = [
+      ( name = "main",
+        address = "test-addr",
+        service = "hello"
+      )
+    ]
+  ))"_kj);
+
+  test.server.allowExperimental();
+  test.start();
+  auto conn = test.connect("test-addr");
+  conn.httpGet200("/", "OK");
+
+  // The server's drop aborts the object, which drops its hold on the dynamic worker's stub, and
+  // then clears the factory's tasks, the stub's unlink among them. `~TestServer` fails the case
+  // if the worker still holds the factory.
 }
 
 KJ_TEST("Server: a service that fails to start does not leak the services before it") {

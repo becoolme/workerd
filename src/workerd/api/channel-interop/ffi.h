@@ -27,8 +27,8 @@ namespace workerd::api::channel_interop {
 
 namespace jsg_cpp = ::workerd::rust::jsg_cpp;
 
-// The nested channel classes, by names in this namespace, which the bridge declares them by.
-// Rust holds them as `KjRc`s.
+// The nested channel classes, by the names the shims' signatures use. The bridge aliases them
+// from the io_channels bridge, which declares them in `workerd::io_channels`.
 using SubrequestChannel = IoChannelFactory::SubrequestChannel;
 using ActorClassChannel = IoChannelFactory::ActorClassChannel;
 
@@ -64,6 +64,14 @@ bool fetcher_new_for_channel_number(v8::Isolate* isolate,
     InHouse inHouse,
     kj::Maybe<kj::Own<jsg_cpp::CppRef>>& result);
 
+// fetcher.callRpcMethodInternal(js, name, args), with `result` set to the JsRpcPromise it
+// returns.
+bool fetcher_call_rpc_method(v8::Isolate* isolate,
+    const Fetcher& fetcher,
+    ::rust::Str name,
+    ::rust::Slice<const jsg_cpp::Local> args,
+    jsg_cpp::MaybeLocal& result);
+
 // fetcher.mapVirtualHost(js, port).
 bool fetcher_map_virtual_host(
     v8::Isolate* isolate, const Fetcher& fetcher, uint16_t port, ::rust::String& result);
@@ -71,6 +79,11 @@ bool fetcher_map_virtual_host(
 // channel->requireAllowsTransfer().
 bool subrequest_channel_require_allows_transfer(
     v8::Isolate* isolate, const SubrequestChannel& channel);
+
+// channel->evictForTest(webSocketMode), which holds the channel until it settles. What it
+// throws rejects the promise.
+kj::Promise<void> subrequest_channel_evict_for_test(
+    kj::Rc<SubrequestChannel> channel, IoChannelFactory::EvictWebSocketMode webSocketMode);
 
 // durableObjectClass.getChannel(ioctx).
 bool durable_object_class_channel(v8::Isolate* isolate,

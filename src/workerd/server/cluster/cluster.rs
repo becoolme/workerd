@@ -25,27 +25,32 @@ use crate::Bucket;
 use crate::Claim;
 use crate::Error;
 use crate::Guard;
-use crate::Ownership;
+use crate::Leadership;
 use crate::Registry;
 use crate::Result;
 use crate::Version;
 use crate::alarms::Adopted;
 use crate::alarms::Index;
+use crate::azure::AzureBlob;
 use crate::gcs::Gcs;
 use crate::hmac_sha256;
 use crate::http::Repeat;
 use crate::http::prompt;
 use crate::keeper;
 use crate::keeper::Fence;
+use crate::keeper::Held;
 #[cfg(test)]
 use crate::keeper::Keeper;
 use crate::keeper::Lessee;
+use crate::keeper::LoopWatch;
 use crate::keeper::Progress;
+use crate::keeper::WatchHandle;
 use crate::keeper::Within;
+use crate::leader::Layout;
+use crate::leader::Leaders;
+use crate::leadership::Led;
 use crate::namespace_hash;
-use crate::owner::Layout;
-use crate::owner::Owners;
-use crate::ownership::Owned;
+use crate::registry::SharedPeers;
 use crate::s3::S3;
 
 /// The bucket layout's version, the last element of every key's prefix.
@@ -58,9 +63,11 @@ const FRESH_ATTEMPTS: usize = 3;
 const ORPHANS_EVERY_MS: u64 = 60 * 60 * 1000;
 
 pub struct Setup {
-    /// `s3://<bucket>/<prefix>` or `gs://<bucket>/<prefix>`.
+    /// `s3://<bucket>/<prefix>`, `gs://<bucket>/<prefix>` or
+    /// `az://<container>/<prefix>`.
     pub url: String,
-    /// `name=value` bucket options (see `S3::new` and `Gcs::new`).
+    /// `name=value` bucket options (see `S3::new`, `Gcs::new` and
+    /// `AzureBlob::new`).
     pub options: Vec<String>,
     /// This instance's identity, fresh per process.
     pub node: String,
@@ -74,8 +81,8 @@ pub struct Setup {
 
 /// Where a Durable Object runs.
 pub enum Route {
-    /// Here, at this ownership epoch: take it over with `restore_actor`.
-    Owned(u64),
+    /// Here, at this leadership epoch: take it over with `restore_actor`.
+    Led(u64),
     /// On another instance. `stale`: the record names a node that looks
     /// dead, so the caller should `refresh_route` in the background.
     Remote {
@@ -88,13 +95,80 @@ pub enum Route {
     Releasing(u64),
 }
 
+/// Thread-safe handle to the process's cluster identity, lease state, peer listing table, and
+/// watchdog, used by worker and Durable Object shard threads in `--multithreaded` mode.
+#[derive(Clone)]
+pub struct SharedCluster {
+    url: String,
+    options: Vec<String>,
+    node: String,
+    address: String,
+    timing: Timing,
+    key: Vec<u8>,
+    held: Held,
+    peers: SharedPeers,
+    watch: Option<WatchHandle>,
+}
+
+impl SharedCluster {
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// Builds a worker-local [`Cluster`] sharing this process's node identity, lease expiry, and
+    /// peer table, with its own bucket client, leadership cache, and WAL capture.
+    pub fn open_worker(&self) -> Result<Rc<Cluster>> {
+        let bucket = open_bucket(&self.url, &self.options)?;
+        let registry = Registry::from_shared(
+            bucket.clone(),
+            &self.node,
+            &self.address,
+            self.timing.lease_ms,
+            self.peers.clone(),
+        )
+        .contended_pause(ms(self.timing.contended_pause_ms));
+        let registry = Rc::new(registry);
+        Ok(Rc::new(Cluster {
+            alarms: Index::new(
+                bucket.clone(),
+                &self.node,
+                2 * self.timing.lease_ms,
+                ORPHANS_EVERY_MS,
+            ),
+            leaders: Leaders::new(bucket.clone()),
+            leadership: Leadership::new(bucket.clone(), registry.clone()),
+            lessee: Lessee::Shared(self.held.clone()),
+            bucket,
+            registry,
+            claims: RefCell::new(HashMap::new()),
+            url: self.url.clone(),
+            options: self.options.clone(),
+            key: self.key.clone(),
+            timing: self.timing,
+            registered: Cell::new(None),
+        }))
+    }
+
+    /// Registers a worker or shard thread's event loop with the lease thread's watchdog until the
+    /// returned guard is dropped.
+    pub fn watch(&self, progress: Progress) -> Option<LoopWatch> {
+        self.watch.as_ref().map(|handle| handle.watch(progress))
+    }
+}
+
 pub struct Cluster {
     registry: Rc<Registry>,
-    ownership: Ownership,
-    owners: Owners,
+    leadership: Leadership,
+    leaders: Leaders,
     /// Claims won but not yet taken over, for `restore_actor`.
-    claims: RefCell<HashMap<String, Owned>>,
+    claims: RefCell<HashMap<String, Led>>,
     bucket: Bucket,
+    url: String,
+    options: Vec<String>,
     key: Vec<u8>,
     lessee: Lessee,
     timing: Timing,
@@ -166,16 +240,34 @@ impl Cluster {
                 2 * setup.timing.lease_ms,
                 ORPHANS_EVERY_MS,
             ),
-            owners: Owners::new(bucket.clone()),
-            ownership: Ownership::new(bucket.clone(), registry.clone()),
+            leaders: Leaders::new(bucket.clone()),
+            leadership: Leadership::new(bucket.clone(), registry.clone()),
             lessee: lessee(&registry),
             bucket,
             registry,
             claims: RefCell::new(HashMap::new()),
+            url: setup.url,
+            options: setup.options,
             key: setup.key,
             timing: setup.timing,
             registered: Cell::new(None),
         })
+    }
+
+    /// Returns a thread-safe handle for spawning worker-local `Cluster` clients sharing this
+    /// node's lease and peer table.
+    pub fn shared(&self) -> SharedCluster {
+        SharedCluster {
+            url: self.url.clone(),
+            options: self.options.clone(),
+            node: self.registry.node().to_owned(),
+            address: self.registry.advertise().to_owned(),
+            timing: self.timing,
+            key: self.key.clone(),
+            held: self.lessee.held().clone(),
+            peers: self.registry.shared(),
+            watch: self.lessee.watch_handle(),
+        }
     }
 
     /// The bucket below `<prefix>services/<path>/`, apart from the cluster's
@@ -196,7 +288,7 @@ impl Cluster {
     }
 
     /// Expires this instance's membership: it renews its lease no more,
-    /// and peers take over what it still owns and adopt its alarms.
+    /// and peers take over what it still leads and adopt its alarms.
     pub async fn deregister(&self) -> Result<()> {
         self.registry.leave();
         self.lessee.deregister().await
@@ -215,48 +307,48 @@ impl Cluster {
     }
 
     pub async fn acquire_or_route(&self, ns: &str, actor: &str, now_ms: u64) -> Result<Route> {
-        let mut claim = self.ownership.acquire_or_route(ns, actor, now_ms).await?;
+        let mut claim = self.leadership.acquire_or_route(ns, actor, now_ms).await?;
         // Named open here, but not open here. Evicted here with the bucket
-        // holding the epoch: resume it (`take_over`); a stale owner that
+        // holding the epoch: resume it (`take_over`); a stale leader that
         // writes on cannot acknowledge, since every acknowledgement rereads
-        // own.json. Otherwise, dropped after a failure or evicted before its
+        // leader.json. Otherwise, dropped after a failure or evicted before its
         // upload completed: recover it at the next epoch.
-        if let Claim::Owned(owned) = &claim
-            && owned.recover.is_none()
-            && !self.owners.holds(ns, actor)
-            && self.owners.dormant(ns, actor) != Some(owned.epoch)
+        if let Claim::Led(led) = &claim
+            && led.recover.is_none()
+            && !self.leaders.holds(ns, actor)
+            && self.leaders.dormant(ns, actor) != Some(led.epoch)
         {
-            let next = self.ownership.advance(ns, actor, owned.epoch).await?;
+            let next = self.leadership.advance(ns, actor, led.epoch).await?;
             // Changed meanwhile, by another claim here: claim what it left.
             claim = match next {
-                Some(next) => Claim::Owned(next),
-                None => self.ownership.acquire_or_route(ns, actor, now_ms).await?,
+                Some(next) => Claim::Led(next),
+                None => self.leadership.acquire_or_route(ns, actor, now_ms).await?,
             };
         }
         // A new object opens here, where losing the race still routes.
         for _ in 0..FRESH_ATTEMPTS {
-            let Claim::Owned(owned) = &claim else { break };
-            if owned.recover.is_none_or(|from| from != 0)
+            let Claim::Led(led) = &claim else { break };
+            if led.recover.is_none_or(|from| from != 0)
                 || self
-                    .owners
-                    .open_fresh(&self.ownership, ns, actor, owned)
+                    .leaders
+                    .open_fresh(&self.leadership, ns, actor, led)
                     .await?
             {
                 break;
             }
-            claim = self.ownership.acquire_or_route(ns, actor, now_ms).await?;
+            claim = self.leadership.acquire_or_route(ns, actor, now_ms).await?;
         }
-        if matches!(claim, Claim::Owned(_)) && self.is_draining() {
+        if matches!(claim, Claim::Led(_)) && self.is_draining() {
             return Err(crate::Error::NotHere(format!(
                 "{ns}/{actor}: this node is draining"
             )));
         }
         Ok(match claim {
-            Claim::Owned(owned) => {
-                let epoch = owned.epoch;
+            Claim::Led(led) => {
+                let epoch = led.epoch;
                 let key = format!("{ns}/{actor}");
-                self.claims.borrow_mut().insert(key, owned);
-                Route::Owned(epoch)
+                self.claims.borrow_mut().insert(key, led);
+                Route::Led(epoch)
             }
             Claim::Route {
                 node,
@@ -273,35 +365,35 @@ impl Cluster {
 
     /// Hand off an object this draining instance stopped, whose capture
     /// `close_actor` closed: upload what the bucket lacks, then write the
-    /// owner record as unowned (`Ownership::release`). Nothing writes the
+    /// leader record as leaderless (`Leadership::release`). Nothing writes the
     /// object here any more, so no write can follow the release; the next
-    /// owner's epoch fences anything else. Answers whether it was released.
+    /// leader's epoch fences anything else. Answers whether it was released.
     pub async fn hand_off_actor(&self, ns: &str, actor: &str, epoch: u64) -> Result<bool> {
-        self.owners.retire(ns, actor);
-        self.owners.evict(ns, actor, epoch).await;
+        self.leaders.retire(ns, actor);
+        self.leaders.evict(ns, actor, epoch).await;
         self.release_actor(ns, actor, epoch).await
     }
 
-    /// Hand off an object this draining instance owns but does not serve,
+    /// Hand off an object this draining instance leads but does not serve,
     /// once no capture, eviction or compaction of it is in flight here: the
-    /// next owner reads the files a compaction deletes. The caller bounds
+    /// next leader reads the files a compaction deletes. The caller bounds
     /// the wait.
     pub async fn release_actor(&self, ns: &str, actor: &str, epoch: u64) -> Result<bool> {
-        while self.owners.busy(ns, actor) {
+        while self.leaders.busy(ns, actor) {
             tokio::time::sleep(BUSY_POLL).await;
         }
-        let released = self.ownership.release(ns, actor, epoch).await?;
+        let released = self.leadership.release(ns, actor, epoch).await?;
         if released {
-            self.owners.forget(ns, actor);
+            self.leaders.forget(ns, actor);
             tracing::info!("cluster: {ns}/{actor} epoch {epoch} handed off");
         }
         Ok(released)
     }
 
     /// Gives up on handing off an object this draining instance failed to
-    /// release (`Ownership::abandon`).
+    /// release (`Leadership::abandon`).
     pub fn abandon_actor(&self, ns: &str, actor: &str) {
-        self.ownership.abandon(ns, actor);
+        self.leadership.abandon(ns, actor);
     }
 
     /// Take a claimed object over: recover what earlier epochs committed
@@ -314,37 +406,37 @@ impl Cluster {
         layout: &dyn Layout,
     ) -> Result<()> {
         let claim = self.claims.borrow_mut().remove(&format!("{ns}/{actor}"));
-        let owned = claim.filter(|owned| owned.epoch == epoch).ok_or_else(|| {
+        let led = claim.filter(|led| led.epoch == epoch).ok_or_else(|| {
             crate::Error::Replica(format!("{ns}/{actor}: no claim at epoch {epoch}"))
         })?;
-        self.owners
-            .take_over(&self.ownership, ns, actor, &owned, layout)
+        self.leaders
+            .take_over(&self.leadership, ns, actor, &led, layout)
             .await
     }
 
     /// Make an object's captured commits durable in the bucket.
     pub async fn sync_actor(&self, ns: &str, actor: &str) -> Result<()> {
-        self.owners.commit(&self.ownership, ns, actor).await
+        self.leaders.commit(&self.leadership, ns, actor).await
     }
 
     /// Stop capturing an object that left this node.
     pub fn close_actor(&self, ns: &str, actor: &str) {
-        self.owners.retire(ns, actor);
+        self.leaders.retire(ns, actor);
     }
 
-    /// Capture the database at `path` of an owned object's facet, lane
+    /// Capture the database at `path` of an object's facet, lane
     /// `lane`, before it opens.
     pub fn open_lane(&self, ns: &str, actor: &str, path: &str, lane: &str) -> Result<()> {
-        self.owners.open_lane(ns, actor, Path::new(path), lane)
+        self.leaders.open_lane(ns, actor, Path::new(path), lane)
     }
 
-    /// An owned object's facet with lane prefix `prefix` and its
+    /// An object's facet with lane prefix `prefix` and its
     /// descendants were deleted.
     pub fn delete_lanes(&self, ns: &str, actor: &str, prefix: &str) -> Result<()> {
-        self.owners.delete_lanes(ns, actor, prefix)
+        self.leaders.delete_lanes(ns, actor, prefix)
     }
 
-    /// An owned object's facet with lane prefix `dst` and its descendants
+    /// An object's facet with lane prefix `dst` and its descendants
     /// were replaced by copies of the facet with prefix `src`'s.
     pub fn clone_lanes(
         &self,
@@ -354,41 +446,41 @@ impl Cluster {
         dst: &str,
         layout: &dyn Layout,
     ) -> Result<()> {
-        self.owners.clone_lanes(ns, actor, src, dst, layout)
+        self.leaders.clone_lanes(ns, actor, src, dst, layout)
     }
 
     /// One of namespace `ns`'s databases was deleted, before anything
     /// writes a new one.
     pub fn database_reset(&self, ns: &str, file: &str) {
         let (actor, file) = object_file(file);
-        self.owners.database_reset(ns, actor, file);
+        self.leaders.database_reset(ns, actor, file);
     }
 
     /// A write SQLite made to a WAL file in namespace `ns`'s storage.
     pub fn wal_write(&self, ns: &str, file: &str, offset: u64, data: &[u8]) {
         if let Some(db) = file.strip_suffix("-wal") {
             let (actor, db) = object_file(db);
-            self.owners.wal_write(ns, actor, db, offset, data);
+            self.leaders.wal_write(ns, actor, db, offset, data);
         }
     }
 
-    /// Compact owned objects' logs in the bucket.
+    /// Compact the logs of objects led here in the bucket.
     pub async fn tier(&self) {
-        self.owners.tier().await;
+        self.leaders.tier().await;
     }
 
     /// Keep an object workerd evicted, uploading what the bucket lacks.
     pub async fn evict_actor(&self, ns: &str, actor: &str, epoch: u64) {
-        self.owners.evict(ns, actor, epoch).await;
+        self.leaders.evict(ns, actor, epoch).await;
     }
 
-    /// Index an owned object's alarm, `None` once cleared, so that peers
+    /// Index an object's alarm, `None` once cleared, so that peers
     /// wake the object if this node dies (`alarms::Index::arm`).
     pub async fn arm_alarm(
         &self,
         ns: &str,
         actor: &str,
-        name: Option<&str>,
+        name: Option<&[u8]>,
         at_ms: Option<u64>,
     ) -> Result<()> {
         self.alarms
@@ -396,13 +488,13 @@ impl Cluster {
             .await
     }
 
-    /// Index the alarm an owned object came with as it opened here
+    /// Index the alarm an object came with as it opened here
     /// (`alarms::Index::opened`).
     pub async fn opened_alarm(
         &self,
         ns: &str,
         actor: &str,
-        name: Option<&str>,
+        name: Option<&[u8]>,
         at_ms: u64,
     ) -> Result<()> {
         self.alarms
@@ -410,17 +502,17 @@ impl Cluster {
             .await
     }
 
-    /// An indexed alarm fired here for an object `owner` owns:
+    /// An indexed alarm fired here for an object `leader` leads:
     /// whether to fire it again later (`alarms::Index::elsewhere`).
     pub async fn alarm_elsewhere(
         &self,
         ns: &str,
         actor: &str,
-        owner: &str,
+        leader: &str,
         now_ms: u64,
     ) -> Result<bool> {
         self.alarms
-            .elsewhere(&namespace_hash(ns), actor, owner, now_ms)
+            .elsewhere(&namespace_hash(ns), actor, leader, now_ms)
             .await
     }
 
@@ -430,12 +522,12 @@ impl Cluster {
     }
 
     pub async fn refresh_route(&self, ns: &str, actor: &str, now_ms: u64) -> Result<()> {
-        self.ownership.refresh_route(ns, actor, now_ms).await
+        self.leadership.refresh_route(ns, actor, now_ms).await
     }
 
-    /// `node` answered that it does not serve the object (`Ownership::forget_route`).
+    /// `node` answered that it does not serve the object (`Leadership::forget_route`).
     pub fn forget_route(&self, ns: &str, actor: &str, node: &str) {
-        self.ownership.forget_route(ns, actor, node);
+        self.leadership.forget_route(ns, actor, node);
     }
 
     /// The MAC a peer call carries. The cluster key is used only through
@@ -453,22 +545,24 @@ impl Cluster {
     fn keep_lease(&self) {
         match &self.lessee {
             Lessee::Thread(thread) => thread.maintain(),
+            Lessee::Shared(_) => {}
             #[cfg(test)]
             Lessee::Here(_) => {}
         }
     }
 
     /// Lists the peers every `Timing::interval_ms` until this instance
-    /// leaves the cluster. A stale listing only delays routing to a new
-    /// peer, so the listing shares the loop with everything else, and its
-    /// failure is logged, never fatal. Never returns.
+    /// leaves the cluster. When a round fails to reach the bucket or times
+    /// out, cached routes stay valid until a later listing succeeds
+    /// (`Registry::stalled`); failures are logged, never fatal. Never
+    /// returns.
     pub async fn list_loop(&self) {
         let timing = self.timing;
         loop {
             if self.registry.left() {
                 std::future::pending::<()>().await;
             }
-            match timeout(ms(timing.list_timeout_ms), self.list_round(&timing)).await {
+            match self.list_round(&timing).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => tracing::warn!("listing the cluster failed: {e}"),
                 Err(_) => tracing::warn!("listing the cluster timed out"),
@@ -477,7 +571,7 @@ impl Cluster {
         }
     }
 
-    /// Compacts owned objects' logs. Never returns.
+    /// Compacts the logs of objects led here. Never returns.
     pub async fn tier_loop(&self) {
         loop {
             tokio::time::sleep(TIER_INTERVAL).await;
@@ -486,10 +580,11 @@ impl Cluster {
     }
 
     /// Stops claiming before the claim reaches the bucket. The lease is
-    /// still renewed, so that the objects this instance owns stay where
+    /// still renewed, so that the objects this instance leads stay where
     /// they are until it hands them off; then `deregister`.
     pub fn start_draining(&self) {
-        self.ownership.may_claim.set(false);
+        self.leadership.may_claim.set(false);
+        self.registry.start_draining();
         self.lessee.start_draining();
     }
 
@@ -499,21 +594,35 @@ impl Cluster {
     pub async fn announce_draining(&self) {
         self.lessee.announce_draining().await;
         let timing = self.timing;
-        let _ = timeout(ms(timing.list_timeout_ms), self.list_round(&timing)).await;
+        let _ = self.list_round(&timing).await;
     }
 
-    /// A listing of the peers, its stalled requests sent again as a lease
-    /// round's renewal's are (`Keeper::renew_round`), after a shorter wait.
-    /// Its deletions may be: it deletes only long-dead node records, whose
-    /// node ids no process takes again (`Registry::fetch`).
-    async fn list_round(&self, timing: &Timing) -> Result<Vec<crate::NodeRecord>> {
+    /// A listing of the peers bounded by `Timing::list_timeout_ms`, its
+    /// stalled requests sent again as a lease round's renewal's are
+    /// (`Keeper::renew_round`), after a shorter wait. Its deletions may be:
+    /// it deletes only long-dead node records, whose node ids no process
+    /// takes again (`Registry::fetch`).
+    async fn list_round(
+        &self,
+        timing: &Timing,
+    ) -> std::result::Result<Result<Vec<crate::NodeRecord>>, tokio::time::error::Elapsed> {
+        let seq = self.registry.start_list();
         let repeat = &[Repeat::Read, Repeat::Delete];
-        prompt(ms(timing.list_attempt_ms), repeat, self.peers(now_ms())).await
+        let peers = self.registry.peers_seq(now_ms(), seq);
+        let result = timeout(
+            ms(timing.list_timeout_ms),
+            prompt(ms(timing.list_attempt_ms), repeat, peers),
+        )
+        .await;
+        if result.is_err() {
+            self.registry.list_timed_out(seq);
+        }
+        result
     }
 
     /// Whether `start_draining` ran: this node claims nothing more.
     pub fn is_draining(&self) -> bool {
-        !self.ownership.may_claim.get()
+        !self.leadership.may_claim.get() || self.registry.is_draining()
     }
 
     /// The first renewal, before the node links its services, and the
@@ -555,33 +664,43 @@ impl Cluster {
     }
 }
 
-/// How often owned objects' logs are checked for compaction.
+/// How often the logs of objects led here are checked for compaction.
 const TIER_INTERVAL: Duration = Duration::from_secs(2);
 /// How often a release checks whether an object's eviction ended.
 const BUSY_POLL: Duration = Duration::from_millis(10);
 
 /// The cluster's part of the bucket `url` names, under the layout's version.
 ///
-/// `url` is `s3://<bucket>/<prefix>` (`s3.rs`) or `gs://<bucket>/<prefix>`
-/// (`gcs.rs`); every key of the layout is relative to what this answers.
-/// `options` are `name=value` (see `S3::new` and `Gcs::new`).
+/// `url` is `s3://<bucket>/<prefix>` (`s3.rs`), `gs://<bucket>/<prefix>`
+/// (`gcs.rs`) or `az://<container>/<prefix>` (`azure.rs`), the schemes of
+/// `options::BUCKET_SCHEMES`; every key of the layout is relative to what
+/// this answers. `options` are `name=value` (see `S3::new`, `Gcs::new` and
+/// `AzureBlob::new`).
 pub fn open_bucket(url: &str, options: &[String]) -> Result<Bucket> {
     let options: Vec<_> = options
         .iter()
         .filter_map(|option| option.split_once('='))
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect();
-    if url.starts_with("gs://") {
-        let (gcs, prefix) = Gcs::new(url, &options)?;
-        return Ok(Bucket::new(gcs, &format!("{prefix}/{FORMAT}")));
+    let at = |prefix: String| format!("{prefix}/{FORMAT}");
+    match url.split_once("://").map(|(scheme, _)| scheme) {
+        Some("s3") => {
+            let (s3, prefix) = S3::new(url, &options)?;
+            Ok(Bucket::new(s3, &at(prefix)))
+        }
+        Some("gs") => {
+            let (gcs, prefix) = Gcs::new(url, &options)?;
+            Ok(Bucket::new(gcs, &at(prefix)))
+        }
+        Some("az") => {
+            let (azure, prefix) = AzureBlob::new(url, &options)?;
+            Ok(Bucket::new(azure, &at(prefix)))
+        }
+        _ => Err(Error::Config(format!(
+            "{url}: expected {}",
+            crate::options::bucket_url_forms()
+        ))),
     }
-    if !url.starts_with("s3://") {
-        return Err(Error::Config(format!(
-            "{url}: expected s3://<bucket>/<prefix> or gs://<bucket>/<prefix>"
-        )));
-    }
-    let (s3, prefix) = S3::new(url, &options)?;
-    Ok(Bucket::new(s3, &format!("{prefix}/{FORMAT}")))
 }
 
 const fn ms(ms: u64) -> Duration {
@@ -608,6 +727,12 @@ pub fn now_ms() -> u64 {
 /// write's body differs, so that no two writes could share an S3 `ETag`,
 /// and so that what the object holds says which write an unknown outcome
 /// was (`Bucket::put_if_settled`, which waits `pause` to write again).
+///
+/// Also refuse a store whose listing under `key` does not show the newly
+/// created object. A store that accepts only virtual-hosted-style requests
+/// may keep a path-style request's object under `<bucket>/`, so its reads and
+/// writes agree even though it stores objects under different keys than the
+/// requests name. Only a listing detects that mismatch.
 pub(crate) async fn check_conditional_writes(
     bucket: &Bucket,
     key: &str,
@@ -621,6 +746,7 @@ pub(crate) async fn check_conditional_writes(
         written => written,
     };
     let created = held(put(b"1", Guard::Absent).await)?;
+    let listed = bucket.list(key).await;
     let again = held(put(b"2", Guard::Absent).await)?;
     let (replaced, stale) = match &created {
         Some(first) => {
@@ -633,8 +759,8 @@ pub(crate) async fn check_conditional_writes(
     bucket.delete(key).await?;
     if again.is_some() || stale.is_some() {
         return Err(Error::Config(
-            "the bucket ignores conditional writes (If-None-Match and If-Match on S3, \
-             x-goog-if-generation-match on Cloud Storage)"
+            "the bucket ignores conditional writes (If-None-Match and If-Match on S3 and \
+             Azure, x-goog-if-generation-match on Cloud Storage)"
                 .into(),
         ));
     }
@@ -648,7 +774,21 @@ pub(crate) async fn check_conditional_writes(
                 .into(),
         ));
     }
-    Ok(())
+    let addressing = "For an s3:// bucket, set aws_virtual_hosted_style_request or \
+                      AWS_VIRTUAL_HOSTED_STYLE_REQUEST to the store's addressing style";
+    match listed {
+        Ok(entries) if entries.iter().any(|entry| entry.key == key) => Ok(()),
+        Ok(_) => Err(Error::Config(format!(
+            "a listing of the bucket under {key} does not show the object just written there: \
+             the store may keep objects under other keys than requests name, as one that takes \
+             only virtual-hosted-style requests does with path-style ones. {addressing}"
+        ))),
+        Err(error) => Err(Error::Config(format!(
+            "a listing of the bucket under {key} failed ({error}): the credentials may not \
+             allow listing it, which the cluster needs, or the store may take only \
+             virtual-hosted-style requests. {addressing}"
+        ))),
+    }
 }
 
 #[cfg(test)]

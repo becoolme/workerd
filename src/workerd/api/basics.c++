@@ -34,19 +34,18 @@ constexpr bool isSpecialEventType(kj::StringPtr type) {
 }
 }  // namespace
 
-const jsg::HashableV8Ref<v8::Object>& EventTarget::EventHandlerHashCallbacks::keyForRow(
+EventTarget::ListenerKey EventTarget::EventHandlerHashCallbacks::keyForRow(
     const jsg::TracedOwn<EventHandler>& row) const {
-  return row->identity;
+  return {.identity = row->identity, .capture = row->capture};
 }
 
 bool EventTarget::EventHandlerHashCallbacks::matches(
-    const jsg::TracedOwn<EventHandler>& a, const jsg::HashableV8Ref<v8::Object>& b) const {
-  return a->identity == b;
+    const jsg::TracedOwn<EventHandler>& a, const ListenerKey& b) const {
+  return a->capture == b.capture && a->identity == b.identity;
 }
 
-uint EventTarget::EventHandlerHashCallbacks::hashCode(
-    const jsg::HashableV8Ref<v8::Object>& obj) const {
-  return obj.hashCode();
+uint EventTarget::EventHandlerHashCallbacks::hashCode(const ListenerKey& key) const {
+  return kj::hashCode(key.identity.hashCode(), key.capture);
 }
 
 jsg::Ref<Event> Event::constructor(jsg::Lock& js, kj::String type, jsg::Optional<Init> init) {
@@ -140,6 +139,7 @@ void EventTarget::forEachSnapshotListener(
         .receiver = receiver,
         .once = handler->once,
         .passive = handler->passive,
+        .capture = handler->capture,
       });
     }
   }
@@ -157,6 +157,7 @@ void EventTarget::restoreSnapshotListener(jsg::Lock& js,
                                .callback = kj::mv(callback),
                                .once = options.once,
                                .passive = options.passive,
+                               .capture = options.capture,
                              }),
       [&](auto&&...) {});
   if (handlerSet.handlers.size() != sizeBefore) {
@@ -200,15 +201,15 @@ void EventTarget::addEventListener(jsg::Lock& js,
 
       bool once = false;
       bool passive = false;
+      bool capture = false;
       kj::Maybe<jsg::Ref<AbortSignal>> maybeSignal;
       KJ_IF_SOME(value, maybeOptions) {
         KJ_SWITCH_ONEOF(value) {
           KJ_CASE_ONEOF(b, bool) {
-            JSG_REQUIRE(!b, TypeError, "addEventListener(): useCapture must be false.");
+            capture = b;
           }
           KJ_CASE_ONEOF(opts, AddEventListenerOptions) {
-            JSG_REQUIRE(!opts.capture.orDefault(false), TypeError,
-                "addEventListener(): options.capture must be false.");
+            capture = opts.capture.orDefault(false);
             once = opts.once.orDefault(false);
             passive = opts.passive.orDefault(false);
             maybeSignal = kj::mv(opts.signal);
@@ -233,11 +234,11 @@ void EventTarget::addEventListener(jsg::Lock& js,
         // signal aborts, there is nothing left to remove. (The handle is still held by the
         // listener's own entry, so in the common case the algorithm is unregistered as soon
         // as the listener goes away.)
-        auto func = JSG_VISITABLE_LAMBDA(
-            (self = JSG_THIS_WEAK(js), type = type.clone(), handler = handler.identity.addRef(js)),
+        auto func = JSG_VISITABLE_LAMBDA((self = JSG_THIS_WEAK(js), type = type.clone(),
+                                             handler = handler.identity.addRef(js), capture),
             (handler), (jsg::Lock& js) {
               KJ_IF_SOME(target, self.tryGet()) {
-              target.removeEventListener(js, kj::mv(type), kj::mv(handler), kj::none);
+              target.removeListener(js, type, {.identity = handler, .capture = capture});
               } else {
               }
             });
@@ -250,6 +251,7 @@ void EventTarget::addEventListener(jsg::Lock& js,
         .callback = kj::mv(handlerFn),
         .once = once,
         .passive = passive,
+        .capture = capture,
         .abortHandler = kj::mv(maybeAbortHandler),
       });
 
@@ -267,27 +269,31 @@ void EventTarget::removeEventListener(jsg::Lock& js,
     kj::String type,
     kj::Maybe<jsg::HashableV8Ref<v8::Object>> maybeHandler,
     jsg::Optional<EventListenerOpts> maybeOptions) {
+  bool capture = false;
   KJ_IF_SOME(value, maybeOptions) {
     KJ_SWITCH_ONEOF(value) {
       KJ_CASE_ONEOF(b, bool) {
-        JSG_REQUIRE(!b, TypeError, "removeEventListener(): useCapture must be false.");
+        capture = b;
       }
       KJ_CASE_ONEOF(opts, EventListenerOptions) {
-        JSG_REQUIRE(!opts.capture.orDefault(false), TypeError,
-            "removeEventListener(): options.capture must be false.");
+        capture = opts.capture.orDefault(false);
       }
     }
   }
 
   KJ_IF_SOME(handler, maybeHandler) {
-    js.withinHandleScope([&] {
-      KJ_IF_SOME(handlerSet, typeMap.find(type)) {
-        if (handlerSet.handlers.eraseMatch(handler)) {
-          notifyListenerCountChanged(js, type, handlerSet.handlers.size());
-        }
-      }
-    });
+    removeListener(js, type, {.identity = handler, .capture = capture});
   }
+}
+
+void EventTarget::removeListener(jsg::Lock& js, kj::StringPtr type, ListenerKey key) {
+  js.withinHandleScope([&] {
+    KJ_IF_SOME(handlerSet, typeMap.find(type)) {
+      if (handlerSet.handlers.eraseMatch(key)) {
+        notifyListenerCountChanged(js, type, handlerSet.handlers.size());
+      }
+    }
+  });
 }
 
 void EventTarget::notifyListenerCountChanged(jsg::Lock& js, kj::StringPtr type, size_t count) {
@@ -375,7 +381,7 @@ EventTarget::EventHandlerAssignment EventTarget::setEventHandlerAttribute(
   KJ_IF_SOME(attribute, eventHandlerAttributes.find(type)) {
     attribute.handler = kj::none;
     KJ_IF_SOME(identity, attribute.listenerIdentity) {
-      removeEventListener(js, kj::str(type), identity.addRef(js), kj::none);
+      removeListener(js, type, {.identity = identity, .capture = false});
     }
     attribute.listenerIdentity = kj::none;
   }
@@ -454,9 +460,32 @@ EventTarget::DispatchResult EventTarget::dispatchEventImpl(
       HandlerFunction callback;
       bool once = false;
       bool passive = false;
+      bool capture = false;
     };
 
     kj::Vector<Callback> callbacks;
+
+    // Per the spec, an event at its target runs the target's listeners twice over: once in the
+    // capturing pass, which invokes only capture listeners, and once in the bubbling pass, which
+    // invokes the rest. Each pass keeps registration order. The set is looked up for each pass
+    // because reading the on<event> property between them can run JavaScript that adds listeners.
+    const auto addListeners = [&](EventHandlerSet& handlerSet, bool capture) {
+      for (auto& handler: handlerSet.handlers.ordered<kj::InsertionOrderIndex>()) {
+        if (handler->capture != capture) continue;
+        callbacks.add(Callback{
+          .identity = handler->identity.addRef(js),
+          .callback = handler->callback.addRef(js),
+          .once = handler->once,
+          .passive = handler->passive,
+          .capture = capture,
+        });
+      }
+    };
+
+    KJ_IF_SOME(handlerSet, typeMap.find(event->getType())) {
+      callbacks.reserve(handlerSet.handlers.size() + 1);
+      addListeners(handlerSet, true);
+    }
 
     // Check if there is an `on<event>` property on this object. If so, we treat that as an event
     // handler, in addition to the ones registered with addEventListener(). This is skipped
@@ -476,25 +505,17 @@ EventTarget::DispatchResult EventTarget::dispatchEventImpl(
     }
 
     KJ_IF_SOME(handlerSet, typeMap.find(event->getType())) {
-      callbacks.reserve(handlerSet.handlers.size());
-      for (auto& handler: handlerSet.handlers.ordered<kj::InsertionOrderIndex>()) {
-        callbacks.add(Callback{
-          .identity = handler->identity.addRef(js),
-          .callback = handler->callback.addRef(js),
-          .once = handler->once,
-          .passive = handler->passive,
-        });
-      }
+      addListeners(handlerSet, false);
     }
 
-    const auto isRemoved = [&](jsg::HashableV8Ref<v8::Object>& identity) {
+    const auto isRemoved = [&](ListenerKey key) {
       // This is not the most efficient way to do this but it's what works right now.
       // Instead of capturing direct references to the handler structs, we copy those
       // into the Callbacks vector, which means we need to look up the actual handler
       // again to see if it still exists in the list. The entire way the storage of the
       // handlers is done here can be improved to make this more efficient.
       KJ_IF_SOME(handlerSet, typeMap.find(event->getType())) {
-        return handlerSet.handlers.find(identity) == kj::none;
+        return handlerSet.handlers.find(key) == kj::none;
       }
       return true;
     };
@@ -506,15 +527,16 @@ EventTarget::DispatchResult EventTarget::dispatchEventImpl(
       }
 
       KJ_IF_SOME(identity, callback.identity) {
+        ListenerKey key{.identity = identity, .capture = callback.capture};
         // If the handler was removed by an earlier-run handler, then we need to
         // make sure we don't run it. Skip over and continue.
-        if (isRemoved(identity)) {
+        if (isRemoved(key)) {
           continue;
         }
 
         // Per spec ("inner invoke" step 5), once-listeners are removed before invocation.
         if (callback.once) {
-          removeEventListener(js, kj::str(event->getType()), identity.addRef(js), kj::none);
+          removeListener(js, event->getType(), key);
         }
       }
 
@@ -666,6 +688,30 @@ class SharedAbortPayload final: public kj::AtomicRefcounted {
 };
 
 using SerializedAbortReason = SharedAbortPayload<SerializedBytes>;
+
+// Serializes an abort reason for a signal's RPC clones.
+//
+// Per the DOM spec, signaling abort must never throw. If the reason cannot be structured-cloned
+// (e.g. a function, Symbol, RpcTarget, or an object whose getter throws), the remote clones
+// receive a fresh DataCloneError instead. We construct a new error rather than re-serializing
+// whatever `serialize()` threw, since a user getter can throw an unserializable value too. We
+// also pass an explicit stack string so serializing the fallback does not trigger lazy stack
+// formatting, which would run any Error.prepareStackTrace hook installed by the worker.
+SerializedBytes serializeAbortReason(jsg::Lock& js, kj::Maybe<jsg::JsValue> reason) {
+  auto serialize = [&js](kj::Maybe<jsg::JsValue> value) {
+    jsg::Serializer ser(js);
+    KJ_IF_SOME(v, value) {
+      ser.write(js, v);
+    }
+    auto released = ser.release();
+    return SerializedBytes{.data = kj::mv(released.data), .capacity = released.dataCapacity};
+  };
+  return js.tryCatch([&]() { return serialize(reason); }, [&](jsg::Value) {
+    auto message = "The abort reason could not be serialized."_kj;
+    return serialize(jsg::JsValue(js.domException(
+        kj::str("DataCloneError"), kj::str(message), kj::str("DataCloneError: ", message))));
+  });
+}
 
 kj::Promise<void> abortRpcClientTask(
     IoContext& ioContext, AbortTriggerRpcClient& client, kj::Arc<SerializedAbortReason> reason) {
@@ -1209,13 +1255,9 @@ void AbortSignal::runAbortSteps(jsg::Lock& js) {
     auto regs = kj::mv(rpcRegistrations);
 
     // Serialize the reason once, for all the clones to share.
-    jsg::Serializer ser(js);
-    KJ_IF_SOME(r, reason) {
-      ser.write(js, r.getHandle(js));
-    }
-    auto released = ser.release();
-    auto serialized = kj::arc<SerializedAbortReason>(
-        js, SerializedBytes{.data = kj::mv(released.data), .capacity = released.dataCapacity});
+    auto serialized = kj::arc<SerializedAbortReason>(js,
+        serializeAbortReason(
+            js, reason.map([&](auto& r) -> jsg::JsValue { return r.getHandle(js); })));
 
     for (auto& reg: regs) {
       if (reg->executor.isCurrent()) {
@@ -1261,14 +1303,16 @@ void AbortSignal::serialize(jsg::Lock& js, jsg::Serializer& serializer) {
       externalHandler != nullptr, DOMDataCloneError, "AbortSignal can only be serialized for RPC.");
   externalHandler->markReplayIneligible();
 
-  serializer.writeRawUint32(static_cast<uint>(getAborted(js)));
+  // Read the state once, so the payload's flag and whether it carries an external always agree.
+  bool aborted = getAborted(js);
+  serializer.writeRawUint32(static_cast<uint>(aborted));
   serializer.writeRawUint32(static_cast<uint>(flag));
   // getReason() falls back to a pending (RPC-received but not yet triggered) reason, so a
   // deserialized signal re-serialized before its receiving request processed the abort still
   // carries the reason along; it returns undefined when there is none.
   serializer.write(js, getReason(js));
 
-  if (getAborted(js) || getNeverAborts()) {
+  if (aborted || getNeverAborts()) {
     // This AbortSignal cannot be triggered in the future. No stream is needed.
     return;
   }
@@ -1294,6 +1338,11 @@ void AbortSignal::serialize(jsg::Lock& js, jsg::Serializer& serializer) {
   // If this->triggerAbort(...) is called, each clone will be informed.
   rpcRegistrations.add(kj::arc<RpcRegistration>(ioContext.getCrossContextExecutor(),
       ioContext.createObject<AbortTriggerRpcClient>(kj::mv(triggerCap))));
+
+  // If this signal was itself received over RPC, it only starts listening for remote aborts once
+  // someone observes it. Forwarding or returning it creates a new clone that depends on this
+  // signal to propagate the abort, so start the subscription now just as adding a listener does.
+  subscribeToRpcAbort(js);
 }
 
 jsg::Ref<AbortSignal> AbortSignal::deserialize(
@@ -1359,6 +1408,9 @@ bool AbortSignal::isRpcReceiverContextCurrent() {
 
 bool AbortSignal::hasPendingReason() {
   KJ_IF_SOME(pr, pendingReason) {
+    if (pr->deliveryPending.load(std::memory_order_acquire)) {
+      return false;
+    }
     return *pr->value.lockShared() != nullptr;
   }
 
@@ -1367,6 +1419,14 @@ bool AbortSignal::hasPendingReason() {
 
 kj::Maybe<jsg::JsValue> AbortSignal::deserializePendingReason(jsg::Lock& js) {
   KJ_IF_SOME(pr, pendingReason) {
+    if (pr->deliveryPending.load(std::memory_order_acquire)) {
+      return kj::none;
+    }
+
+    KJ_IF_SOME(r, reason) {
+      return r.getHandle(js);
+    }
+
     // Copy the pending state out under the mutex; the JS work below then runs without
     // holding it. (The box is written at most once, by the receiving request; it may be read
     // from any context.)
@@ -1388,16 +1448,20 @@ kj::Maybe<jsg::JsValue> AbortSignal::deserializePendingReason(jsg::Lock& js) {
     }();
 
     KJ_IF_SOME(p, pending) {
-      KJ_SWITCH_ONEOF(p) {
-        KJ_CASE_ONEOF(v8Serialized, kj::Array<kj::byte>) {
-          jsg::Deserializer des(js, v8Serialized);
-          return kj::some(des.readValue(js));
+      auto value = [&]() -> jsg::JsValue {
+        KJ_SWITCH_ONEOF(p) {
+          KJ_CASE_ONEOF(v8Serialized, kj::Array<kj::byte>) {
+            jsg::Deserializer des(js, v8Serialized);
+            return des.readValue(js);
+          }
+          KJ_CASE_ONEOF(exception, kj::Exception) {
+            return js.exceptionToJsValue(kj::mv(exception)).getHandle(js);
+          }
         }
-        KJ_CASE_ONEOF(exception, kj::Exception) {
-          return kj::some(js.exceptionToJsValue(kj::mv(exception)).getHandle(js));
-        }
-      }
-      KJ_UNREACHABLE;
+        KJ_UNREACHABLE;
+      }();
+      reason = value.addRef(js);
+      return kj::mv(value);
     }
   }
 
@@ -1436,10 +1500,22 @@ void AbortSignal::subscribeToRpcAbort(jsg::Lock& js) {
   }
 
   KJ_IF_SOME(promise, rpcAbortPromise) {
-    IoContext::current().awaitIo(js, kj::mv(*promise), [self = JSG_THIS](jsg::Lock& js) mutable {
+    // Only suppress synchronous reads of pendingReason if no remote abort has already arrived;
+    // otherwise signal.aborted would briefly flip from true back to false until awaitIo() runs.
+    kj::Maybe<PendingReason::DeliveryGuard> deliveryGuard;
+    if (!hasPendingReason()) {
+      KJ_IF_SOME(pr, pendingReason) {
+        deliveryGuard = PendingReason::DeliveryGuard(pr.addRef());
+      }
+    }
+
+    IoContext::current().awaitIo(js, kj::mv(*promise),
+        [self = JSG_THIS, guard = kj::mv(deliveryGuard)](jsg::Lock& js) mutable {
+      guard = kj::none;
       KJ_IF_SOME(r, self->deserializePendingReason(js)) {
         self->triggerAbort(js, r);
       }
+      self->pendingReason = kj::none;
     });
 
     rpcAbortPromise = kj::none;
@@ -1480,44 +1556,48 @@ void EventTarget::visitForGc(jsg::GcVisitor& visitor) {
   }
 }
 
-kj::Promise<void> Scheduler::wait(
+jsg::Promise<void> Scheduler::wait(
     jsg::Lock& js, double delay, jsg::Optional<WaitOptions> maybeOptions) {
-  KJ_IF_SOME(options, maybeOptions) {
-    KJ_IF_SOME(s, options.signal) {
-      if (s->getAborted(js)) {
-        return js.exceptionToKj(s->getReason(js));
-      }
-    }
-  }
-
-  // TODO(cleanup): Use jsg promise and resolver to avoid an unlock/relock. However, we need
-  //   the abort signal to support wrapping jsg promises.
-  auto paf = kj::newPromiseAndFulfiller<void>();
-
   auto context = js.v8Context();
-
   auto& global = jsg::extractInternalPointer<ServiceWorkerGlobalScope, true>(
       js.v8Isolate, context, context->Global(), jsg::kNonResourceWrappableTagRange);
-  auto timeoutId = global.setTimeoutInternal(
-      [fulfiller = IoContext::current().addObject(kj::mv(paf.fulfiller))](jsg::Lock& lock) mutable {
-    fulfiller->fulfill();
-  }, delay, "scheduler.wait"_kj);
 
-  auto promise = kj::mv(paf.promise);
+  // The timer callback already runs under the isolate lock. Resolve here so the
+  // continuation runs during this turn's microtask checkpoint.
+  auto waitForTimer = [&]() {
+    auto [promise, resolver] = js.newPromiseAndResolver<void>();
+    global.setTimeoutInternal([resolver = kj::mv(resolver)](jsg::Lock& lock) mutable {
+      resolver.resolve(lock);
+    }, delay, "scheduler.wait"_kj);
+    return kj::mv(promise);
+  };
 
   KJ_IF_SOME(options, maybeOptions) {
     KJ_IF_SOME(s, options.signal) {
-      promise = s->wrap(js, kj::mv(promise));
+      if (s->getNeverAborts()) return waitForTimer();
+      auto& ioContext = IoContext::current();
+      if (s->getAborted(js)) {
+        return js.rejectedPromise<void>(s->getReason(js));
+      }
+
+      // AbortSignal::wrap cancels a KJ promise in the originating IoContext.
+      // TODO(cleanup): Use addAbortAction to settle the JS promise directly on abort too.
+      auto paf = kj::newPromiseAndFulfiller<void>();
+      auto timeoutId = global.setTimeoutInternal(
+          [fulfiller = ioContext.addObject(kj::mv(paf.fulfiller))](jsg::Lock&) mutable {
+        fulfiller->fulfill();
+      }, delay, "scheduler.wait"_kj);
+      auto promise = s->wrap(js, kj::mv(paf.promise));
       // When the signal aborts and the canceler drops the promise, clear the underlying
       // timeout to free the quota slot. clearTimeoutImpl is a no-op if the timeout has
       // already fired, so this is safe on the normal completion path as well.
-      promise = promise.attach(kj::defer([timeoutId, &ioContext = IoContext::current()]() {
+      return ioContext.awaitIo(js, promise.attach(kj::defer([timeoutId, &ioContext]() {
         ioContext.clearTimeoutImpl(TimeoutId::fromNumber(timeoutId));
-      }));
+      })));
     }
   }
 
-  return kj::mv(promise);
+  return waitForTimer();
 }
 
 size_t EventTarget::EventHandler::jsgGetMemorySelfSize() const {

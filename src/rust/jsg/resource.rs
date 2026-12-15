@@ -328,8 +328,6 @@ impl<'s, R: Resource + 'static> FromJS<'s> for Rc<R> {
     type ResultType = Self;
 
     const UNION_MEMBER: UnionMember = UnionMember::Resource;
-    const OBJECT_CONVERSION_MAY_RUN_SCRIPT: bool = false;
-
     fn type_name() -> String {
         R::class_name().to_owned()
     }
@@ -520,6 +518,10 @@ impl<R: Resource> Traced for Rc<R> {
 // Weak references don't keep the target alive and have no GC edges to trace.
 impl<R: Resource + Send> Traced for Weak<R> {
     fn trace(&self, _visitor: &mut v8::GcVisitor) {}
+
+    fn holds_gc_references() -> bool {
+        false
+    }
 }
 
 impl<R: Resource + Send> crate::HoldsNoGcReferences for Weak<R> {}

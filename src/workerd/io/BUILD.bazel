@@ -184,6 +184,7 @@ wd_cc_library(
         "//src/workerd/api:encoding",
         "//src/workerd/api:fuzzilli",
         "//src/workerd/api:hibernation-event-params",
+        "//src/workerd/api:per-isolate-bootstrap-audit",
         "//src/workerd/api:url",
         "//src/workerd/api:url-bootstrap",
         "//src/workerd/api:urlpattern-bootstrap",
@@ -213,20 +214,14 @@ wd_cc_library(
 
 wd_cc_library(
     name = "compatibility-date",
-    srcs = [
-        "compatibility-date.c++",
-        # The C++ compiler, used unless the RUST_COMPAT_DATE autogate is on.
-        "compatibility-date-legacy.c++",
-    ],
+    srcs = ["compatibility-date.c++"],
     hdrs = [
         "compatibility-date.h",
-        "compatibility-date-legacy.h",
         "validation.h",
     ],
     implementation_deps = [
         ":compat-date",
         ":compat-date/bridge.rs@cxx",
-        "//src/workerd/util:autogate",
     ],
     visibility = ["//visibility:public"],
     deps = [
@@ -239,7 +234,7 @@ wd_cc_library(
     ],
 )
 
-# The Rust compiler behind compatibility-date.h, under the RUST_COMPAT_DATE autogate.
+# The compiler of compatibility dates and flags behind compatibility-date.h.
 wd_rust_crate(
     name = "compat-date",
     srcs = glob(["compat-date/**/*.rs"]) + [":compat-date/maximum_date.rs"],
@@ -271,6 +266,7 @@ wd_cc_library(
     deps = [
         ":worker-interface_capnp",
         "//src/workerd/jsg",
+        "//src/workerd/util:completion-membrane",
         "@capnp-cpp//src/capnp:capnp-rpc",
         "@capnp-cpp//src/capnp/compat:http-over-capnp",
         "@capnp-cpp//src/kj:kj-async-io",
@@ -286,12 +282,10 @@ kj_test(
 wd_cc_library(
     name = "features",
     hdrs = ["features.h"],
-    implementation_deps = [
-        "//src/workerd/jsg",
-    ],
     visibility = ["//visibility:public"],
     deps = [
         ":compatibility-date_capnp",
+        "//src/workerd/jsg",
     ],
 )
 
@@ -340,7 +334,6 @@ wd_cc_library(
     hdrs = ["worker-source.h"],
     visibility = ["//visibility:public"],
     deps = [
-        "//src/rust/cxx-integration",
         "@capnp-cpp//src/capnp",
         "@workerd-v8//:v8",
     ],
@@ -434,6 +427,7 @@ wd_cc_library(
     deps = [
         "//src/rust/async-trace",
         "@capnp-cpp//src/kj",
+        "@capnp-cpp//src/kj:kj-async-core",
     ],
 )
 
@@ -538,6 +532,14 @@ wd_cc_library(
 )
 
 wd_cc_library(
+    name = "on-hibernate-event",
+    srcs = ["on-hibernate-event.c++"],
+    hdrs = ["on-hibernate-event.h"],
+    visibility = ["//visibility:public"],
+    deps = [":io"],
+)
+
+wd_cc_library(
     name = "otlp-span-submitter",
     srcs = ["otlp-span-submitter.c++"],
     hdrs = ["otlp-span-submitter.h"],
@@ -550,7 +552,6 @@ wd_cc_library(
         ":io",
         "//src/rust/otlp",
         "//src/workerd/util:strong-bool",
-        "@capnp-cpp//src/kj/compat:kj-http",
     ],
 )
 
@@ -584,7 +585,6 @@ wd_cc_library(
         "//src/rust/worker",
         "//src/rust/worker:bridge",
         "//src/rust/worker:failure.rs@cxx",
-        "//src/workerd/util:autogate",
     ],
 )
 
@@ -594,6 +594,8 @@ kj_test(
         ":worker-interface",
         "//src/workerd/util",
         "//src/workerd/util:stream-utils",
+        "@capnp-cpp//src/capnp:capnp-rpc",
+        "@capnp-cpp//src/capnp/compat:http-over-capnp",
     ],
 )
 
@@ -640,8 +642,9 @@ wd_cc_embed(
 )
 
 # Maximum compatibility date that can safely be set using code compiled from this repo. Set to
-# 7 days beyond the release date so that users can set their compat date to today even if
-# they're running a workerd release from a few days ago.
+# 14 days beyond the release date so that users can set their compat date to today even if
+# they're running a workerd release from a few days ago: a release reaches npm only once it has
+# rolled out to Cloudflare, some days after its release date.
 #
 # Note that the production Cloudflare Workers upload API always accepts any date up to the current
 # date regardless of this constant, on the assumption that Cloudflare is always running the latest
@@ -668,6 +671,9 @@ wd_capnp_library(
         ":outcome_capnp",
         ":script-version_capnp",
         ":trace_capnp",
+        # A direct dependency for the Rust library: capnpc-rust's code names
+        # `crate::byte_stream_capnp`, which only a direct dependency provides.
+        "@capnp-cpp//src/capnp/compat:byte-stream_capnp",
         "@capnp-cpp//src/capnp/compat:http-over-capnp_capnp",
     ],
 )
@@ -711,7 +717,10 @@ kj_test(
 
 kj_test(
     src = "async-trace-test.c++",
-    deps = [":async-trace"],
+    deps = [
+        ":async-trace",
+        "@capnp-cpp//src/kj:kj-async-core",
+    ],
 )
 
 kj_test(
@@ -770,21 +779,6 @@ kj_test(
     ],
 )
 
-# Checks that the Rust compiler agrees with the C++ one in compatibility-date-legacy.c++.
-# It compiles about 5,400 configurations twice, which takes 10-25 s in a fastbuild and longer in
-# some debug builds, more than the 15 s .bazelrc gives a medium test.
-kj_test(
-    size = "large",
-    src = "compatibility-date-legacy-test.c++",
-    # The test turns RUST_COMPAT_DATE on itself.
-    generate_all_autogates_variant = False,
-    deps = [
-        ":compatibility-date",
-        ":maximum-compatibility-date",
-        "//src/workerd/util:autogate",
-    ],
-)
-
 kj_test(
     src = "features-test.c++",
     deps = [
@@ -807,6 +801,7 @@ kj_test(
     src = "trace-stream-test.c++",
     deps = [
         ":io",
+        "//src/workerd/tests:test-fixture",
     ],
 )
 
@@ -814,6 +809,35 @@ kj_test(
     src = "invocation-span-test.c++",
     deps = [
         ":invocation-span",
+        ":span-test-util",
+        "//src/workerd/util:thread-scopes",
+    ],
+)
+
+wd_cc_library(
+    name = "span-test-util",
+    testonly = True,
+    hdrs = ["span-test-util.h"],
+    deps = [":trace"],
+)
+
+kj_test(
+    src = "otlp-span-submitter-test.c++",
+    deps = [
+        ":invocation-span",
+        ":otlp-span-submitter",
+        ":span-test-util",
+        "//src/opentelemetry:otlp_cc_proto",
+        "//src/workerd/util:thread-scopes",
+        "@protobuf//:differencer",
+    ],
+)
+
+kj_test(
+    src = "invocation-span-time-test.c++",
+    deps = [
+        ":invocation-span",
+        ":span-test-util",
         "//src/workerd/util:thread-scopes",
     ],
 )
@@ -926,6 +950,8 @@ kj_test(
 
 kj_test(
     src = "async-trace-io-test.c++",
+    # Most cases start an isolate. Running them all in one process can exceed 15s on ARM64.
+    shard_count = 2,
     deps = [
         ":io",
         "//src/workerd/tests:test-fixture",
@@ -943,13 +969,19 @@ kj_test(
 kj_test(
     src = "worker-entrypoint-test.c++",
     deps = [
+        ":bench_capnp",
+        ":timer-test-fixture",
         ":worker-entrypoint",
         "//src/workerd/tests:test-fixture",
         "@capnp-cpp//src/kj:kj-async-io",
     ],
 )
 
+# Each of its cases sets up a fresh TestFixture, whose bootstrap installs the TypeScript streams
+# under the @all-autogates variant; in an ASan build the cases take more than 15 s in all, a
+# medium test's whole timeout.
 kj_test(
+    size = "large",
     src = "hibernation-manager-test.c++",
     deps = [
         ":io",
@@ -961,6 +993,7 @@ kj_test(
     src = "incoming-request-test.c++",
     deps = [
         ":io",
+        ":on-hibernate-event",
         "//src/workerd/tests:test-fixture",
         "@capnp-cpp//src/kj:kj-async-core",
         "@capnp-cpp//src/kj:kj-async-io",
@@ -1023,6 +1056,11 @@ kj_test(
         ":io",
         "//src/workerd/tests:test-fixture",
     ],
+)
+
+kj_test(
+    src = "io-timers-test.c++",
+    deps = [":io"],
 )
 
 kj_test(

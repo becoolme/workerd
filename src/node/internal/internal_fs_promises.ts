@@ -45,7 +45,7 @@ import {
   kBadge,
   kFileHandle,
   Stats,
-  validatePosition,
+  validateReadPosition,
   type Position,
   type RawTime,
   type SymlinkType,
@@ -58,6 +58,7 @@ import type { Dirent } from 'node-internal:internal_fs';
 import { Buffer } from 'node-internal:internal_buffer';
 import { type Dir } from 'node-internal:internal_fs';
 import { ERR_EBADF } from 'node-internal:internal_errors';
+import { kNullProtoObject } from 'node-internal:internal_utils';
 import {
   validateBoolean,
   validateObject,
@@ -187,7 +188,7 @@ export class FileHandle extends EventEmitter {
 
       validateUint32(actualOffset, 'offset');
       validateUint32(actualLength, 'length');
-      validatePosition(actualPosition, 'position');
+      validateReadPosition(actualPosition, 'position');
 
       const bytesRead = fssync.readSync(
         this.#fd,
@@ -388,15 +389,29 @@ export function access(
   });
 }
 
+// readFile, writeFile and appendFile take a FileHandle as well as a
+// path or fd. A closed FileHandle has no fd, so it is EBADF.
+function toPathOrFd(
+  path: number | FilePath | FileHandle,
+  syscall: string
+): number | FilePath {
+  if (!(path instanceof FileHandle)) return path;
+  const fd = path.fd;
+  if (fd === undefined) {
+    throw new ERR_EBADF({ syscall });
+  }
+  return fd;
+}
+
 export function appendFile(
-  path: number | FilePath,
+  path: number | FilePath | FileHandle,
   data: string | ArrayBufferView,
   options: WriteFileOptions = {}
 ): Promise<void> {
   return Promise.try(() => {
     // While appendFileSync returns the number of bytes written,
     // the promise version does not return anything when successful.
-    fssync.appendFileSync(path, data, options);
+    fssync.appendFileSync(toPathOrFd(path, 'write'), data, options);
   });
 }
 
@@ -524,7 +539,7 @@ export function lstat(
 
 export function mkdir(
   path: FilePath,
-  options: number | MakeDirectoryOptions = {}
+  options: number | string | MakeDirectoryOptions = {}
 ): Promise<string | undefined> {
   return Promise.try(() => fssync.mkdirSync(path, options));
 }
@@ -534,6 +549,31 @@ export function mkdtemp(
   options: MkdirTempSyncOptions = {}
 ): Promise<string> {
   return Promise.try(() => fssync.mkdtempSync(prefix, options));
+}
+
+type MkdtempDisposableResult = {
+  path: string;
+  remove(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
+};
+
+export function mkdtempDisposable(
+  prefix: FilePath,
+  options: MkdirTempSyncOptions = {}
+): Promise<MkdtempDisposableResult> {
+  return Promise.try(() => {
+    const { path, remove: removeSync } = fssync.mkdtempDisposableSync(
+      prefix,
+      options
+    );
+    const remove = (): Promise<void> => Promise.try(removeSync);
+    return {
+      __proto__: kNullProtoObject,
+      path,
+      remove,
+      [Symbol.asyncDispose]: remove,
+    };
+  });
 }
 
 export function open(
@@ -561,10 +601,12 @@ export function readdir(
 }
 
 export function readFile(
-  path: number | FilePath,
+  path: number | FilePath | FileHandle,
   options: ValidEncoding | ReadFileSyncOptions = {}
 ): Promise<string | Buffer> {
-  return Promise.try(() => fssync.readFileSync(path, options));
+  return Promise.try(() =>
+    fssync.readFileSync(toPathOrFd(path, 'read'), options)
+  );
 }
 
 export function readlink(
@@ -651,14 +693,14 @@ export function watch(): Promise<void> {
 }
 
 export function writeFile(
-  path: number | FilePath,
+  path: number | FilePath | FileHandle,
   data: string | ArrayBufferView,
   options: ValidEncoding | WriteFileOptions = {}
 ): Promise<void> {
   return Promise.try(() => {
     // While writeFileSync returns the number of bytes written,
     // the promise version does not return anything when successful.
-    fssync.writeFileSync(path, data, options);
+    fssync.writeFileSync(toPathOrFd(path, 'write'), data, options);
   });
 }
 

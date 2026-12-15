@@ -125,6 +125,14 @@ pub fn spawn_task_awaiting_kj_never_promise() {
     }));
 }
 
+/// Like `spawn_task_awaiting_kj_never_promise`, but the task holds the promise's future as a
+/// `kj_rs::SendKjFuture`, which aborts the process if dropped off its event loop.
+pub fn spawn_task_awaiting_send_kj_never_promise() {
+    drop(kj_rs_tokio::spawn(async {
+        let _ = kj_rs::KjFuture::into_send(crate::ffi::kj_never_promise()).await;
+    }));
+}
+
 /// A bridged future woken from a plain `std::thread` (no tokio, no KJ) ~20ms after its first
 /// poll, while the loop is parked in the port's `wait()`. Exercises the full cross-thread path
 /// into a PARKED tokio port: `FutureWakerCell` cross-thread fulfiller -> loop `Executor` -> port
@@ -218,6 +226,23 @@ pub fn spawn_detached_completing_task() {
         tokio::time::sleep(Duration::from_millis(5)).await;
         COMPLETED_TASKS.fetch_add(1, Ordering::SeqCst);
     }));
+}
+
+static YIELDING_STEPS: AtomicU64 = AtomicU64::new(0);
+
+/// See the bridge doc (lib.rs).
+pub fn spawn_detached_yielding_task(yields: u32) {
+    drop(kj_rs_tokio::spawn(async move {
+        for _ in 0..yields {
+            YIELDING_STEPS.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+        }
+        COMPLETED_TASKS.fetch_add(1, Ordering::SeqCst);
+    }));
+}
+
+pub fn yielding_task_steps() -> u64 {
+    YIELDING_STEPS.load(Ordering::SeqCst)
 }
 
 /// See the bridge doc on `task_fulfills_kj_fulfiller` (lib.rs).

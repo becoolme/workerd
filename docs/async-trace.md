@@ -136,12 +136,12 @@ led to it.
 
 ### Operations and adoption
 
-Binding calls (`fetch`, KV, Durable Object storage, R2, ...) are made within a trace span. Each
-span created for a traced context also creates an `operation` resource, named after the span and
-annotated with the span's tags. The JavaScript side of the call then waits for the result through
-an `awaitIo()` bridge. That bridge _adopts_ the operation instead of creating a generic `awaitIo`
-resource, so when the result arrives, the turn's cause is `kv_get` or `fetch` rather than
-`awaitIo`.
+Binding calls that wait on I/O (`fetch`, KV, asynchronous Durable Object storage, R2, ...) are made
+within a trace span; synchronous calls such as `sql.exec()` have none. Each span created for a
+traced context also creates an `operation` resource, named after the span and annotated with the
+span's tags. The JavaScript side of the call then waits for the result through an `awaitIo()`
+bridge. That bridge _adopts_ the operation instead of creating a generic `awaitIo` resource, so when
+the result arrives, the turn's cause is `kv_get` or `fetch` rather than `awaitIo`.
 
 An `awaitIo()` bridge adopts the most recently created operation of the current turn that is
 still pending. Operations that have settled, or that were explicitly detached, don't
@@ -407,7 +407,7 @@ are all zero, the context's trace is complete and consistent.
 | `unbalanced`        | `after`s that didn't match the innermost `before`, and callbacks still open when a turn ended.          |
 | `ambiguousBindings` | `awaitIo()` bridges that adopted an operation while more than one was eligible.                         |
 | `unusedOperationNames` | `IoContext::AwaitIoOperation` scopes that ended normally without any bridge taking their name.      |
-| `foreignThread`     | Calls from a thread other than the context's. These are dropped.                                        |
+| `foreignThread`     | Calls made off the context's event loop. These are dropped.                                             |
 
 A nonzero value other than `created` usually means an instrumentation bug in the runtime, and is
 worth reporting.
@@ -452,10 +452,12 @@ connected). If there is at least one sink, it creates an
 `--async-trace` makes the observer add the NDJSON sink. An embedder can implement the observer to
 enable tracing for selected isolates and deliver events through its own `AsyncTraceListener`.
 
-An `AsyncTracker` belongs to one context and is used only from that context's thread. It hands
+An `AsyncTracker` belongs to one context and is used only on that context's event loop. It hands
 out `AsyncResource` handles, tracks turns, callback scopes and pending operations, and passes
-events to its sinks. When the context is destroyed, the tracker reports `ctx_end` and drops the
-sinks. Handles that outlive it do nothing.
+events to its sinks. When the context is destroyed on its event loop, the tracker reports `ctx_end`
+and drops the sinks; if the tracker is ever closed or destroyed off its event loop, it logs an
+error and leaks its sinks rather than invoking or destroying them there. Handles that outlive it
+do nothing.
 
 The NDJSON sink is implemented in Rust and serializes events without a C++ call per event. Each
 context buffers its own lines, and one process-wide `AsyncTraceWriter` appends them to the file.

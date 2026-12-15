@@ -49,8 +49,8 @@ behavior a test depends on is pinned by naming its flag in **both** configs.
 Each suite's `<name>-cpp.wd-test` documents its pinned set with a one-line
 reason per flag, and the suite's AGENTS.md tables the flags against the
 legacy tests that guard their unflagged sides. The TypeScript implementation
-hard-codes the modern behaviors, so pinning them also keeps the two cells
-comparable at the oldest date. Dateless opt-in flags that gate behaviors on
+hard-codes the modern side of most of them, so pinning them also keeps the
+two cells comparable at the oldest date. Dateless opt-in flags that gate behaviors on
 a suite's surface (e.g. `pedantic_wpt`) get a dedicated cell running the
 full shared module set with the flag added, with the flag-off side pinned
 in the legacy cells.
@@ -66,9 +66,24 @@ pre-flag behaviors — the ones workers with old compat dates still depend on
 and that backward compatibility protects. Each suite therefore also carries a
 `<name>-cpp-legacy.wd-test` cell that omits the semantic flags entirely and
 asserts the original behaviors as a regression guard (separate `legacy-*.js`
-modules with their own `legacy-main.js` entry point). Legacy cells are
-C++-only — the TypeScript implementation hard-codes the modern behaviors
-regardless of these flags — and their `wd_test` sets
+modules with their own `legacy-main.js` entry point). The TypeScript
+implementation hard-codes the modern side of most of these flags, but
+consults the following as C++ does, so the legacy tests of each also run in
+TypeScript cells:
+
+| Flag | TypeScript cells running its unflagged side |
+| --- | --- |
+| `streams_byob_reader_detaches_buffer` | `identity-ts-legacy`, `readable-byte-ts-nodetach`, `src/tests/node/net`'s `net-ts-legacy` |
+| `streams_enable_constructors` | `readable-ts-legacy`, `readable-byte-ts-legacy`, `writable-ts-legacy`, `piping-ts-legacy`, and in `src/tests/node`, `stream-ts-legacy` and `http-server-ts-legacy` |
+| `transformstream_enable_standard_constructor` | `transform-ts-legacy`, `transform-ts-legacy-gate` (with this flag but not `streams_enable_constructors`), `encoding-ts-legacy`, `cache-ts-legacy`, and `src/tests/node`'s `stream-ts-legacy` |
+| `strip_bom_in_read_all_text` (consulted by the C++ bridge, which builds a TypeScript-backed body's text()) | `readable-ts-legacy` |
+| `set_tostring_tag` | `identity-ts-legacy`, `digest-ts-legacy`, and in `src/workerd/api/tests`, `webfs-untagged-ts-test` |
+
+A TypeScript legacy cell runs only these flags' legacy tests (through an
+entry point of its own, `legacy-ts-main.js`, where the C++ cell's legacy
+tests cover other flags too), and pins the divergences of the flags it does
+not consult. A TypeScript main cell pins each of these flags that its C++
+twin pins. Every legacy cell's `wd_test` sets
 `generate_all_compat_flags_variant = False`, since the 2999-12-31 variant
 would turn the omitted flags back on and contradict the cell's purpose.
 
@@ -82,18 +97,19 @@ in the same change:
 1. **Pin the new flag in the main config of every implementation whose
    behavior it changes.** The C++ cell pins every semantic flag it is
    subject to. The TS cell stays minimal, pinning only flags the TypeScript
-   implementation actually consults — its omissions are themselves an
-   assertion of flag-indifference (see the comment in
+   implementation actually consults (the table above) — its omissions are
+   themselves an assertion of flag-indifference (see the comment in
    `identity-ts.wd-test`).
 2. **Update the shared tests to assert the new default behavior**, using the
    `which-impl` pattern wherever the implementations diverge under the new
    flag.
 3. **Preserve the outgoing behavior as a legacy test.** Add `legacy-*.js`
    module(s) asserting the pre-flag behavior, run by the unflagged
-   `<name>-cpp-legacy.wd-test` cell. If the pre-flag behavior cannot be
-   reproduced by the fully-unflagged cell — for example, it only manifests
-   in combination with some other flag being on — add a dedicated legacy
-   config pinning exactly that combination, again with
+   `<name>-cpp-legacy.wd-test` cell, and by a TypeScript legacy cell too if
+   the TypeScript implementation consults the flag. If the pre-flag
+   behavior cannot be reproduced by the fully-unflagged cell — for example,
+   it only manifests in combination with some other flag being on — add a
+   dedicated legacy config pinning exactly that combination, again with
    `generate_all_compat_flags_variant = False`.
 
 A main cell that lags the current defaults is a bug in the suite: it means
@@ -114,11 +130,60 @@ const expected = usingTsImpl ? RangeError : TypeError;
 throws(() => new IdentityTransformStream({ highWaterMark: -1 }), expected);
 ```
 
-`which-impl.js` reads
-`globalThis.Cloudflare.compatibilityFlags['typescript_implemented_streams']`.
-This pins every known divergence: if either implementation changes its side,
-the corresponding cell fails. Document each divergence in the header comment
-of the file that asserts it.
+`which-impl.js` reads the cell's `USING_TS_IMPL` binding (see Selecting the
+implementation). This pins every known divergence: if either implementation
+changes its side, the corresponding cell fails. Document each divergence in
+the header comment of the file that asserts it.
+
+## Selecting the implementation
+
+The `TS_WEB_STREAMS` autogate swaps in the TypeScript implementation for
+the whole process, so the `<name>-ts.wd-test` config enables it in its
+`autogates` list. User code cannot read autogates, so every cell of a suite
+with a `which-impl.js` also declares the implementation it runs through a
+`USING_TS_IMPL` JSON binding on its test worker: `true` in the TypeScript
+cell, `false` in the C++ cells. The C++ cells set
+`all_autogates_variant_excludes = ["ts-web-streams"]` in `BUILD.bazel`, so
+that their `@all-autogates` variants enable every other autogate without
+swapping in the TypeScript implementation.
+
+A config that runs both implementations side by side, such as the
+cross-implementation JS RPC tests, cannot use a process-wide autogate. It
+keeps selecting the TypeScript implementation per worker with the
+`typescript_implemented_streams` compatibility flag.
+
+## What enabling TS_WEB_STREAMS changes
+
+The autogate swaps the implementation for every Worker in the process,
+whatever its compatibility date, so a Worker that runs on the C++
+implementation meets every divergence the moment the gate is on; no
+compatibility flag holds any of them back. Enabling it accepts all of
+them. The suites' ledgers are the full list:
+
+| Suite | Ledger rows |
+| --- | --- |
+| `compression/` | 17 |
+| `digest/` | 3 |
+| `encoding/` | 10 |
+| `identity/` | 29 |
+| `piping/` | 19 |
+| `r2-patterns/` | 5 |
+| `readable/` | 41 |
+| `readable-byte/` | 48 |
+| `strategies/` | 7 |
+| `transform/` | 28 |
+| `writable/` | 21 |
+
+`inspect/` has no ledger: its one divergence is the whole suite, the
+TypeScript streams having no custom `util.inspect`, so that every stream
+inspects as a bare `ClassName {}`. The node suites (`src/tests/node/`)
+carry ledgers of their own. Some kinds of divergence recur across suites:
+
+- **Error messages.** Rows in nine of the ledgers differ only, or also, in
+  a message, such as the TypeError a locked stream fails a pipe with
+  (`piping/` #18).
+- **Constructor source text**, which is `[native code]` only under C++
+  (`encoding/` #5, and `identity/`'s `api-surface.js`).
 
 ## Running
 
@@ -126,14 +191,15 @@ of the file that asserts it.
 bazel test //src/tests/streams/...
 ```
 
-Targets per suite: `<name>-cpp@`, `<name>-ts@`, each with `@all-compat-flags`
-and `@all-autogates` variants, plus `@gc-stress` (off-by-default; run with
-`--test_tag_filters=`). `workerd test` requires an exported `test()` handler
-per case; assertions come from `node:assert` (`nodejs_compat` is in both
-configs' flag lists). The `scaling/` suite is the exception to the
-variant set: it times shapes at 80k-160k entries, so it has no
-`@gc-stress` variant, skips the sanitizer builds, and its C++ cell is
-`off-by-default` (see its `AGENTS.md`).
+Targets per suite: `<name>-cpp@`, `<name>-ts@`, each with an
+`@all-compat-flags` variant, plus `@gc-stress` (off-by-default; run with
+`--test_tag_filters=`), and an `@all-autogates` variant, which leaves the
+C++ cells on the C++ implementation.
+`workerd test` requires an exported `test()` handler per case; assertions
+come from `node:assert` (`nodejs_compat` is in both configs' flag lists).
+The `scaling/` suite is the exception to the variant set: it times shapes at
+80k-160k entries, so it has no `@gc-stress` variant, skips the sanitizer
+builds, and its C++ cell is `off-by-default` (see its `AGENTS.md`).
 
 ## Streams tests that live elsewhere (by design)
 

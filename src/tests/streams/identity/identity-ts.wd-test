@@ -2,15 +2,18 @@ using Workerd = import "/workerd/workerd.capnp";
 using IdentityModules = import "identity-modules.capnp";
 
 # Runs the identity streams suite against the TypeScript implementation
-# (typescript_implemented_streams).
+# (the TS_WEB_STREAMS autogate).
 # The embedded modules are byte-for-byte the same ones identity-cpp.wd-test
 # runs against the legacy C++ implementation.
 #
 # The semantic flags pinned in identity-cpp.wd-test are deliberately absent
-# here: the TypeScript implementation hard-codes the modern behaviors they
-# select, and this cell verifies that indifference — the `@` variant runs
-# with all of them OFF (a pre-flag compat date opting into TS streams still
-# gets modern semantics), and `@all-compat-flags` runs with all of them ON.
+# here, but for a few: the TypeScript implementation hard-codes the modern
+# behaviors they select, and this cell verifies that indifference — the `@`
+# variant runs with all of them OFF (a pre-flag compat date opting into TS
+# streams still gets modern semantics), and `@all-compat-flags` runs with
+# all of them ON. The exceptions are the flags the TypeScript implementation
+# consults as C++ does, pinned here: ../AGENTS.md lists them with the cells
+# that run their unflagged sides.
 #
 # expose_draining_reader IS consulted by the TS bootstrap: it installs the
 # internal ReadableStreamDrainingReader global (the C++ bridge's bulk-drain
@@ -25,16 +28,19 @@ const unitTests :Workerd.Config = (
         modules = IdentityModules.modules,
         compatibilityFlags = [
           "nodejs_compat",
-          "typescript_implemented_streams",
+          "set_tostring_tag",
+          "streams_byob_reader_detaches_buffer",
           "expose_draining_reader",
           "experimental",
         ],
         bindings = [
           ( name = "SELF", service = "streams-identity-ts" ),
+          ( name = "USING_TS_IMPL", json = "true" ),
         ],
       )
     ),
   ],
   # For gc-interplay.js.
   v8Flags = ["--expose-gc"],
+  autogates = ["workerd-autogate-ts-web-streams"],
 );

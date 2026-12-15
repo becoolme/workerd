@@ -63,6 +63,7 @@ def wd_rust_crate(
         name,
         srcs = None,
         crate_root = None,
+        aliases = {},
         cxx_bridge_src = None,
         cxx_bridge_srcs = [],
         deps = [],
@@ -77,6 +78,7 @@ def wd_rust_crate(
         test_compile_data = [],
         test_size = "medium",
         test_shard_count = None,
+        test_features = [],
         cxx_bridge_deps = [],
         cxx_bridge_hdrs = None,
         cxx_bridge_tags = [],
@@ -93,6 +95,7 @@ def wd_rust_crate(
             the package also holds other crates or C++. The *-test.rs files among them are the
             crate's unit tests and are compiled only into <name>_test; see split_rust_test_srcs.
         crate_root: the crate's root module, if not lib.rs or <name>.rs.
+        aliases: remap of dependency labels to crate names passed to rust_library.
         cxx_bridge_src: (optional) .rs source file with cxx ffi bridge definition. The rule will
             generation additional<name>@cxx c++ library with cxx bindings if this is set.
         deps: crate dependencies: rust crates.
@@ -111,9 +114,13 @@ def wd_rust_crate(
         test_shard_count: the number of shards to split the unit tests between, for crates
             whose many tests together take long, since RUST_TEST_THREADS=1 runs them serially.
             See wd_rust_test.
+        test_features: C++ toolchain features of <name>_test's link, such as
+            CFI_CHECKED_TEST_FEATURES (//build:linking.bzl).
         cxx_bridge_deps: either a flat dependency list applied to every bridge source, or a dict of
             bridge source => dependency list.
-        cxx_bridge_hdrs: headers the bridges include!(); defaults to every .h file in the package.
+        cxx_bridge_hdrs: headers the bridges include!(); either a flat list applied to every bridge
+            source, a dict of bridge source => header list, or None (defaulting to every .h file in
+            the package).
         cxx_bridge_visibility: visibility of the generated <bridge>@cxx libraries, for C++ in
             another package that includes a bridge's header (it must also link the crate).
         testonly: True for a crate that only tests depend on (a test harness, the Rust half of a
@@ -146,14 +153,22 @@ def wd_rust_crate(
 
     include_prefix = rust_cxx_include_prefix()
 
-    hdrs = cxx_bridge_hdrs
-    if hdrs == None:
-        hdrs = native.glob(["**/*.h"], allow_empty = True)
+    if type(cxx_bridge_hdrs) == "dict":
+        invalid_bridge_hdrs = [bridge_src for bridge_src in cxx_bridge_hdrs.keys() if bridge_src not in cxx_bridge_srcs]
+        if invalid_bridge_hdrs:
+            fail("cxx_bridge_hdrs contains keys not present in cxx_bridge_srcs: %s" % sorted(invalid_bridge_hdrs))
+        bridge_hdrs = cxx_bridge_hdrs
+    else:
+        default_hdrs = native.glob(["**/*.h"], allow_empty = True) if cxx_bridge_hdrs == None else cxx_bridge_hdrs
+        bridge_hdrs = {
+            bridge_src: default_hdrs
+            for bridge_src in cxx_bridge_srcs
+        }
     for bridge_src in cxx_bridge_srcs:
         rust_cxx_bridge(
             name = bridge_src + "@cxx",
             src = bridge_src,
-            hdrs = hdrs,
+            hdrs = bridge_hdrs.get(bridge_src, []),
             include_prefix = include_prefix,
             strip_include_prefix = "",
             # Private by default: a C++ library that includes the bridge header also needs the
@@ -181,6 +196,7 @@ def wd_rust_crate(
         name = name,
         crate_name = crate_name,
         srcs = srcs,
+        aliases = aliases,
         deps = deps,
         link_deps = link_deps + ["@@//deps:rust_runtime"],
         rustc_env = rustc_env,
@@ -205,6 +221,7 @@ def wd_rust_crate(
         rustc_env = rustc_env,
         deps = test_deps,
         proc_macro_deps = test_proc_macro_deps,
+        features = test_features,
     )
 
     if len(proc_macro_deps) + len(cxx_bridge_srcs) > 0:

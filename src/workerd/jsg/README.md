@@ -146,15 +146,17 @@ so they remain injection-only.
 | `JSG_LAZY_READONLY_INSTANCE_PROPERTY(name, getter)` | Instance  | No               | No                      |
 | `JSG_LAZY_INSTANCE_PROPERTY(name, getter)`          | Instance  | Yes (after eval) | No                      |
 | `JSG_STATIC_CONSTANT(name)`                         | Class     | No               | N/A                     |
-| `JSG_PRIVATE_SYMBOL(name)`                          | Instance  | No               | No                      |
+| `JSG_PRIVATE_SYMBOL(name)`                          | Instance  | Privileged only  | No                      |
 
 `JSG_PRIVATE_SYMBOL(kName)` marks every instance with a V8-private property whose value is
 `true`, using `v8::Private::ForApi(isolate, "kName")`. C++ reads it with
-`JsObject::getPrivate(js, "kName")`; per-isolate bootstrap code uses
-`utils.getPrivate(object, "kName")`. The slot is not inherited, serialized, or visible to
-JavaScript reflection, including `Object.getOwnPropertySymbols` and `Reflect.ownKeys`.
-An ordinary JavaScript/API symbol with the same label cannot address it. Not represented
-in RTTI/generated types. Keep the native private-property utilities inaccessible to user code.
+`JsObject::getPrivate(js, "kName")`; per-isolate bootstrap code reads
+`object[nativeOps('util').getPrivateSymbol("kName")]`. The slot is not inherited, serialized, or
+visible to JavaScript reflection, including `Object.getOwnPropertySymbols` and `Reflect.ownKeys`.
+An ordinary JavaScript/API symbol with the same label cannot address it. The slot has no
+`ReadOnly` or `DontDelete` attribute, which V8 deprecates for private template properties, so
+code holding the private key can overwrite or delete it. Not represented in RTTI/generated
+types. Keep the native private-property utilities inaccessible to user code.
 
 ### Type Relationships
 
@@ -226,7 +228,8 @@ in RTTI/generated types. Keep the native private-property utilities inaccessible
 | Constant on constructor                   | `JSG_STATIC_CONSTANT`             | Read-only class-level value                       |
 
 **Default choice:** `JSG_PROTOTYPE_PROPERTY` (or readonly variant). Use instance properties
-only with specific justification — they break GC optimization.
+only with specific justification — they cost work at construction, and once a lazy one is
+read, the wrapper can't be dropped in a minor GC.
 
 ## GC-Visitable Types
 
@@ -629,8 +632,28 @@ constructor and initializes it once the whole value has been read, with JavaScri
    detachWrapper(); JS wrapper = empty shell
 ```
 
-Internal fields: slot 0 = `WORKERD_WRAPPABLE_TAG`, slot 1 = `Wrappable*` pointer.
-Check: `jsg::Wrappable::isWorkerdApiObject(object)`.
+Internal fields: one, never written; the `Wrappable` is reached through the tagged CppHeap pointer.
+Check: `jsg::Wrappable::tryUnwrapWorkerdApiObject(isolate, object)`.
+
+## Members of Resource Types
+
+A resource is destroyed on whichever thread holds the isolate lock: the garbage collector's,
+or the one that drains the deferred destruction queue. That need not be the thread of the
+IoContext it was made in, where I/O code runs without the lock. So a member must be safe to
+destroy there:
+
+| Member                                      | Hold it in                                  |
+| ------------------------------------------- | ------------------------------------------- |
+| Owned by the resource alone                 | `kj::Own<T>` of a non-refcounted `T`        |
+| Shared only with JavaScript heap objects    | `jsg::IsolateRc<T>`                         |
+| Shared with I/O code                        | `kj::Arc<T>`, or an `IoOwn<T>`              |
+| A KJ promise, stream, client or other async | `IoOwn<T>`, which destroys it on its thread |
+
+`jsg::IsolateRc<T>` is a `kj::Rc<T>` whose count changes only under the lock: taking a
+reference needs a `jsg::Lock`, and a reference dropped without the lock is released the next
+time a thread takes it. A plain `kj::Rc` or a `kj::Own` of a `kj::Refcounted` type is a race
+as soon as I/O code takes a reference. The `jsg-thread-bound-member` clang-tidy check flags
+such members, and KJ async objects held without an `IoOwn`.
 
 ## Startup Snapshot
 
@@ -690,6 +713,7 @@ null. Builds without the sandbox store an ordinary pointer.
 | `CompilationObserver`       | `onCompileCacheGenerated`         | New cache data generated                  |
 | `CompilationObserver`       | `onCompileCacheGenerationFailed`  | Cache generation failed                   |
 | `CompilationObserver`       | `onCompileHintsConsumed`          | Bundle ESM compiled using function hints  |
+| `CompilationObserver`       | `onFunctionSpansConsumed`         | Bundle ESM compiled using function spans  |
 | `ResolveObserver`           | `onResolveModule`                 | Module resolution begins                  |
 | `InternalExceptionObserver` | `reportInternalException`         | Internal exception for metrics            |
 | `IsolateObserver`           | `onDynamicEval`                   | `eval()`, `new Function()`, etc. detected |

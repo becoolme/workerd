@@ -509,7 +509,7 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
       KJ_TRY {
         api::DeferredProxy<void> deferredProxy = co_await context.run(
             [this, method, url, &headers, &requestBody, &wrappedResponse = *wrappedResponse,
-                entrypointName = entrypointName.clone(),
+                entrypointName = entrypointName.clone(), access = incomingRequest->getAccess(),
                 metrics = kj::addRef(incomingRequest->getMetrics())](
                 Worker::Lock& lock, IoContext& context) mutable {
           TRACE_EVENT_END("workerd", PERFETTO_TRACK_FROM_POINTER(&context));
@@ -532,7 +532,7 @@ kj::Promise<void> WorkerEntrypoint::requestImpl(kj::HttpMethod method,
           // Getting the handler finishes actor construction, so the claim sees a constructed actor
           // but still precedes the choice and invocation of the fetch handler.
           auto handler = lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(props),
-              context.getActor(), isDynamicDispatch);
+              context.getActor(), kj::mv(access), isDynamicDispatch);
           auto retryable = IsRetryableHandler::NO;
           KJ_IF_SOME(h, handler) {
             retryable = h->isFetchRetryable(lock);
@@ -805,6 +805,7 @@ kj::Promise<void> WorkerEntrypoint::connect(kj::StringPtr host,
                    weakResponse = wrappedResponse->addWeak(),
                    entrypointName = entrypointName.clone(), versionInfo = kj::mv(versionInfo),
                    host = kj::str(host), clientAddress = kj::mv(incomingRequestRef.clientAddress),
+                   access = incomingRequestRef.getAccess(),
                    settings = kj::mv(settings)](Worker::Lock& lock, IoContext& context) mutable {
     auto traceScope = context.makeRequestTraceScope(lock);
 
@@ -813,7 +814,7 @@ kj::Promise<void> WorkerEntrypoint::connect(kj::StringPtr host,
     return lock.getGlobalScope().connect(kj::mv(host), kj::mv(clientAddress), headers, connection,
         response, kj::mv(settings), lock,
         lock.getExportedHandler(entrypointName, kj::mv(versionInfo), kj::mv(self.props),
-            context.getActor(), self.isDynamicDispatch));
+            context.getActor(), kj::mv(access), self.isDynamicDispatch));
   })
           .then([weakContext = context.getWeakRef(), workerTracer]() {
     KJ_IF_SOME(t, workerTracer) {
@@ -953,38 +954,18 @@ kj::Promise<WorkerInterface::ScheduledResult> WorkerEntrypoint::runScheduled(
   // calling context->drain(). We don't ever send scheduled events to actors. If we do, we'll have
   // to think more about this.
 
-  if (util::Autogate::isEnabled(util::AutogateKey::RUST_ENTRYPOINT_SCHEDULED)) {
-    // Not wrapped with the canceler, which is set only for an actor's events. The event is
-    // cancelled by dropping the promise: that drops the Rust future, then the promise of
-    // finishScheduled(), which owns the IncomingRequest.
-    return entrypoint::runScheduled(
-        kj::heap(entrypoint::Invocation{
-          .request = kj::mv(incomingRequest),
-          .entrypointName = entrypointName.map([](kj::String& name) { return kj::str(name); }),
-          .versionInfo = kj::mv(versionInfo),
-          .props = kj::mv(props),
-        }),
-        scheduledTime, cron);
-  }
-
-  double eventTime = (scheduledTime - kj::UNIX_EPOCH) / kj::MILLISECONDS;
-
-  KJ_IF_SOME(t, incomingRequest->getWorkerTracer()) {
-    t.setEventInfo(*incomingRequest, tracing::ScheduledEventInfo(eventTime, kj::str(cron)));
-  }
-
-  incomingRequest->delivered("scheduled"_kj);
-
-  entrypoint::startScheduledInWaitUntil(context, scheduledTime, kj::str(cron),
-      entrypointName.clone(), kj::mv(versionInfo), kj::mv(props));
-
-  static auto constexpr waitForFinished = [](kj::Own<IoContext::IncomingRequest> request)
-      -> kj::Promise<WorkerInterface::ScheduledResult> {
-    TRACE_EVENT("workerd", "WorkerEntrypoint::runScheduled() waitForFinished()");
-    return request->finishScheduled(kj::mv(request));
-  };
-
-  return wrapWithCanceler(waitForFinished(kj::mv(incomingRequest)));
+  // Not wrapped with the canceler, which is set only for an actor's events. The event is
+  // cancelled by dropping the promise: that drops the Rust future, then the promise of
+  // finishScheduled(), which owns the IncomingRequest.
+  return entrypoint::runScheduled(
+      kj::heap(entrypoint::Invocation{
+        .request = kj::mv(incomingRequest),
+        .waitUntilTasks = waitUntilTasks,
+        .entrypointName = entrypointName.map([](kj::String& name) { return kj::str(name); }),
+        .versionInfo = kj::mv(versionInfo),
+        .props = kj::mv(props),
+      }),
+      scheduledTime, cron);
 }
 
 kj::Promise<WorkerInterface::AlarmResult> WorkerEntrypoint::runAlarmImpl(
@@ -1001,6 +982,20 @@ kj::Promise<WorkerInterface::AlarmResult> WorkerEntrypoint::runAlarmImpl(
   //   previous scheduled alarm.
 
   TRACE_EVENT("workerd", "WorkerEntrypoint::runAlarmImpl()");
+
+  if (util::Autogate::isEnabled(util::AutogateKey::RUST_ENTRYPOINT_ALARM)) {
+    // WorkerEntrypoint::runAlarm() still wraps the promise with the canceler and reports the
+    // return event.
+    co_return co_await entrypoint::runAlarm(
+        kj::heap(entrypoint::Invocation{
+          .request = kj::mv(incomingRequest),
+          .waitUntilTasks = waitUntilTasks,
+          .entrypointName = entrypointName.map([](kj::String& name) { return kj::str(name); }),
+          .versionInfo = kj::mv(versionInfo),
+          .props = kj::mv(props),
+        }),
+        scheduledTime, retryCount);
+  }
 
   auto& context = incomingRequest->getContext();
   auto& actor = KJ_REQUIRE_NONNULL(context.getActor(), "alarm() should only work with actors");
@@ -1054,26 +1049,14 @@ kj::Promise<WorkerInterface::AlarmResult> WorkerEntrypoint::runAlarmImpl(
       });
 
       KJ_TRY {
-        auto result = co_await context.run(
-            [scheduledTime, retryCount, &incomingRequest = *incomingRequest,
-                entrypointName = entrypointName.clone(), versionInfo = kj::mv(versionInfo),
-                props = kj::mv(props)](Worker::Lock& lock, IoContext& context) mutable {
-          auto traceScope = context.makeRequestTraceScope(lock);
-
-          // If we have an invalid timeout, set it to the default value of 15 minutes.
-          auto timeout = context.getLimitEnforcer().getAlarmLimit();
-          if (timeout == 0 * kj::MILLISECONDS) {
-            LOG_NOSENTRY(WARNING, "Invalid alarm timeout value. Using 15 minutes", timeout);
-            timeout = 15 * kj::MINUTES;
-          }
-
-          auto handler = lock.getExportedHandler(
-              entrypointName, kj::mv(versionInfo), kj::mv(props), context.getActor());
-          // runAlarm()'s continuation refers to the handler, which may be a per-event heap copy.
-          return lock.getGlobalScope()
-              .runAlarm(scheduledTime, timeout, retryCount, incomingRequest, lock, handler)
-              .attach(kj::mv(handler));
-        });
+        auto result =
+            co_await entrypoint::runAlarmHandler(*incomingRequest, scheduledTime, retryCount,
+                entrypoint::HandlerLookup{
+                  .entrypointName = entrypointName.clone(),
+                  .versionInfo = kj::mv(versionInfo),
+                  .props = kj::mv(props),
+                  .access = incomingRequest->getAccess(),
+                });
 
         // The alarm handler was successfully complete. We must guarantee this same alarm does not
         // run again.
@@ -1129,17 +1112,27 @@ kj::Promise<WorkerInterface::AlarmResult> WorkerEntrypoint::runAlarm(
   co_return result;
 }
 
+kj::Promise<kj::Maybe<kj::Date>> abandonAlarmImpl(
+    kj::Own<Worker::Actor> actor, SpanParent span, kj::Date scheduledTime) {
+  auto& persistent = KJ_ASSERT_NONNULL(actor->getPersistent());
+  auto inputLock = co_await actor->getInputGate().wait(kj::mv(span));
+  co_return co_await persistent.abandonAlarm(scheduledTime);
+}
+
 kj::Promise<kj::Maybe<kj::Date>> WorkerEntrypoint::abandonAlarm(kj::Date scheduledTime) {
   TRACE_EVENT("workerd", "WorkerEntrypoint::abandonAlarm()");
   // This does not require running the user's alarm handler -- it's a pure actor-state cleanup.
-  // Access the actor directly from the IoContext without going through the JS dispatch machinery.
+  // Access the actor directly from the IoContext without going through the JS dispatch machinery,
+  // while still serializing on the actor's InputGate and canceling if the actor is aborted.
   auto& req =
       KJ_REQUIRE_NONNULL(incomingRequest, "abandonAlarm() called without an incoming request");
-  auto& actor = KJ_REQUIRE_NONNULL(
-      req->getContext().getActor(), "abandonAlarm() should only work with actors");
-  auto& persistent = KJ_REQUIRE_NONNULL(
-      actor.getPersistent(), "abandonAlarm() requires actor with persistent storage");
-  return persistent.abandonAlarm(scheduledTime);
+  auto& context = req->getContext();
+  auto& actor =
+      KJ_REQUIRE_NONNULL(context.getActor(), "abandonAlarm() should only work with actors");
+  KJ_REQUIRE(
+      actor.getPersistent() != kj::none, "abandonAlarm() requires actor with persistent storage");
+  return wrapWithCanceler(
+      abandonAlarmImpl(kj::addRef(actor), context.getCurrentTraceSpan(), scheduledTime));
 }
 
 kj::Promise<void> WorkerEntrypoint::bench(
@@ -1148,30 +1141,21 @@ kj::Promise<void> WorkerEntrypoint::bench(
   auto incomingRequest =
       kj::mv(KJ_REQUIRE_NONNULL(this->incomingRequest, "bench() can only be called once"));
   this->incomingRequest = kj::none;
-  auto& context = incomingRequest->getContext();
-  KJ_IF_SOME(t, incomingRequest->getWorkerTracer()) {
-    t.setEventInfo(*incomingRequest, tracing::CustomEventInfo());
-  }
 
-  incomingRequest->delivered();
+  // Rust reports the event to the tracer, delivers it, calls the handler's bench() in
+  // IoContext::run() and waits for its group, then drains the request (see entrypoint/bench.rs).
   // Background work that the cases leave behind may continue; it isn't waited for.
-  KJ_DEFER(incomingRequest->drain(waitUntilTasks, kj::mv(incomingRequest)));
-
-  // Unlike test(), this awaits the handler directly rather than through finishScheduled(), since
-  // the report needs the handler's result.
-  auto result = co_await context.run(
-      [params, entrypointName = entrypointName.clone(), versionInfo = kj::mv(versionInfo),
-          props = kj::mv(props)](Worker::Lock& lock, IoContext& context) mutable {
-    TRACE_EVENT("workerd", "WorkerEntrypoint::bench() run");
-    jsg::AsyncContextFrame::StorageScope traceScope = context.makeAsyncTraceScope(lock);
-    jsg::AsyncContextFrame::StorageScope userTraceScope = context.makeUserAsyncTraceScope(lock);
-
-    return context.awaitJs(lock,
-        lock.getGlobalScope().bench(lock,
-            lock.getExportedHandler(
-                entrypointName, kj::mv(versionInfo), kj::mv(props), context.getActor()),
-            params));
-  });
+  capnp::MallocMessageBuilder paramsMessage;
+  paramsMessage.setRoot(params);
+  auto result = co_await entrypoint::runBench(
+      kj::heap(entrypoint::Invocation{
+        .request = kj::mv(incomingRequest),
+        .waitUntilTasks = waitUntilTasks,
+        .entrypointName = entrypointName.map([](kj::String& name) { return kj::str(name); }),
+        .versionInfo = kj::mv(versionInfo),
+        .props = kj::mv(props),
+      }),
+      capnp::messageToFlatArray(paramsMessage));
   // A group holds up to MAX_SAMPLES wall and CPU samples per case, which can be more than the
   // default traversal limit.
   capnp::FlatArrayMessageReader message(
@@ -1196,6 +1180,7 @@ kj::Promise<bool> WorkerEntrypoint::test() {
   // task and waits for the request to finish (see entrypoint/test.rs).
   return wrapWithCanceler(entrypoint::runTest(kj::heap(entrypoint::Invocation{
     .request = kj::mv(incomingRequest),
+    .waitUntilTasks = waitUntilTasks,
     .entrypointName = entrypointName.map([](kj::String& name) { return kj::str(name); }),
     .versionInfo = kj::mv(versionInfo),
     .props = kj::mv(props),

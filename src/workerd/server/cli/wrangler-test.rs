@@ -6,26 +6,24 @@ use workerd_capnp::service;
 use workerd_capnp::service_designator;
 use workerd_capnp::worker;
 
+use super::super::named_config;
+use super::super::tests::MAIN;
+use super::super::tests::load;
+use super::super::tests::project;
+use super::super::tests::read;
+use super::super::*;
 use super::*;
+use crate::wasm::tests::module;
+use crate::wasm::tests::source_mapping_url;
 
-/// A fresh directory in the test's temp directory holding `files`.
-fn project(files: &[(&str, &str)]) -> PathBuf {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let tmp = std::env::var_os("TEST_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
-    let dir = tmp.join(format!(
-        "workerd-wrangler-test-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    for (name, contents) in files {
-        let path = dir.join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, contents).unwrap();
-    }
-    dir
+/// The Durable Object classes of `w`, each as its name, key and whether it is SQLite-backed.
+fn do_classes(w: Wrangler) -> Result<Vec<(String, String, bool)>, String> {
+    let bound = w.durable_objects.map_or_default(|d| d.bindings);
+    let classes = classes(w.exports, &w.migrations, &bound)?;
+    Ok(classes
+        .into_iter()
+        .map(|c| (c.name, c.key, c.sqlite))
+        .collect())
 }
 
 fn load_project(files: &[(&str, &str)]) -> Result<Config, String> {
@@ -39,13 +37,93 @@ fn load_project(files: &[(&str, &str)]) -> Result<Config, String> {
     )
 }
 
-fn read(config: Config) -> capnp::message::Reader<capnp::serialize::OwnedSegments> {
-    let bytes: Vec<u8> = config
+#[test]
+fn a_build_output_translates_as_its_wrangler_config_does() {
+    let dir = project(&[
+        (
+            "wrangler.jsonc",
+            r#"{ "name": "app", "main": "bundle/index.js", "no_bundle": true,
+                 "compatibility_date": "2026-01-01", "compatibility_flags": ["nodejs_compat"],
+                 "vars": { "GREETING": "hi", "N": 3 },
+                 "kv_namespaces": [{ "binding": "KV", "id": "kv1" }],
+                 "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "b1" }],
+                 "d1_databases": [{ "binding": "DB", "database_id": "db1" }],
+                 "durable_objects": { "bindings": [{ "name": "COUNTER", "class_name": "Counter" }] },
+                 "exports": { "Counter": { "type": "durable-object", "storage": "sqlite" } },
+                 "queues": { "producers": [{ "binding": "JOBS", "queue": "jobs" }],
+                             "consumers": [{ "queue": "jobs", "max_batch_size": 5 }] },
+                 "workflows": [{ "binding": "FLOW", "name": "flow", "class_name": "Flow",
+                                 "limits": { "steps": 5 } }],
+                 "ratelimits": [{ "name": "LIMIT", "namespace_id": "1001",
+                                  "simple": { "limit": 10, "period": 60 } }],
+                 "secrets_store_secrets": [{ "binding": "KEY", "store_id": "s1",
+                                             "secret_name": "key" }],
+                 "triggers": { "crons": ["*/5 * * * *"] },
+                 "assets": { "directory": "assets", "binding": "ASSETS", "html_handling": "none" } }"#,
+        ),
+        (
+            "worker.config.json",
+            r#"{ "name": "app", "compatibilityDate": "2026-01-01",
+                 "compatibilityFlags": ["nodejs_compat"],
+                 "env": {
+                   "GREETING": { "type": "text", "value": "hi" },
+                   "N": { "type": "json", "value": 3 },
+                   "KV": { "type": "kv", "id": "kv1" },
+                   "BUCKET": { "type": "r2", "name": "b1" },
+                   "DB": { "type": "d1", "id": "db1" },
+                   "COUNTER": { "type": "durable-object", "worker": "app", "exportName": "Counter" },
+                   "JOBS": { "type": "queue", "name": "jobs" },
+                   "FLOW": { "type": "workflow", "name": "flow", "worker": "app",
+                             "exportName": "Flow" },
+                   "LIMIT": { "type": "rate-limit", "namespace": "1001",
+                              "simple": { "limit": 10, "period": 60 } },
+                   "KEY": { "type": "secrets-store-secret", "storeId": "s1", "secretName": "key" },
+                   "ASSETS": { "type": "assets" } },
+                 "exports": {
+                   "Counter": { "type": "durable-object", "storage": "sqlite" },
+                   "Flow": { "type": "workflow", "name": "flow", "limits": { "steps": 5 } },
+                   "default": { "type": "worker" } },
+                 "triggers": [
+                   { "type": "scheduled", "schedule": "*/5 * * * *" },
+                   { "type": "queue", "name": "jobs", "maxBatchSize": 5 },
+                   { "type": "fetch", "pattern": "example.com/*" } ],
+                 "assets": { "htmlHandling": "none" },
+                 "observability": { "enabled": true },
+                 "newField": 1,
+                 "manifest": { "type": "partial", "mainModule": "index.js", "modules": {} } }"#,
+        ),
+        ("bundle/index.js", MAIN),
+        ("bundle/lib/util.js", "export const x = 1"),
+        ("bundle/index.js.map", "{}"),
+        ("assets/index.html", "hi"),
+    ]);
+    let words = |file: &str| {
+        load(
+            dir.join(file).to_str().unwrap(),
+            &Process::new(None, None, Vec::new()),
+            &RunOptions::default(),
+            None,
+            true,
+        )
+        .unwrap()
         .into_words()
-        .iter()
-        .flat_map(|w| w.to_ne_bytes())
-        .collect();
-    capnp::serialize::read_message(bytes.as_slice(), capnp::message::ReaderOptions::new()).unwrap()
+    };
+    assert_eq!(words("worker.config.json"), words("wrangler.jsonc"));
+}
+
+#[test]
+fn a_build_output_that_workerd_cannot_read_gives_way_to_wrangler_json() {
+    for output in [
+        ".cloudflare/output/v0/workers/default/worker.config.json",
+        ".cloudflare/output/v1/workers/other/worker.config.json",
+    ] {
+        let dir = project(&[(output, "{}"), ("wrangler.json", "{}")]);
+        let wrangler = dir.join("wrangler.json");
+        let path = dir.to_str().unwrap();
+        assert_eq!(named_config(path).unwrap().unwrap(), wrangler);
+        let project = crate::deploy::project(path, false).unwrap();
+        assert_eq!(project, crate::deploy::Project::Worker(wrangler));
+    }
 }
 
 #[test]
@@ -153,7 +231,7 @@ fn a_project_directory_names_its_config() {
     assert_eq!(
         error,
         format!(
-            "{} does not contain wrangler.json or wrangler.jsonc.",
+            "{} does not contain .cloudflare/output, wrangler.json or wrangler.jsonc.",
             dir.display()
         )
     );
@@ -161,17 +239,62 @@ fn a_project_directory_names_its_config() {
 
 #[test]
 fn a_file_names_a_wrangler_config_by_its_extension() {
-    let dir = project(&[("app.jsonc", "{}"), ("config.capnp", "")]);
+    let dir = project(&[
+        ("app.jsonc", "{}"),
+        ("config.capnp", ""),
+        ("toml/wrangler.toml", ""),
+    ]);
     let app = dir.join("app.jsonc");
     assert_eq!(named_config(app.to_str().unwrap()), Ok(Some(app.clone())));
     let capnp = dir.join("config.capnp");
     assert_eq!(named_config(capnp.to_str().unwrap()), Ok(None));
+    let toml = dir.join("toml/wrangler.toml");
+    let toml = toml.to_str().unwrap();
+    assert_eq!(
+        named_config(toml),
+        Err(format!(
+            "{toml}: wrangler.toml is not supported. Convert it to wrangler.jsonc."
+        ))
+    );
     let missing = dir.join("missing.json");
     let missing = missing.to_str().unwrap();
     assert_eq!(
         named_config(missing),
         Err(format!("{missing}: No such file."))
     );
+}
+
+#[test]
+fn deploy_only_fields_are_ignored_and_other_fields_are_errors() {
+    const MAIN: (&str, &str) = (
+        "index.js",
+        "export default { fetch() { return new Response('hi') } }",
+    );
+    let config = r#"{ "main": "index.js", "compatibility_date": "2026-01-01", "no_bundle": true,
+        "observability": { "enabled": true }, "account_id": "a", "workers_dev": false,
+        "preview_urls": false, "routes": [{ "pattern": "example.com", "custom_domain": true }],
+        "route": "example.com/*", "upload_source_maps": true, "logpush": true }"#;
+    load_project(&[("wrangler.jsonc", config), MAIN]).unwrap();
+    let wrangler: Wrangler = serde_json::from_str(config).unwrap();
+    assert_eq!(
+        deploy_only(&wrangler),
+        [
+            "observability",
+            "account_id",
+            "workers_dev",
+            "preview_urls",
+            "routes",
+            "route",
+            "upload_source_maps",
+            "logpush"
+        ]
+    );
+    let containers = r#"{ "main": "index.js", "compatibility_date": "2026-01-01",
+        "no_bundle": true, "containers": [] }"#;
+    let Err(error) = load_project(&[("wrangler.jsonc", containers), MAIN]) else {
+        panic!("containers loaded");
+    };
+    assert!(error.contains("unknown field `containers`"), "{error}");
 }
 
 #[test]
@@ -265,7 +388,7 @@ fn a_deployment_holds_only_the_worker() {
         };
         assert_eq!(disk.unwrap(), CLUSTER_STORAGE);
     }
-    assert!(!dir.join(".wrangler/state").exists());
+    assert!(!dir.join(".cloudflare/state").exists());
 
     let unnamed = project(&[
         (
@@ -347,7 +470,7 @@ fn durable_objects_in_a_cluster_are_stored_on_do_storage() {
     // As the translation makes it: absolute, not canonical, so on Windows not `\\?\`.
     let state = std::path::absolute(&dir)
         .unwrap()
-        .join(".wrangler/state/workerd");
+        .join(".cloudflare/state/workerd/v1");
     assert_eq!(
         storage_of(config),
         (
@@ -384,7 +507,7 @@ fn a_data_dir_holds_durable_objects_outside_the_project() {
             (service.to_owned(), disk.to_string_lossy().into_owned())
         );
         assert!(disk.is_dir());
-        assert!(!project.join(".wrangler").exists());
+        assert!(!project.join(".cloudflare").exists());
     }
 }
 
@@ -475,7 +598,7 @@ fn a_project_without_durable_objects_in_a_cluster_defines_do_storage() {
     // which would keep its entries in the state directory.
     let config = load(path, &process, &RunOptions::default(), None, false).unwrap();
     assert_eq!(disks_of(config), []);
-    assert!(!dir.join(".wrangler").exists());
+    assert!(!dir.join(".cloudflare").exists());
     // In one, the disk holds deployments' Durable Objects, in the --data-dir if given.
     let data = data_dir();
     let config = load(path, &process, &joining(), Some(&data), true).unwrap();
@@ -486,12 +609,12 @@ fn a_project_without_durable_objects_in_a_cluster_defines_do_storage() {
             data.join("do").to_string_lossy().into_owned()
         )]
     );
-    assert!(!dir.join(".wrangler").exists());
+    assert!(!dir.join(".cloudflare").exists());
     let config = load(path, &process, &joining(), None, true).unwrap();
     // As the translation makes it: absolute, not canonical, so on Windows not `\\?\`.
     let state = std::path::absolute(&dir)
         .unwrap()
-        .join(".wrangler/state/workerd");
+        .join(".cloudflare/state/workerd/v1");
     assert_eq!(
         disks_of(config),
         [(
@@ -516,7 +639,7 @@ fn a_state_directory_that_cannot_be_created_is_an_error() {
     let process = Process::new(None, None, Vec::new());
     for dir in [plain_project("hello", &[]), counter_project("counter")] {
         // A file where the directory would be.
-        fs::write(dir.join(".wrangler"), "").unwrap();
+        fs::write(dir.join(".cloudflare"), "").unwrap();
         let path = dir.join("wrangler.jsonc");
         let Err(error) = load(path.to_str().unwrap(), &process, &joining(), None, true) else {
             panic!("expected an error")
@@ -575,60 +698,63 @@ fn a_data_dir_holds_the_state_of_every_bundled_service() {
         assert!(Path::new(path).starts_with(&data), "{path}");
         assert!(Path::new(path).is_dir(), "{path}");
     }
-    assert!(!dir.join(".wrangler").exists());
+    assert!(!dir.join(".cloudflare").exists());
 }
 
 #[test]
-fn a_project_in_a_cluster_cannot_have_kv_namespaces_or_queues_but_can_have_crons() {
-    let process = Process::new(None, None, Vec::new());
-    for (field, json) in [
-        ("kv_namespaces", r#""kv_namespaces": [{ "binding": "KV" }]"#),
-        (
-            "queues",
-            r#""queues": { "producers": [{ "binding": "Q", "queue": "jobs" }] }"#,
-        ),
-    ] {
-        let dir = project(&[
-            (
-                "wrangler.jsonc",
-                format!(
-                    r#"{{ "name": "app", "main": "index.js", "compatibility_date": "2026-01-01",
-                         "no_bundle": true, {json} }}"#
-                )
-                .as_str(),
-            ),
-            ("index.js", "export default {}"),
-        ]);
-        let path = dir.join("wrangler.jsonc");
-        let Err(error) = load(path.to_str().unwrap(), &process, &joining(), None, true) else {
-            panic!("expected an error")
-        };
-        assert_eq!(
-            error,
-            format!("A config that joins a cluster with --cluster-addr cannot have {field} yet.")
-        );
-    }
-    let cron = project(&[
+fn a_project_in_a_cluster_keeps_kv_blobs_in_the_bucket() {
+    let dir = project(&[
         (
             "wrangler.jsonc",
             r#"{ "name": "app", "main": "index.js", "compatibility_date": "2026-01-01",
-                 "no_bundle": true, "triggers": { "crons": ["0 * * * *"] } }"#,
+                 "no_bundle": true, "kv_namespaces": [{ "binding": "KV" }],
+                 "queues": { "producers": [{ "binding": "Q", "queue": "jobs" }] },
+                 "triggers": { "crons": ["0 * * * *"] } }"#,
         ),
         ("index.js", "export default {}"),
     ]);
-    let path = cron.join("wrangler.jsonc");
+    let path = dir.join("wrangler.jsonc");
+    let process = Process::new(None, None, Vec::new());
     let data = data_dir();
-    let config = load(
-        path.to_str().unwrap(),
-        &process,
-        &joining(),
-        Some(&data),
-        true,
-    )
-    .unwrap();
-    let names: Vec<String> = disks_of(config).into_iter().map(|(name, _)| name).collect();
-    assert_eq!(names, [CLUSTER_STORAGE, "app-cron-storage"]);
-    assert!(!cron.join(".wrangler").exists());
+    let load = |options: &RunOptions| {
+        load(path.to_str().unwrap(), &process, options, Some(&data), true).unwrap()
+    };
+    let disks = disks_of(load(&joining()));
+    let names: Vec<_> = disks.iter().map(|d| &d.0).collect();
+    assert_eq!(
+        names,
+        [
+            CLUSTER_STORAGE,
+            "app-kv-storage",
+            "app-kv-blob-cache",
+            "app-cron-storage",
+            "app-queues-storage"
+        ]
+    );
+    let message = read(load(&joining()));
+    let conf = message.get_root::<config::Reader>().unwrap();
+    let services = conf.get_services().unwrap();
+    let service::Which::Bucket(bucket) = services.get(5).which().unwrap() else {
+        panic!("app-kv-blobs is not a bucket");
+    };
+    assert_eq!(bucket.unwrap().get_path().unwrap(), "kv");
+    // The bundled Workers that know they are in a cluster. Outside one, KV's
+    // row cache would hide `wrangler kv key put --local` writes.
+    let clustered = |options: &RunOptions| {
+        let message = read(load(options));
+        let conf = message.get_root::<config::Reader>().unwrap();
+        (conf.get_services().unwrap().iter())
+            .filter(|s| match s.which().unwrap() {
+                service::Which::Worker(w) => (w.unwrap().get_bindings().unwrap().iter())
+                    .any(|b| b.get_name().unwrap() == "CLUSTERED"),
+                _ => false,
+            })
+            .map(|s| s.get_name().unwrap().to_string().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(clustered(&joining()), ["app-kv", "app-queues"]);
+    assert!(clustered(&RunOptions::default()).is_empty());
+    assert!(!dir.join(".cloudflare").exists());
 }
 
 #[test]
@@ -665,7 +791,7 @@ fn migrations_rename_and_delete() {
     )
     .unwrap();
     assert_eq!(
-        do_classes(&w).unwrap(),
+        do_classes(w).unwrap(),
         [
             ("A2".to_owned(), "A".to_owned(), false),
             ("S".to_owned(), "S".to_owned(), true),
@@ -682,7 +808,7 @@ fn migrations_follow_wranglers_order_and_checks() {
                   "migrations": {migrations} }}"#
         ))
         .unwrap();
-        do_classes(&w)
+        do_classes(w)
     };
     // Deletes apply before new classes, so a class can be re-created in one migration.
     let recreated = r#"[{ "tag": "v1", "new_classes": ["A"] },
@@ -734,7 +860,7 @@ fn exports() {
                   "exports": {exports} }}"#
         ))
         .unwrap();
-        do_classes(&w)
+        do_classes(w)
     };
     let ok = r#"{ "Counter": { "type": "durable-object", "storage": "sqlite" },
                   "Kv": { "type": "durable-object", "storage": "legacy-kv" },
@@ -775,7 +901,7 @@ fn exports() {
              "exports": { "A": { "type": "durable-object", "storage": "sqlite" } },
              "migrations": [{ "tag": "v1", "new_sqlite_classes": ["A"] }] }"#,
     );
-    let error = do_classes(&both.unwrap()).unwrap_err();
+    let error = do_classes(both.unwrap()).unwrap_err();
     assert!(error.contains("cannot both"), "{error}");
 }
 
@@ -784,7 +910,7 @@ fn sample_parses() {
     let src = include_str!("../../../../samples/wrangler/wrangler.jsonc");
     let w: Wrangler = serde_json::from_str(&strip_jsonc(src)).unwrap();
     assert_eq!(
-        do_classes(&w).unwrap(),
+        do_classes(w).unwrap(),
         [("Counter".to_owned(), "Counter".to_owned(), true)]
     );
 }
@@ -828,7 +954,7 @@ fn kubernetes_sample_translates() {
     // With a data directory, the Cache API keeps its entries in `<name>-cache`.
     assert_eq!(names, ["counter", CLUSTER_STORAGE, "counter-cache"]);
     assert!(data.join("do").is_dir(), "{}", data.display());
-    assert!(!app.join(".wrangler").exists());
+    assert!(!app.join(".cloudflare").exists());
 }
 
 #[test]
@@ -899,12 +1025,12 @@ fn kv_namespaces_require_experimental() {
     )
     .err()
     .unwrap();
-    assert!(error.contains("kv_namespaces"), "{error}");
+    assert!(error.contains("kv bindings"), "{error}");
     assert!(error.contains("--experimental"), "{error}");
     let error = load_deployment(path.to_str().unwrap(), Some("app"), &process)
         .err()
         .unwrap();
-    assert!(error.contains("kv_namespaces"), "{error}");
+    assert!(error.contains("kv bindings"), "{error}");
 }
 
 #[test]
@@ -949,7 +1075,7 @@ fn kv_namespaces_bind_the_kv_worker() {
     };
     let disk = disk.unwrap();
     assert!(disk.get_writable());
-    let blobs = dir.join(".wrangler/state/workerd/kv/blobs");
+    let blobs = dir.join(".cloudflare/state/workerd/v1/kv/blobs");
     assert!(blobs.is_dir());
     assert_eq!(
         fs::canonicalize(disk.get_path().unwrap().to_str().unwrap()).unwrap(),
@@ -1039,7 +1165,7 @@ fn caches_are_served_by_the_cache_service() {
     assert_eq!(outbound.as_deref(), Some("app-cache"));
     assert_eq!(
         fs::canonicalize(path.unwrap()).unwrap(),
-        fs::canonicalize(dir.join(".wrangler/state/workerd/cache")).unwrap()
+        fs::canonicalize(dir.join(".cloudflare/state/workerd/v1/cache")).unwrap()
     );
 }
 
@@ -1066,7 +1192,7 @@ fn r2_buckets_bind_the_r2_worker() {
     )
     .err()
     .unwrap();
-    assert!(error.contains("r2_buckets"), "{error}");
+    assert!(error.contains("r2 bindings"), "{error}");
     assert!(error.contains("--experimental"), "{error}");
     let config = load(
         path.to_str().unwrap(),
@@ -1093,7 +1219,7 @@ fn r2_buckets_bind_the_r2_worker() {
             "app-cache"
         ]
     );
-    assert!(dir.join(".wrangler/state/workerd").is_dir());
+    assert!(dir.join(".cloudflare/state/workerd/v1").is_dir());
     let service::Which::Worker(w) = services.get(0).which().unwrap() else {
         panic!("not a worker");
     };
@@ -1154,11 +1280,11 @@ fn d1_databases_bind_the_d1_worker() {
     )
     .err()
     .unwrap();
-    assert!(error.contains("d1_databases"), "{error}");
+    assert!(error.contains("d1 bindings"), "{error}");
     let error = load_deployment(path.to_str().unwrap(), Some("app"), &process)
         .err()
         .unwrap();
-    assert!(error.contains("d1_databases"), "{error}");
+    assert!(error.contains("d1 bindings"), "{error}");
     let message = read(
         load(
             path.to_str().unwrap(),
@@ -1179,7 +1305,7 @@ fn d1_databases_bind_the_d1_worker() {
         .map(|s| s.get_name().unwrap().to_str().unwrap().to_owned())
         .collect();
     assert_eq!(names, ["app", "app-d1", "app-d1-storage", "app-cache"]);
-    assert!(dir.join(".wrangler/state/workerd/d1").is_dir());
+    assert!(dir.join(".cloudflare/state/workerd/v1/d1").is_dir());
     let service::Which::Worker(w) = services.get(0).which().unwrap() else {
         panic!("not a worker");
     };
@@ -1241,11 +1367,11 @@ fn secrets_store_secrets_bind_the_secrets_store_worker() {
     )
     .err()
     .unwrap();
-    assert!(error.contains("secrets_store_secrets"), "{error}");
+    assert!(error.contains("secrets-store-secret bindings"), "{error}");
     let error = load_deployment(path.to_str().unwrap(), Some("app"), &process)
         .err()
         .unwrap();
-    assert!(error.contains("secrets_store_secrets"), "{error}");
+    assert!(error.contains("secrets-store-secret bindings"), "{error}");
     let message = read(
         load(
             path.to_str().unwrap(),
@@ -1267,7 +1393,7 @@ fn secrets_store_secrets_bind_the_secrets_store_worker() {
         .collect();
     assert_eq!(names, ["app", "app-secrets-store", "app-cache"]);
     // Nothing is stored but the cache's empty directory.
-    let state = dir.join(".wrangler/state/workerd");
+    let state = dir.join(".cloudflare/state/workerd/v1");
     let stored: Vec<_> = fs::read_dir(&state)
         .unwrap()
         .map(|e| e.unwrap().file_name())
@@ -1338,7 +1464,7 @@ fn secrets_store_secrets_cannot_share_a_variable() {
 }
 
 #[test]
-fn bindings_of_every_kind_keep_their_places() {
+fn bindings_of_every_kind_are_in_name_order() {
     let wrangler = r#"{ "name": "app", "main": "index.js", "compatibility_date": "2026-01-01",
         "no_bundle": true, "vars": { "V": "v" },
         "kv_namespaces": [{ "binding": "KV", "id": "kv" }],
@@ -1387,7 +1513,7 @@ fn bindings_of_every_kind_keep_their_places() {
     let bound: Vec<_> = (w.unwrap().get_bindings().unwrap().iter())
         .map(|b| b.get_name().unwrap().to_str().unwrap().to_owned())
         .collect();
-    assert_eq!(bound, ["V", "KV", "R2", "D1", "S", "L", "ASSETS"]);
+    assert_eq!(bound, ["ASSETS", "D1", "KV", "L", "R2", "S", "V"]);
 }
 
 #[test]
@@ -1408,11 +1534,11 @@ fn ratelimits_bind_the_ratelimit_worker() {
     )
     .err()
     .unwrap();
-    assert!(error.contains("ratelimits"), "{error}");
+    assert!(error.contains("rate-limit bindings"), "{error}");
     let error = load_deployment(path.to_str().unwrap(), Some("app"), &process)
         .err()
         .unwrap();
-    assert!(error.contains("ratelimits"), "{error}");
+    assert!(error.contains("rate-limit bindings"), "{error}");
     let message = read(
         load(
             path.to_str().unwrap(),
@@ -1499,12 +1625,12 @@ fn triggers_crons_require_experimental() {
     )
     .err()
     .unwrap();
-    assert!(error.contains("triggers.crons"), "{error}");
+    assert!(error.contains("scheduled triggers"), "{error}");
     assert!(error.contains("--experimental"), "{error}");
     let error = load_deployment(path.to_str().unwrap(), Some("app"), &process)
         .err()
         .unwrap();
-    assert!(error.contains("triggers.crons"), "{error}");
+    assert!(error.contains("scheduled triggers"), "{error}");
 }
 
 #[test]
@@ -1560,7 +1686,7 @@ fn triggers_crons_run_on_the_cron_worker() {
         .map(|s| s.get_name().unwrap().to_str().unwrap().to_owned())
         .collect();
     assert_eq!(names, ["app", "app-cron", "app-cron-storage", "app-cache"]);
-    assert!(dir.join(".wrangler/state/workerd/cron").is_dir());
+    assert!(dir.join(".cloudflare/state/workerd/v1/cron").is_dir());
     let service::Which::Worker(w) = services.get(1).which().unwrap() else {
         panic!("not a worker");
     };
@@ -1594,7 +1720,7 @@ fn queues_run_on_the_queues_worker() {
     let error = load(path.to_str().unwrap(), &process, &options, None, false)
         .err()
         .unwrap();
-    assert!(error.contains("queues"), "{error}");
+    assert!(error.contains("queue bindings"), "{error}");
     let message = read(load(path.to_str().unwrap(), &process, &options, None, true).unwrap());
     let services = message
         .get_root::<config::Reader>()
@@ -1666,7 +1792,7 @@ fn workflows_run_on_the_workflows_worker() {
     let error = load(path.to_str().unwrap(), &process, &options, None, false)
         .err()
         .unwrap();
-    assert!(error.contains("workflows"), "{error}");
+    assert!(error.contains("workflow bindings"), "{error}");
     let message = read(load(path.to_str().unwrap(), &process, &options, None, true).unwrap());
     let services = message
         .get_root::<config::Reader>()
@@ -1777,6 +1903,30 @@ fn workflow_settings_reach_the_engine() {
         let error = load_project(&[("wrangler.jsonc", &wrangler), ("index.js", "")]);
         assert!(error.err().unwrap().contains("Workflow names must be"));
     }
+    let unnamed = |workflows: &str| {
+        let wrangler = format!(
+            r#"{{ "main": "index.js", "compatibility_date": "2026-01-01", "no_bundle": true,
+                 "workflows": [{workflows}] }}"#
+        );
+        load_project(&[("wrangler.jsonc", &wrangler), ("index.js", "")])
+    };
+    // A Worker without a name is served as "main".
+    unnamed(r#"{ "binding": "R", "name": "r", "class_name": "R", "script_name": "main" }"#)
+        .unwrap();
+    for second in [
+        r#""class_name": "B""#,
+        r#""class_name": "A", "limits": { "steps": 5 }"#,
+    ] {
+        let error = unnamed(&format!(
+            r#"{{ "binding": "A", "name": "r", "class_name": "A" }},
+               {{ "binding": "B", "name": "r", {second} }}"#
+        ));
+        let error = error.err().unwrap();
+        assert!(
+            error.contains(r#"workflows: "r" has two different settings"#),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -1813,7 +1963,7 @@ fn missing_esbuild_is_explained() {
 }
 
 /// A stand-in for esbuild: a shell script running `body` with `$out` and `$meta` set from
-/// `--outdir=` and `--metafile=`, and its arguments in `args.txt`.
+/// `--entry-names=` (its directory) and `--metafile=`, and its arguments in `args.txt`.
 #[cfg(unix)]
 fn stub_esbuild(dir: &Path, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -1821,7 +1971,8 @@ fn stub_esbuild(dir: &Path, body: &str) -> PathBuf {
     let path = dir.join("esbuild.sh");
     let script = format!(
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > {args}\nfor a; do case $a in \
-         --outdir=*) out=${{a#*=}};; --metafile=*) meta=${{a#*=}};; esac; done\n{body}\n",
+         --entry-names=*) out=${{a#*=}}; out=${{out%/*}};; \
+         --metafile=*) meta=${{a#*=}};; esac; done\n{body}\n",
         args = dir.join("args.txt").display()
     );
     fs::write(&path, script).unwrap();
@@ -1851,7 +2002,7 @@ echo '{"inputs":{"index.ts":{},"lib.ts":{},"node_modules/x/index.js":{}}}' > "$m
         Ok(())
     })
     .unwrap();
-    let names: Vec<_> = sources.iter().map(|(n, _, _)| n.as_str()).collect();
+    let names: Vec<_> = sources.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["index.js", "a.wasm"]);
     assert!(watched.borrow().contains(&dir.join("index.ts")));
     // Only the metafile names `lib.ts`.
@@ -1877,6 +2028,189 @@ echo '{"inputs":{"index.ts":{},"lib.ts":{},"node_modules/x/index.js":{}}}' > "$m
 
 #[cfg(unix)]
 #[test]
+fn bundle_finds_the_files_wasm_was_copied_from() {
+    let _spawn = SPAWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = project(&[("build/index.js", ""), ("build/index_bg.wasm", "")]);
+    // `b.wasm` is not in the metafile's outputs.
+    let esbuild = stub_esbuild(
+        &dir,
+        r#"echo 'export default {}' > "$out/index.js"; echo wasm > "$out/index_bg-ABC.wasm"
+echo wasm > "$out/b.wasm"
+echo '{"inputs":{},"outputs":{".wrangler/tmp/x/index_bg-ABC.wasm":{"inputs":{"build/index_bg.wasm":{}}},
+".wrangler/tmp/x/index.js":{"inputs":{"build/index.js":{}}}}}' > "$meta""#,
+    );
+    let sources = bundle(&esbuild, &dir, "build/index.js", &|_| Ok(())).unwrap();
+    let files: Vec<_> = sources
+        .iter()
+        .map(|s| (s.name.as_str(), s.file.clone()))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            ("index.js", None),
+            ("b.wasm", None),
+            ("index_bg-ABC.wasm", Some(dir.join("build/index_bg.wasm"))),
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bundle_serves_the_projects_wasm_files_as_they_are_imported() {
+    let _spawn = SPAWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = project(&[("build/index.js", ""), ("build/index_bg.wasm", "wasm")]);
+    // esbuild matches external files by their real path.
+    let link = dir.with_extension("link");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    let esbuild = stub_esbuild(
+        &dir,
+        r#"echo 'import source m from "./build/index_bg.wasm"' > "$out/index.js"
+echo '{"inputs":{"build/index.js":{}},"outputs":{".wrangler/tmp/x/index.js":{"imports":[
+{"path":"./build/index_bg.wasm","kind":"import-statement","external":true},
+{"path":"./build/index_bg.wasm","kind":"dynamic-import","external":true},
+{"path":"node:fs","kind":"import-statement","external":true}]}}}' > "$meta""#,
+    );
+    let watched = std::cell::RefCell::new(Vec::new());
+    let sources = bundle(&esbuild, &link, "build/index.js", &|p| {
+        watched.borrow_mut().push(p.to_owned());
+        Ok(())
+    })
+    .unwrap();
+    let wasm = link.join("build/index_bg.wasm");
+    let files: Vec<_> = sources
+        .iter()
+        .map(|s| (s.name.as_str(), s.file.clone()))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            ("index.js", None),
+            ("build/index_bg.wasm", Some(wasm.clone()))
+        ]
+    );
+    assert_eq!(sources[1].bytes, b"wasm");
+    assert!(watched.borrow().contains(&wasm));
+    let args = fs::read_to_string(dir.join("args.txt")).unwrap();
+    let external = format!(
+        "--external:{}/*.wasm",
+        fs::canonicalize(&dir).unwrap().display()
+    );
+    for arg in ["--supported:import-source=true", &external, "--outdir=."] {
+        assert!(args.lines().any(|l| l == arg), "{arg} not in {args}");
+    }
+}
+
+/// A stand-in for esbuild before 0.25, which does not know `import source`, running `body` when
+/// not asked for it.
+#[cfg(unix)]
+fn stub_old_esbuild(dir: &Path, body: &str) -> PathBuf {
+    stub_esbuild(
+        dir,
+        &format!(
+            r#"for a; do [ "$a" = --supported:import-source=true ] && {{
+echo '✘ [ERROR] "import-source" is not a valid feature name for the "supported" setting' >&2
+exit 1; }}; done
+{body}"#
+        ),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn esbuild_before_0_25_bundles_as_without_import_source() {
+    let _spawn = SPAWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = project(&[("index.js", ""), ("a.wasm", "wasm")]);
+    let esbuild = stub_old_esbuild(
+        &dir,
+        r#"echo 'export default {}' > "$out/index.js"; echo wasm > "$out/a-ABC.wasm"
+echo '{"inputs":{"index.js":{}}}' > "$meta""#,
+    );
+    let sources = bundle(&esbuild, &dir, "index.js", &|_| Ok(())).unwrap();
+    let names: Vec<_> = sources.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["index.js", "a-ABC.wasm"]);
+    let args = fs::read_to_string(dir.join("args.txt")).unwrap();
+    assert!(
+        !args
+            .lines()
+            .any(|l| l.starts_with("--supported:") || l.ends_with("*.wasm")),
+        "{args}"
+    );
+
+    let esbuild = stub_old_esbuild(&dir, r#"echo 'Expected "from" but found "m"' >&2; exit 1"#);
+    let error = bundle(&esbuild, &dir, "index.js", &|_| Ok(()))
+        .err()
+        .unwrap();
+    assert!(error.contains(r#"Expected "from""#), "{error}");
+    assert!(error.contains("older than 0.25"), "{error}");
+    assert!(error.contains("WORKERD_ESBUILD"), "{error}");
+}
+
+#[test]
+fn only_a_served_wasm_with_the_inspector_gets_an_absolute_source_map_url() {
+    let wasm = module(&[], &source_mapping_url("index_bg.wasm.map"));
+    let dir = std::path::absolute(project(&[
+        (
+            "wrangler.jsonc",
+            r#"{ "name": "app", "main": "index.js", "compatibility_date": "2026-01-01",
+                 "no_bundle": true }"#,
+        ),
+        ("index.js", ""),
+    ]))
+    .unwrap();
+    fs::write(dir.join("index_bg.wasm"), &wasm).unwrap();
+    let path = dir.join("wrangler.jsonc");
+    let process = Process::new(None, None, Vec::new());
+    let wasm_of = |config: Config| {
+        let message = read(config);
+        let config = message.get_root::<config::Reader>().unwrap();
+        let service::Which::Worker(worker) = config.get_services().unwrap().get(0).which().unwrap()
+        else {
+            panic!("expected a worker service")
+        };
+        let worker::Which::Modules(modules) = worker.unwrap().which().unwrap() else {
+            panic!("expected a modules worker")
+        };
+        let worker::module::Which::Wasm(wasm) = modules.unwrap().get(1).which().unwrap() else {
+            panic!("expected a Wasm module")
+        };
+        wasm.unwrap().to_vec()
+    };
+    let inspected = RunOptions {
+        inspector: Some("127.0.0.1:0".to_owned()),
+        ..RunOptions::default()
+    };
+    let map = url::Url::from_file_path(dir.join("index_bg.wasm.map")).unwrap();
+    assert_eq!(
+        wasm_of(load(path.to_str().unwrap(), &process, &inspected, None, false).unwrap()),
+        module(&[], &source_mapping_url(map.as_str()))
+    );
+    assert_eq!(
+        wasm_of(
+            load(
+                path.to_str().unwrap(),
+                &process,
+                &RunOptions::default(),
+                None,
+                false
+            )
+            .unwrap()
+        ),
+        wasm
+    );
+    let (_, deployment) = load_deployment(path.to_str().unwrap(), None, &process).unwrap();
+    assert_eq!(wasm_of(deployment), wasm);
+    // The file itself is unchanged.
+    assert_eq!(fs::read(dir.join("index_bg.wasm")).unwrap(), wasm);
+}
+
+#[cfg(unix)]
+#[test]
 fn failed_bundle_watches_sources_and_missing_main() {
     let _spawn = SPAWN
         .lock()
@@ -1891,6 +2225,7 @@ fn failed_bundle_watches_sources_and_missing_main() {
     .err()
     .unwrap();
     assert!(error.contains("syntax error"), "{error}");
+    assert!(!error.contains("older than 0.25"), "{error}");
     watched.borrow_mut().sort();
     assert_eq!(
         *watched.borrow(),
@@ -2026,15 +2361,55 @@ fn assets_without_main_serve_only_files() {
         (
             r#"{ "compatibility_date": "2026-01-01", "vars": { "A": 1 },
                  "assets": { "directory": "." } }"#,
-            "vars needs a Worker, but there is no main",
+            "env.A needs a Worker, but there is no main module",
         ),
         (
             r#"{ "compatibility_date": "2026-01-01",
                  "assets": { "directory": ".", "binding": "ASSETS" } }"#,
-            "assets.binding needs a Worker, but there is no main",
+            "env.ASSETS needs a Worker, but there is no main module",
         ),
     ] {
         let error = load_project(&[("wrangler.jsonc", wrangler)]).err().unwrap();
         assert!(error.contains(expected), "{error}");
     }
+}
+
+#[test]
+fn env_files_bind_strings_over_vars() {
+    let wrangler = r#"{ "main": "index.js", "compatibility_date": "2026-01-01", "no_bundle": true,
+        "vars": { "A": 1, "B": "b" } }"#;
+    let dir = project(&[("wrangler.jsonc", wrangler), ("index.js", "")]);
+    let process = Process::new(None, None, Vec::new());
+    let options = RunOptions::default();
+    let env = Vars(vec![
+        ("A".to_owned(), "env".to_owned()),
+        ("C".to_owned(), "c".to_owned()),
+        ("WORKERD_CLUSTER_KEY".to_owned(), "k".to_owned()),
+    ]);
+    let path = dir.join("wrangler.jsonc");
+    let path = path.to_str().unwrap();
+    let message = read(super::super::load(path, &process, &options, None, false, &env).unwrap());
+    let services = message
+        .get_root::<config::Reader>()
+        .unwrap()
+        .get_services()
+        .unwrap();
+    let service::Which::Worker(w) = services.get(0).which().unwrap() else {
+        panic!("not a worker");
+    };
+    let bound: Vec<_> = (w.unwrap().get_bindings().unwrap().iter())
+        .map(|b| {
+            let worker::binding::Which::Text(t) = b.which().unwrap() else {
+                panic!("not text");
+            };
+            let name = b.get_name().unwrap().to_str().unwrap();
+            format!("{name}={}", t.unwrap().to_str().unwrap())
+        })
+        .collect();
+    assert_eq!(bound, ["A=env", "B=b", "C=c"]);
+    // Assets alone have no Worker to bind them to.
+    let wrangler = r#"{ "compatibility_date": "2026-01-01", "assets": { "directory": "." } }"#;
+    let dir = project(&[("wrangler.jsonc", wrangler)]);
+    let path = dir.join("wrangler.jsonc");
+    super::super::load(path.to_str().unwrap(), &process, &options, None, true, &env).unwrap();
 }

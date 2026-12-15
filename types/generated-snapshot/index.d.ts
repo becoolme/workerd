@@ -232,37 +232,17 @@ declare namespace WebAssembly {
  * [MDN Reference](https://developer.mozilla.org/docs/Web/API/ServiceWorkerGlobalScope)
  */
 interface ServiceWorkerGlobalScope extends WorkerGlobalScope {
-  DOMException: typeof DOMException;
   WorkerGlobalScope: typeof WorkerGlobalScope;
-  btoa(data: string): string;
-  atob(data: string): string;
-  setTimeout(callback: (...args: any[]) => void, msDelay?: number): number;
-  setTimeout<Args extends any[]>(
-    callback: (...args: Args) => void,
-    msDelay?: number,
-    ...args: Args
-  ): number;
-  clearTimeout(timeoutId: number | null): void;
-  setInterval(callback: (...args: any[]) => void, msDelay?: number): number;
-  setInterval<Args extends any[]>(
-    callback: (...args: Args) => void,
-    msDelay?: number,
-    ...args: Args
-  ): number;
-  clearInterval(timeoutId: number | null): void;
-  queueMicrotask(task: Function): void;
   reportError(error: any): void;
   fetch(
     input: RequestInfo | URL,
     init?: RequestInit<RequestInitCfProperties>,
   ): Promise<Response>;
-  self: ServiceWorkerGlobalScope;
   crypto: Crypto;
   caches: CacheStorage;
   scheduler: Scheduler;
   performance: Performance;
   Cloudflare: Cloudflare;
-  readonly origin: string;
   Event: typeof Event;
   ExtendableEvent: typeof ExtendableEvent;
   CustomEvent: typeof CustomEvent;
@@ -289,11 +269,7 @@ interface ServiceWorkerGlobalScope extends WorkerGlobalScope {
   TransformStreamDefaultController: typeof TransformStreamDefaultController;
   Buffer: any;
   process: any;
-  global: ServiceWorkerGlobalScope;
-  setImmediate(
-    $function: (...param0: any[]) => void,
-    ...args: any[]
-  ): Immediate;
+  setImmediate(callback: (...args: any[]) => void, ...args: any[]): Immediate;
   clearImmediate(immediate: Immediate | null): void;
   CompressionStream: typeof CompressionStream;
   DecompressionStream: typeof DecompressionStream;
@@ -326,7 +302,6 @@ interface ServiceWorkerGlobalScope extends WorkerGlobalScope {
   FixedLengthStream: typeof FixedLengthStream;
   IdentityTransformStream: typeof IdentityTransformStream;
   HTMLRewriter: typeof HTMLRewriter;
-  Datagram: typeof Datagram;
   Performance: typeof Performance;
   PerformanceEntry: typeof PerformanceEntry;
   PerformanceMark: typeof PerformanceMark;
@@ -334,9 +309,14 @@ interface ServiceWorkerGlobalScope extends WorkerGlobalScope {
   PerformanceResourceTiming: typeof PerformanceResourceTiming;
   PerformanceObserver: typeof PerformanceObserver;
   PerformanceObserverEntryList: typeof PerformanceObserverEntryList;
+  DOMException: typeof DOMException;
+  QuotaExceededError: typeof QuotaExceededError;
   MessageChannel: typeof MessageChannel;
   MessagePort: typeof MessagePort;
   EventSource: typeof EventSource;
+  readonly origin: string;
+  self: ServiceWorkerGlobalScope;
+  global: ServiceWorkerGlobalScope;
 }
 declare function addEventListener<Type extends keyof WorkerGlobalScopeEventMap>(
   type: Type,
@@ -358,38 +338,6 @@ declare function removeEventListener<
 declare function dispatchEvent(
   event: WorkerGlobalScopeEventMap[keyof WorkerGlobalScopeEventMap],
 ): boolean;
-/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/btoa) */
-declare function btoa(data: string): string;
-/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/atob) */
-declare function atob(data: string): string;
-/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/setTimeout) */
-declare function setTimeout(
-  callback: (...args: any[]) => void,
-  msDelay?: number,
-): number;
-/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/setTimeout) */
-declare function setTimeout<Args extends any[]>(
-  callback: (...args: Args) => void,
-  msDelay?: number,
-  ...args: Args
-): number;
-/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/clearTimeout) */
-declare function clearTimeout(timeoutId: number | null): void;
-/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/setInterval) */
-declare function setInterval(
-  callback: (...args: any[]) => void,
-  msDelay?: number,
-): number;
-/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/setInterval) */
-declare function setInterval<Args extends any[]>(
-  callback: (...args: Args) => void,
-  msDelay?: number,
-  ...args: Args
-): number;
-/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/clearInterval) */
-declare function clearInterval(timeoutId: number | null): void;
-/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/queueMicrotask) */
-declare function queueMicrotask(task: Function): void;
 /* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/reportError) */
 declare function reportError(error: any): void;
 /* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/fetch) */
@@ -397,7 +345,6 @@ declare function fetch(
   input: RequestInfo | URL,
   init?: RequestInit<RequestInitCfProperties>,
 ): Promise<Response>;
-declare const self: ServiceWorkerGlobalScope;
 /**
  * The Web Crypto API provides a set of low-level functions for common cryptographic tasks.
  * The Workers runtime implements the full surface of this API, but with some differences in
@@ -423,16 +370,17 @@ declare const scheduler: Scheduler;
  */
 declare const performance: Performance;
 declare const Cloudflare: Cloudflare;
-declare const origin: string;
 declare var Buffer: any;
 declare var process: any;
-declare var global: ServiceWorkerGlobalScope;
 declare function setImmediate(
-  $function: (...param0: any[]) => void,
+  callback: (...args: any[]) => void,
   ...args: any[]
 ): Immediate;
 declare function clearImmediate(immediate: Immediate | null): void;
 declare const navigator: Navigator;
+declare const origin: string;
+declare const self: ServiceWorkerGlobalScope;
+declare var global: ServiceWorkerGlobalScope;
 interface TestController {}
 interface ExecutionContext<Props = unknown> {
   waitUntil(promise: Promise<any>): void;
@@ -777,14 +725,6 @@ interface FacetStartupOptions<
 > {
   id?: DurableObjectId | string;
   class: DurableObjectClass<T>;
-}
-interface AnalyticsEngineDataset {
-  writeDataPoint(event?: AnalyticsEngineDataPoint): void;
-}
-interface AnalyticsEngineDataPoint {
-  indexes?: ((ArrayBuffer | string) | null)[];
-  doubles?: number[];
-  blobs?: ((ArrayBuffer | string) | null)[];
 }
 /**
  * The **`Event`** interface represents an event which takes place on an EventTarget.
@@ -1533,7 +1473,7 @@ declare class TextEncoder {
    *
    * [MDN Reference](https://developer.mozilla.org/docs/Web/API/TextEncoder/encode)
    */
-  encode(input?: string): Uint8Array;
+  encode(input?: string): Uint8Array<ArrayBuffer>;
   /**
    * The **`TextEncoder.encodeInto()`** method takes a string to encode and a destination Uint8Array to put resulting UTF-8 encoded text into, and returns an object indicating the progress of the encoding. This is potentially more performant than the encode() method — especially when the target buffer is a view into a Wasm heap.
    *
@@ -3492,10 +3432,6 @@ interface SocketInfo {
   remoteAddress?: string;
   localAddress?: string;
 }
-declare class Datagram {
-  constructor(data: Uint8Array);
-  get data(): Uint8Array;
-}
 interface ExecOutput {
   readonly stdout: ArrayBuffer;
   readonly stderr: ArrayBuffer;
@@ -3700,10 +3636,6 @@ interface workerdResourceLimits {
  * [Cloudflare Docs Reference](https://developers.cloudflare.com/workers/runtime-apis/performance/)
  */
 declare abstract class Performance extends EventTarget {
-  /* [Cloudflare Docs Reference](https://developers.cloudflare.com/workers/runtime-apis/performance/#performancetimeorigin) */
-  get timeOrigin(): number;
-  /* [Cloudflare Docs Reference](https://developers.cloudflare.com/workers/runtime-apis/performance/#performancenow) */
-  now(): number;
   get eventCounts(): EventCounts;
   /**
    * The **`clearMarks()`** method removes all or specific PerformanceMark objects from the browser's performance timeline.
@@ -3773,6 +3705,10 @@ declare abstract class Performance extends EventTarget {
   eventLoopUtilization(): PerformanceEventLoopUtilization;
   markResourceTiming(): void;
   timerify(fn: () => void): () => void;
+  /* [Cloudflare Docs Reference](https://developers.cloudflare.com/workers/runtime-apis/performance/#performancetimeorigin) */
+  get timeOrigin(): number;
+  /* [Cloudflare Docs Reference](https://developers.cloudflare.com/workers/runtime-apis/performance/#performancenow) */
+  now(): number;
 }
 interface PerformanceEventLoopUtilization {
   idle: number;
@@ -4225,6 +4161,21 @@ declare var DOMException: {
   readonly INVALID_NODE_TYPE_ERR: 24;
   readonly DATA_CLONE_ERR: 25;
 };
+interface QuotaExceededError extends DOMException {
+  readonly quota: number | null;
+  readonly requested: number | null;
+}
+declare var QuotaExceededError: {
+  prototype: QuotaExceededError;
+  new (
+    message?: string,
+    options?: QuotaExceededErrorOptions,
+  ): QuotaExceededError;
+};
+interface QuotaExceededErrorOptions {
+  quota?: number;
+  requested?: number;
+}
 /**
  * The **`URL`** interface is used to parse, construct, normalize, and encode URLs. It works by providing properties which allow you to easily read and modify the components of a URL.
  *
@@ -12460,6 +12411,14 @@ declare abstract class AiGateway {
   ): Promise<Response>;
   getUrl(provider?: AIGatewayProviders | string): Promise<string>; // eslint-disable-line
 }
+interface AnalyticsEngineDataset {
+  writeDataPoint(event?: AnalyticsEngineDataPoint): void;
+}
+interface AnalyticsEngineDataPoint {
+  indexes?: ((ArrayBuffer | string) | null)[];
+  doubles?: number[];
+  blobs?: ((ArrayBuffer | string) | null)[];
+}
 /** A parameter accepted by an Analytics SQL query. */
 type AnalyticsSQLParameter = string | number | boolean | null;
 /** An Analytics SQL query and its optional positional or named parameters. */
@@ -12840,6 +12799,14 @@ interface Artifacts {
    */
   delete(name: string): Promise<boolean>;
 }
+interface ServiceWorkerGlobalScope {
+  btoa(data: string): string;
+  atob(data: string): string;
+}
+/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/btoa) */
+declare function btoa(data: string): string;
+/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/atob) */
+declare function atob(data: string): string;
 /**
  * @deprecated Use the standalone AI Search Workers binding instead.
  * See https://developers.cloudflare.com/ai-search/usage/workers-binding/
@@ -15461,6 +15428,98 @@ declare module "cloudflare:email" {
   export { _EmailMessage as EmailMessage };
 }
 /**
+ * A `federated_credentials` binding with `provider: "aws"`. It assumes the IAM
+ * role set in its config and signs requests to AWS with the role's session.
+ * The Worker never holds the session or the OIDC token it was exchanged for.
+ *
+ * A binding error, such as `aws_host_not_allowed`, is thrown as an `Error`
+ * whose message starts with the code.
+ */
+interface AwsCredentialBinding {
+  /**
+   * Signs the request with SigV4, sends it to AWS, and returns AWS's
+   * response. Only HTTPS requests to AWS hosts are signed, and never to STS.
+   */
+  fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+  /**
+   * An AWS SDK v3 request handler. Pass the SDK's request as a plain object:
+   * `handle({ ...request })`.
+   */
+  handle(request: AwsCredentialBindingRequest): Promise<{
+    response: AwsCredentialBindingResponse;
+  }>;
+}
+/** The AWS SDK v3 `HttpRequest` that `AwsCredentialBinding.handle()` takes. */
+interface AwsCredentialBindingRequest {
+  method: string;
+  protocol: string;
+  hostname: string;
+  port?: number;
+  path: string;
+  query?: Record<string, string | string[] | null>;
+  headers: Record<string, string>;
+  body?: string | Uint8Array | ReadableStream<Uint8Array> | null;
+}
+/** The AWS SDK v3 `HttpResponse` that `AwsCredentialBinding.handle()` returns. */
+interface AwsCredentialBindingResponse {
+  statusCode: number;
+  headers: Record<string, string>;
+  body: ReadableStream | null;
+}
+/**
+ * A `federated_credentials` binding with `provider: "gcp"`. It sends requests
+ * to Google APIs with a Google access token: the federated token, a service
+ * account's, or a Workspace user's through domain-wide delegation. With
+ * `target_url`, it instead sends requests to that private Cloud Run service
+ * with the service account's ID token for it. The Worker never holds the
+ * token or the OIDC token it was exchanged for.
+ *
+ * A binding error, such as `gcp_host_not_allowed`, is thrown as an `Error`
+ * whose message starts with the code.
+ */
+interface GcpCredentialBinding {
+  /**
+   * Sends the request with the binding's token and returns the response
+   * unchanged. Only HTTPS requests to `*.googleapis.com` are sent, or, with
+   * `target_url`, only requests to that Cloud Run service URL.
+   */
+  fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+/**
+ * A `federated_credentials` binding with `provider: "anthropic"`. It sends
+ * requests to the Claude API with an access token from the federation rule set
+ * in its config. The Worker never holds the token or the OIDC token it was
+ * exchanged for.
+ *
+ * A binding error, such as `anthropic_host_not_allowed`, is thrown as an
+ * `Error` whose message starts with the code.
+ */
+interface AnthropicCredentialBinding {
+  /**
+   * Sends the request to `api.anthropic.com` with the binding's access token,
+   * and returns the response. Pass it as the SDK's `fetch`:
+   * `fetch: (input, init) => env.CLAUDE.fetch(input, init)`.
+   */
+  fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+/**
+ * A `federated_credentials` binding with `provider: "openai"`. It sends
+ * requests to the OpenAI API with an access token for the service account set
+ * in its config. The Worker never holds the token or the OIDC token it was
+ * exchanged for.
+ *
+ * A binding error, such as `openai_host_not_allowed`, is thrown as an `Error`
+ * whose message starts with the code.
+ */
+interface OpenAiCredentialBinding {
+  /**
+   * Sends the request to `api.openai.com` with the binding's access token, and
+   * returns the response. Pass it as the SDK's `fetch`:
+   * `fetch: (input, init) => env.OPENAI.fetch(input, init)`.
+   */
+  fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+/**
  * Evaluation context for targeting rules.
  * Keys are attribute names (e.g. "userId", "country"), values are the attribute values.
  */
@@ -16373,40 +16432,6 @@ declare module "cloudflare:pipelines" {
      */
     send(records: T[]): Promise<void>;
   }
-}
-// PubSubMessage represents an incoming PubSub message.
-// The message includes metadata about the broker, the client, and the payload
-// itself.
-// https://developers.cloudflare.com/pub-sub/
-interface PubSubMessage {
-  // Message ID
-  readonly mid: number;
-  // MQTT broker FQDN in the form mqtts://BROKER.NAMESPACE.cloudflarepubsub.com:PORT
-  readonly broker: string;
-  // The MQTT topic the message was sent on.
-  readonly topic: string;
-  // The client ID of the client that published this message.
-  readonly clientId: string;
-  // The unique identifier (JWT ID) used by the client to authenticate, if token
-  // auth was used.
-  readonly jti?: string;
-  // A Unix timestamp (seconds from Jan 1, 1970), set when the Pub/Sub Broker
-  // received the message from the client.
-  readonly receivedAt: number;
-  // An (optional) string with the MIME type of the payload, if set by the
-  // client.
-  readonly contentType: string;
-  // Set to 1 when the payload is a UTF-8 string
-  // https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html#_Toc3901063
-  readonly payloadFormatIndicator: number;
-  // Pub/Sub (MQTT) payloads can be UTF-8 strings, or byte arrays.
-  // You can use payloadFormatIndicator to inspect this before decoding.
-  payload: string | Uint8Array;
-}
-// JsonWebKey extended by kid parameter
-interface JsonWebKeyWithKid extends JsonWebKey {
-  // Key Identifier of the JWK
-  readonly kid: string;
 }
 interface RateLimitOptions {
   key: string;
@@ -18183,6 +18208,51 @@ declare function structuredClone<T>(
   value: T,
   options?: StructuredSerializeOptions,
 ): T;
+interface ServiceWorkerGlobalScope {
+  setTimeout(callback: (...args: any[]) => void, msDelay?: number): number;
+  setTimeout<Args extends any[]>(
+    callback: (...args: Args) => void,
+    msDelay?: number,
+    ...args: Args
+  ): number;
+  clearTimeout(timeoutId: number | null): void;
+  setInterval(callback: (...args: any[]) => void, msDelay?: number): number;
+  setInterval<Args extends any[]>(
+    callback: (...args: Args) => void,
+    msDelay?: number,
+    ...args: Args
+  ): number;
+  clearInterval(timeoutId: number | null): void;
+  queueMicrotask(task: Function): void;
+}
+/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/setTimeout) */
+declare function setTimeout(
+  callback: (...args: any[]) => void,
+  msDelay?: number,
+): number;
+/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/setTimeout) */
+declare function setTimeout<Args extends any[]>(
+  callback: (...args: Args) => void,
+  msDelay?: number,
+  ...args: Args
+): number;
+/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/clearTimeout) */
+declare function clearTimeout(timeoutId: number | null): void;
+/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/setInterval) */
+declare function setInterval(
+  callback: (...args: any[]) => void,
+  msDelay?: number,
+): number;
+/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/setInterval) */
+declare function setInterval<Args extends any[]>(
+  callback: (...args: Args) => void,
+  msDelay?: number,
+  ...args: Args
+): number;
+/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/clearInterval) */
+declare function clearInterval(timeoutId: number | null): void;
+/* [MDN Reference](https://developer.mozilla.org/docs/Web/API/Window/queueMicrotask) */
+declare function queueMicrotask(task: Function): void;
 type MarkdownDocument = {
   name: string;
   blob: Blob;

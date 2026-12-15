@@ -61,9 +61,26 @@ export const teeBranchesCollected = {
   },
 };
 
-// One branch cancelled, the other collected, observed in the same job as
-// the gc(), before any finalization callback can run: the controller's own
-// queries notice the collected consumer (the readable suite's
+// Collects the branch teeSurvivorBranchCollected leaves behind, as the
+// readable suite's collectTeeSurvivor() does: a synchronous gc() under
+// TypeScript, whose branch is a V8 heap object, so in the caller's job.
+// Under C++ the GC runs from a V8 task, queued before yielding so that it
+// runs before this test resumes: a synchronous gc() scans the native stack
+// conservatively for C++ heap objects, so a stale stack slot can keep the
+// C++ branch alive.
+async function collectTeeSurvivor() {
+  if (usingTsImpl) {
+    gc();
+    return;
+  }
+  const collected = gc({ type: 'major', execution: 'async' });
+  await scheduler.wait(0);
+  await collected;
+}
+
+// One branch cancelled, the other collected: the controller's own queries
+// notice the collected consumer, under TypeScript in the same job as the
+// gc(), before any finalization callback can run (the readable suite's
 // teeSurvivorBranchCollected). Either branch may be the survivor. enqueue()
 // drops, desiredSize stays at the high-water mark, no byobRequest is minted.
 export const teeSurvivorBranchCollected = {
@@ -85,7 +102,7 @@ export const teeSurvivorBranchCollected = {
         (cancelFirst ? a : b).cancel('bye');
       })();
       await scheduler.wait(1);
-      gc();
+      await collectTeeSurvivor();
       strictEqual(controller.desiredSize, 4, `cancelFirst=${cancelFirst}`);
       for (let i = 0; i < 16; i++) controller.enqueue(new Uint8Array(1024));
       strictEqual(controller.desiredSize, 4, `cancelFirst=${cancelFirst}`);
@@ -269,5 +286,59 @@ export const sourceReleasedOnceEnded = {
         strictEqual(stream.locked, false, label);
       }
     }
+  },
+};
+
+// Starts a BYOB read on a byte stream whose only references the caller
+// keeps are the controller, the reader and the read promise. The read
+// stays pending across gc().
+function pendingByobReadOnDroppedStream() {
+  let controller;
+  let cancelReason;
+  const reader = new ReadableStream({
+    type: 'bytes',
+    start(c) {
+      controller = c;
+    },
+    cancel(reason) {
+      cancelReason = reason;
+    },
+  }).getReader({ mode: 'byob' });
+  return {
+    controller,
+    reader,
+    read: reader.read(new Uint8Array(8)),
+    cancelReason: () => cancelReason,
+  };
+}
+
+// A pending BYOB read collected over, then errored by the held controller,
+// rejects with the error (parity).
+export const pendingByobReadRejectsOnErrorAfterGc = {
+  async test() {
+    const { controller, read } = pendingByobReadOnDroppedStream();
+    await collectGarbage();
+    const boom = new Error('boom');
+    controller.error(boom);
+    strictEqual(await rejectionOf(read), boom);
+  },
+};
+
+// A pending BYOB read collected over, then canceled through the reader,
+// resolves done, and the source sees the reason. The value is undefined
+// under TypeScript and an empty view under C++ (ledger #22).
+export const pendingByobReadSettlesOnCancelAfterGc = {
+  async test() {
+    const { reader, read, cancelReason } = pendingByobReadOnDroppedStream();
+    await collectGarbage();
+    await reader.cancel('bye');
+    const { value, done } = await read;
+    ok(done);
+    if (usingTsImpl) {
+      strictEqual(value, undefined);
+    } else {
+      strictEqual(value.byteLength, 0);
+    }
+    strictEqual(cancelReason(), 'bye');
   },
 };

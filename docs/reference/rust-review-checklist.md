@@ -31,7 +31,10 @@ Unsafe code is concentrated at FFI boundaries. Review every `unsafe` block and `
   holds, check that nothing in it belongs to a thread or a KJ event loop, and that it is used and
   destroyed only under the isolate lock, or else safely without it: a resource whose `jsg::Rc`
   outlives its isolate is dropped after `Dispose`, with no lock (`src/rust/jsg/README.md`
-  §Dropping references).
+  §Dropping references). Elsewhere, a value that belongs to a KJ event loop rather than to its
+  OS thread may be `Send` inside a `kj_rs::LoopChecked`, which checks the loop on every use; one
+  tied to its OS thread, such as a `MutexGuard`, may not, since an embedder may run an event loop
+  on different OS threads between turns.
 - **Always** verify that an `allow` or `expect` of `unsafe_code` covers no more than it needs. The
   build denies `unsafe_code` in first-party crates (`//build/rust:lints`); the crates derived from
   upstream cxx in `src/rust/cxx` keep upstream's lint levels. The exception belongs at the top of
@@ -58,7 +61,7 @@ Unsafe code is concentrated at FFI boundaries. Review every `unsafe` block and `
 
 ### Error Handling
 
-- **Always** ensure that library crates (e.g., `dns`, `net`, `transpiler`) use `thiserror` for
+- **Always** ensure that library crates (e.g., `dns`, `net`) use `thiserror` for
   domain-specific error types. These should implement `Display` and have descriptive error messages.
 - **Always** ensure that JSG-facing crates (e.g., `api`, `jsg`) use `jsg::Error` with an
   `ExceptionType` variant (e.g., `TypeError`, `RangeError`). Domain errors should implement
@@ -141,7 +144,7 @@ some violations, and the README says which. Reviewers flag these:
 - A C++ shim that passes a context to V8 without first checking
   `if (exceptionPending(isolate)) return ...;`, and without a comment saying why it needn't.
   Such an API takes a `v8::Local<v8::Context>` or uses the current one: a call, a property read
-  or write, a coercion, `Array::Iterate`, `ObjectTemplate::NewInstance`, `Function::New`,
+  or write, a coercion, `ObjectTemplate::NewInstance`, `Function::New`,
   `FunctionTemplate::GetFunction`, `Date::New`, `ArrayBuffer::Detach`, the promise APIs. While an
   exception or a termination is pending, V8 either clears it on entry, so it is lost and
   JavaScript runs on, or fails a debug check and in a release build runs on with it pending. Creating strings, numbers, objects, arrays, error objects and
@@ -150,7 +153,7 @@ some violations, and the README says which. Reviewers flag these:
   `IsExecutionTerminating()` check first. `isolate_throw_*` already check, and so do
   `Lock::throw_*` and `fast_api_throw_*`, which call them.
 - A `jsg::Error` from a call that ran JavaScript (`Function::call`, `Object::get`/`has`/`set`,
-  `Array::set`/`iterate`, a coercion) that is discarded with `.ok()`, `.is_ok()` or `unwrap_or*`,
+  `Array::get`/`set`, a coercion) that is discarded with `.ok()`, `.is_ok()` or `unwrap_or*`,
   or replaced with `map_err` or a custom `Into<jsg::Error>`. It may be the termination or a pending exception;
   it should be passed on with `?`, or caught with `Lock::try_catch`.
 - An empty result from an FFI shim that is treated as "terminating" without checking.

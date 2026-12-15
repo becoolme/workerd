@@ -137,12 +137,14 @@ export const mutableGlobals = {
   },
 };
 
-export const datagramRequiresUdpIngress = {
+export const origin = {
   test() {
-    strictEqual(
-      typeof globalThis.Datagram,
-      Cloudflare.compatibilityFlags.udp_ingress ? 'function' : 'undefined'
-    );
+    deepStrictEqual(Object.getOwnPropertyDescriptor(globalThis, 'origin'), {
+      value: 'null',
+      writable: false,
+      enumerable: true,
+      configurable: true,
+    });
   },
 };
 

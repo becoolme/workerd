@@ -6,12 +6,15 @@ load("//:build/wd_rust_crate.bzl", "wd_rust_crate")
 wd_rust_crate(
     name = "entrypoint",
     srcs = [
+        "alarm.rs",
+        "bench.rs",
         "ffi.rs",
         "lib.rs",
         "scheduled.rs",
         "test.rs",
     ],
     cxx_bridge_deps = [
+        "//src/rust/kj",
         "//src/rust/worker:bridge",
         "//src/workerd/io",
         "//src/workerd/io:worker-interface",
@@ -25,10 +28,12 @@ wd_rust_crate(
     deps = [
         "//src/rust/jsg",
         "//src/rust/kj",
+        "//src/rust/tracing",
         "//src/rust/worker",
         "//src/workerd/api/test-api",
         "//src/workerd/io:outcome_capnp_rust",
         "//src/workerd/io/io-context",
+        "//src/workerd/io/worker-actor",
         "//src/workerd/util/perfetto",
     ],
 )
@@ -40,6 +45,7 @@ wd_cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":ffi.rs@cxx",
+        "//src/rust/kj",
         "//src/rust/worker:bridge",
         "//src/workerd/io",
         "//src/workerd/io:worker-interface",

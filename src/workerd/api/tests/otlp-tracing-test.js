@@ -19,6 +19,13 @@ export default {
     if (url.pathname === '/throw') {
       throw new Error('handler failed');
     }
+    if (url.pathname === '/record-exception') {
+      ctx.tracing.enterSpan('exception-span', (span) => {
+        span.recordException('message only');
+        span.recordException({ code: 'ECONNRESET' });
+      });
+      return new Response('ok');
+    }
     await ctx.tracing.enterSpan('my-span', async (span) => {
       span.setAttribute('answer', 42);
       span.setAttribute('ratio', 0.5);
@@ -27,6 +34,7 @@ export default {
       span.setAttribute('flags', [true]);
       span.setAttribute('scores', [1.5, undefined]);
       span.setAttribute('none', []);
+      span.recordException(new Error('handled'));
       await (await env.SELF.fetch('http://traced/leaf?secret=1')).text();
     });
     return new Response('not here', { status: 503 });
@@ -121,7 +129,17 @@ export const test = {
     assert.deepStrictEqual(mySpan.attributes.flags, [true]);
     assert.deepStrictEqual(mySpan.attributes.scores, [1.5, null]);
     assert.deepStrictEqual(mySpan.attributes.none, []);
+    // Recording an exception adds an event without changing an UNSET span status.
     assert.strictEqual(mySpan.status, undefined);
+    assert.deepStrictEqual(
+      mySpan.events.map((event) => event.name),
+      ['exception']
+    );
+    assert.strictEqual(mySpan.events[0].attributes['exception.type'], 'Error');
+    assert.strictEqual(
+      mySpan.events[0].attributes['exception.message'],
+      'handled'
+    );
 
     // The subrequest made inside it.
     assert.strictEqual(fetch.kind, SPAN_KIND_CLIENT);
@@ -141,7 +159,7 @@ export const test = {
     assert.strictEqual(leaf.spans[0].parentSpanId, fetch.spanId);
     assert.strictEqual(leaf.spans[0].status, undefined);
 
-    // An uncaught exception is recorded on the root, and its message is the error status's.
+    // An uncaught exception is recorded on the root and derives an error status from the outcome.
     await assert.rejects(env.SELF.fetch('http://traced/throw'));
     const [, , thrown] = await collected(env, 3);
     assert.deepStrictEqual(
@@ -156,7 +174,7 @@ export const test = {
     assert.strictEqual(thrownRoot.attributes['error.type'], 'exception');
     assert.deepStrictEqual(thrownRoot.status, {
       code: STATUS_CODE_ERROR,
-      message: 'handler failed',
+      message: '',
     });
     assert.deepStrictEqual(
       thrownRoot.events.map((event) => event.name),
@@ -206,5 +224,27 @@ export const test = {
         );
       }
     }
+
+    // Empty exception fields are omitted from exception event attributes.
+    const exceptionResponse = await env.SELF.fetch(
+      'http://traced/record-exception'
+    );
+    assert.strictEqual(exceptionResponse.status, 200);
+    await exceptionResponse.text();
+    count += 1;
+    const exceptionRequest = (await collected(env, count)).at(-1);
+    const exceptionSpan = exceptionRequest.spans.find(
+      (span) => span.name === 'exception-span'
+    );
+    assert.ok(exceptionSpan);
+    assert.deepStrictEqual(
+      exceptionSpan.events.map((event) => event.name),
+      ['exception', 'exception']
+    );
+    assert.deepStrictEqual(exceptionSpan.events[0].attributes, {
+      'exception.message': 'message only',
+    });
+    // `code` is not exported yet, so neither exception.type nor exception.message is emitted.
+    assert.deepStrictEqual(exceptionSpan.events[1].attributes, {});
   },
 };

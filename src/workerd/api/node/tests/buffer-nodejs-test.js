@@ -2165,6 +2165,18 @@ export const copy = {
     // Try to copy from before the beginning of b. Should not throw.
     b.copy(c, 0, 100, 10);
 
+    {
+      // sourceStart > sourceEnd copies nothing and returns 0, also when
+      // sourceEnd is 0 or coerces to 0.
+      const target = Buffer.from('xxxx');
+      strictEqual(Buffer.from('ab').copy(target, 0, 1, 0), 0);
+      strictEqual(Buffer.from('ab').copy(target, 0, 1, NaN), 0);
+      strictEqual(Buffer.from('ab').copy(target, 0, 1, 0.5), 0);
+      strictEqual(Buffer.from('_').copy(target, 2, '1', 0), 0);
+      strictEqual(Buffer.from('abc').copy(target, 0, 2, 1), 0);
+      strictEqual(target.toString(), 'xxxx');
+    }
+
     // Throw with invalid source type
     throws(() => Buffer.prototype.copy.call(0), {
       code: 'ERR_INVALID_ARG_TYPE',
@@ -4615,6 +4627,37 @@ export const slice = {
       deepStrictEqual(buf.slice(0, middle), chunk1);
       deepStrictEqual(buf.slice(middle), chunk2);
     }
+
+    {
+      // slice() takes offsets the way subarray() does: Infinity is not
+      // coerced to 0, and offsets past 2 ** 31 don't wrap around.
+      const buf = Buffer.from('abcde', 'utf8');
+      const cases = [
+        [Infinity, -1, ''],
+        [-Infinity, Infinity, 'abcde'],
+        [0, Infinity, 'abcde'],
+        [Infinity, undefined, ''],
+        [2 ** 31, undefined, ''],
+        [2 ** 32, undefined, ''],
+        [0, 2 ** 32 + 1, 'abcde'],
+        [-(2 ** 32), 2, 'ab'],
+        [NaN, 2, 'ab'],
+        [1.5, 2.7, 'b'],
+        ['1', '2', 'b'],
+        [undefined, NaN, ''],
+        [{ valueOf: () => 1 }, null, ''],
+      ];
+      for (const [start, end, expected] of cases) {
+        const sliced = buf.slice(start, end);
+        ok(sliced instanceof Buffer);
+        strictEqual(sliced.toString('utf8'), expected);
+      }
+
+      // As in Node.js, slicing a plain Uint8Array gives a Uint8Array.
+      const u8 = Buffer.prototype.slice.call(new Uint8Array([1, 2, 3]), 1);
+      strictEqual(Object.getPrototypeOf(u8), Uint8Array.prototype);
+      deepStrictEqual([...u8], [2, 3]);
+    }
   },
 };
 
@@ -5876,6 +5919,68 @@ export const inspect = {
     b.prop = 123;
 
     strictEqual(util.inspect(b), '<Buffer prop: 123>');
+
+    const bufferModule = buffer.default;
+    try {
+      bufferModule.INSPECT_MAX_BYTES = 2;
+      strictEqual(bufferModule.INSPECT_MAX_BYTES, 2);
+      strictEqual(buffer.INSPECT_MAX_BYTES, 2);
+
+      b = Buffer.allocUnsafe(4);
+      b.fill('1234');
+      s = buffer.SlowBuffer(4);
+      s.fill('1234');
+      expected = '<Buffer 31 32 ... 2 more bytes>';
+      strictEqual(util.inspect(b), expected);
+      strictEqual(util.inspect(s), expected);
+
+      b = Buffer.allocUnsafe(3);
+      b.fill('123');
+      expected = '<Buffer 31 32 ... 1 more byte>';
+      strictEqual(util.inspect(b), expected);
+
+      bufferModule.INSPECT_MAX_BYTES = 0;
+      strictEqual(util.inspect(b), '<Buffer  ... 3 more bytes>');
+
+      bufferModule.INSPECT_MAX_BYTES = Infinity;
+      strictEqual(util.inspect(b), '<Buffer 31 32 33>');
+    } finally {
+      bufferModule.INSPECT_MAX_BYTES = 50;
+    }
+  },
+};
+
+// test-buffer-set-inspect-max-bytes.js
+export const setInspectMaxBytes = {
+  test() {
+    const bufferModule = buffer.default;
+    const desc = Object.getOwnPropertyDescriptor(
+      bufferModule,
+      'INSPECT_MAX_BYTES'
+    );
+    strictEqual(typeof desc.get, 'function');
+    strictEqual(typeof desc.set, 'function');
+    strictEqual(desc.enumerable, true);
+    strictEqual(desc.configurable, true);
+
+    for (const val of [-1, -Infinity, NaN]) {
+      throws(
+        () => {
+          bufferModule.INSPECT_MAX_BYTES = val;
+        },
+        { code: 'ERR_OUT_OF_RANGE', name: 'RangeError' }
+      );
+    }
+    for (const val of ['', '1', null, undefined, 1n, {}]) {
+      throws(
+        () => {
+          bufferModule.INSPECT_MAX_BYTES = val;
+        },
+        { code: 'ERR_INVALID_ARG_TYPE', name: 'TypeError' }
+      );
+    }
+    // A rejected value leaves the old one in place.
+    strictEqual(bufferModule.INSPECT_MAX_BYTES, 50);
   },
 };
 
@@ -5965,6 +6070,44 @@ export const isUtf8Test = {
     [null, undefined, 'hello', true, false].forEach((input) => {
       throws(() => isUtf8(input));
     });
+  },
+};
+
+// Like Node.js, isAscii() and isUtf8() take any ArrayBuffer,
+// SharedArrayBuffer or TypedArray, and read the bytes behind it.
+export const isAsciiIsUtf8AcceptAnyBufferTest = {
+  test() {
+    for (const fn of [isAscii, isUtf8]) {
+      strictEqual(fn(new ArrayBuffer(2)), true);
+      strictEqual(fn(new SharedArrayBuffer(2)), true);
+      strictEqual(fn(new Uint16Array([0x6161])), true);
+      strictEqual(fn(new Float64Array(1)), true);
+      strictEqual(fn(new Uint16Array([0xffff])), false);
+      strictEqual(fn(new Int8Array([-1])), false);
+      strictEqual(fn(new Uint8Array([0xff]).buffer), false);
+
+      // Only the view's own bytes are read, not the whole buffer.
+      const bytes = new Uint8Array([0xff, 0xff, 0x61, 0x61, 0xff, 0xff]);
+      strictEqual(fn(new Uint16Array(bytes.buffer, 2, 1)), true);
+      strictEqual(fn(new Uint16Array(bytes.buffer, 2, 2)), false);
+      strictEqual(fn(new Uint8Array(bytes.buffer, 2, 2)), true);
+
+      throws(() => fn(new DataView(new ArrayBuffer(2))), {
+        name: 'TypeError',
+        code: 'ERR_INVALID_ARG_TYPE',
+      });
+      throws(() => fn('hello'), {
+        name: 'TypeError',
+        code: 'ERR_INVALID_ARG_TYPE',
+      });
+
+      // Unlike Node.js, a detached buffer throws.
+      const detached = new ArrayBuffer(2);
+      const view = new Uint16Array(detached);
+      detached.transfer();
+      throws(() => fn(detached), /when it is detached/);
+      throws(() => fn(view), /when it is detached/);
+    }
   },
 };
 

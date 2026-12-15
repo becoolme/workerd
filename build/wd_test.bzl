@@ -11,10 +11,12 @@ def wd_test(
         python_snapshot_test = False,
         generate_default_variant = True,
         generate_all_autogates_variant = True,
+        all_autogates_variant_excludes = [],
         generate_all_compat_flags_variant = True,
         generate_gc_stress_variant = True,
         predictable = True,
         compat_date = "",
+        no_default_compat_date = False,
         _configurable_data = [],
         tags = [],
         size = "medium",
@@ -32,11 +34,16 @@ def wd_test(
      args: Additional arguments to pass to `workerd`. Typically used to pass `--experimental`.
      generate_default_variant: If True (default), generate the default variant with oldest compat date.
      generate_all_autogates_variant: If True (default), generate @all-autogates variants.
+     all_autogates_variant_excludes: Autogates, named without the `workerd-autogate-` prefix,
+        that the @all-autogates variant leaves off, such as one that would swap in an
+        implementation other than the one the test is about.
      generate_all_compat_flags_variant: If True (default), generate @all-compat-flags variants.
      generate_gc_stress_variant: If True (default), generate @gc-stress variant.
      predictable: If True (default), pass `--predictable` to workerd.
      compat_date: If specified, use this compat date for the default variant instead of 2000-01-01.
         Does not affect the @all-compat-flags variant which always uses 2999-12-31.
+     no_default_compat_date: If True, do not override compatibility dates in the default,
+        @all-autogates, or compat-date-sensitive @gc-stress variants.
      tags: The tests' tags, from which test_attrs() derives their other attributes.
      size: The tests' size.
      target_compatible_with: The tests' own target_compatible_with, if any.
@@ -91,11 +98,16 @@ def wd_test(
 
     # Define the compat-date args for each variant
     # Note: dates must be in range [2000-01-01, 2999-12-31] due to parsing constraints
-    default_compat_args = ["--compat-date=2000-01-01"]
     newest_compat_args = ["--compat-date=2999-12-31"]
 
+    if compat_date and no_default_compat_date:
+        fail("compat_date and no_default_compat_date cannot both be set")
     if compat_date:
         default_compat_args = ["--compat-date={}".format(compat_date)]
+    elif no_default_compat_date:
+        default_compat_args = []
+    else:
+        default_compat_args = ["--compat-date=2000-01-01"]
 
     # Generate variants based on the flags
     # Default variant: oldest compat date
@@ -131,7 +143,7 @@ def wd_test(
             args = base_args + default_compat_args + ["--all-autogates"],
             python_snapshot_test = python_snapshot_test,
             size = size,
-            **(kwargs | attrs)
+            **(kwargs | attrs | {"env": kwargs.get("env", {}) | all_autogates_except_env(all_autogates_variant_excludes)})
         )
 
     # GC stress variant: forced full GC at every awaitIo continuation.
@@ -447,6 +459,14 @@ _wd_test = rule(
         "_platforms_os_windows": attr.label(default = "@platforms//os:windows"),
     },
 )
+
+def all_autogates_except_env(excludes):
+    """Returns the environment that leaves autogates off in an @all-autogates variant.
+
+    Args:
+     excludes: The autogates to leave off, named without the `workerd-autogate-` prefix.
+    """
+    return {"WORKERD_ALL_AUTOGATES_EXCEPT": ",".join(excludes)} if excludes else {}
 
 def wd_cli_test(
         tags = [],

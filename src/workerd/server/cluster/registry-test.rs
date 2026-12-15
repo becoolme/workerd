@@ -222,9 +222,75 @@ fn a_draining_node_serves_no_more_in_its_peers_listings() {
         a.start_draining();
         a.renew(2).await.unwrap();
         b.peers(3).await.unwrap();
-        // Still live, so what it owns routes there, but chosen for nothing.
+        // Still live, so what it leads routes there, but chosen for nothing.
         assert!(b.listed_live("a", 3));
         assert_eq!(b.serving_nodes(3), ["b"]);
+    });
+}
+
+#[test]
+fn a_shared_registry_sees_listings_and_draining_from_the_coordinator() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let coord = Registry::new(bucket.clone(), "a", "a:1", 10_000);
+        let peer = Registry::new(bucket.clone(), "b", "b:1", 10_000);
+        let shard = Registry::from_shared(bucket, "a", "a:1", 10_000, coord.shared());
+
+        coord.renew(0).await.unwrap();
+        peer.renew(0).await.unwrap();
+        coord.peers(1).await.unwrap();
+
+        assert!(shard.listed_live("b", 1));
+        let mut serving = shard.serving_nodes(1);
+        serving.sort();
+        assert_eq!(serving, ["a", "b"]);
+        assert!(!shard.is_draining());
+
+        coord.start_draining();
+        assert!(shard.is_draining());
+    });
+}
+
+#[test]
+fn a_stale_listing_or_fetch_does_not_overwrite_newer_peer_state() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let a = Registry::new(bucket.clone(), "a", "a:1", 10_000);
+        let b = Registry::new(bucket.clone(), "b", "b:1", 10_000);
+        a.renew(10).await.unwrap();
+        b.renew(10).await.unwrap();
+
+        // Newer listing at t = 100 sees `a` draining after its renewal at t = 50.
+        a.start_draining();
+        a.renew(50).await.unwrap();
+        b.peers(100).await.unwrap();
+        assert_eq!(b.serving_nodes(100), ["b"]);
+
+        // An older listing (`t = 20 < 100`) must not mutate `listed` (even if `a` were not yet
+        // draining in a delayed GET) or overwrite `listing`.
+        let old_record = NodeRecord {
+            node: "a".to_owned(),
+            address: "a:1".to_owned(),
+            expires_ms: 10_010,
+            instance: 0,
+            draining: false,
+            write: 0,
+        };
+        bucket
+            .put(
+                "nodes/a.json",
+                serde_json::to_vec(&old_record).unwrap(),
+                &[],
+            )
+            .await
+            .unwrap();
+        b.peers(20).await.unwrap();
+        assert_eq!(b.serving_nodes(100), ["b"]);
+
+        // A standalone `live_now` with an older timestamp (`t = 20 < 100`) also leaves the newer
+        // cached draining record untouched.
+        b.live_now("a", 20).await.unwrap();
+        assert_eq!(b.serving_nodes(100), ["b"]);
     });
 }
 
@@ -309,7 +375,7 @@ fn sent((status, etag, body): Answer, delivery: Delivery) -> crate::fake_http::A
     let headers = if etag.is_empty() {
         Vec::new()
     } else {
-        vec![("etag", etag)]
+        vec![("etag".to_owned(), etag)]
     };
     let body = String::from_utf8(body).unwrap();
     let reply = crate::fake_http::Answer::Reply {
@@ -349,7 +415,10 @@ impl FakeState {
                 let keys = self.objects.keys().filter(|k| k.starts_with(prefix));
                 let mut xml = "<ListBucketResult>".to_owned();
                 for key in keys {
-                    xml += &format!("<Contents><Key>{key}</Key></Contents>");
+                    xml += &format!(
+                        "<Contents><Key>{key}</Key><Size>0</Size>\
+                         <LastModified>2026-10-12T23:10:55.123Z</LastModified></Contents>"
+                    );
                 }
                 xml += "</ListBucketResult>";
                 (200, String::new(), xml.into_bytes())

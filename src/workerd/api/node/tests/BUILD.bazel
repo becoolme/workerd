@@ -215,6 +215,16 @@ wd_test(
 )
 
 wd_test(
+    src = "perf-hooks-histogram-nodejs-test.wd-test",
+    args = ["--experimental"],
+    data = [
+        "perf-hooks-histogram-golden.json",
+        "perf-hooks-histogram-nodejs-test.js",
+        "perf-hooks-histogram-scenarios.js",
+    ],
+)
+
+wd_test(
     src = "path-test.wd-test",
     args = ["--experimental"],
     data = ["path-test.js"],
@@ -262,6 +272,12 @@ wd_test(
     src = "zlib-nodejs-test.wd-test",
     args = ["--experimental"],
     data = ["zlib-nodejs-test.js"],
+)
+
+wd_test(
+    src = "zlib-no-new-warning-nodejs-test.wd-test",
+    args = ["--experimental"],
+    data = ["zlib-no-new-warning-nodejs-test.js"],
 )
 
 wd_test(
@@ -786,6 +802,12 @@ wd_test(
 )
 
 wd_test(
+    src = "fs-position-test.wd-test",
+    args = ["--experimental"],
+    data = ["fs-position-test.js"],
+)
+
+wd_test(
     src = "fs-link-test.wd-test",
     args = ["--experimental"],
     data = ["fs-link-test.js"],
@@ -873,6 +895,12 @@ wd_test(
     src = "vm-test.wd-test",
     args = ["--experimental"],
     data = ["vm-test.js"],
+)
+
+wd_test(
+    src = "events-nodejs-test.wd-test",
+    args = ["--experimental"],
+    data = ["events-nodejs-test.js"],
 )
 
 wd_test(

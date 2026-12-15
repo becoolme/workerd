@@ -11,23 +11,32 @@
 //! workers, drain and the test and bench runners.
 
 pub mod actor;
+pub mod actor_alarms;
 pub mod alarm_elsewhere;
+pub mod alarm_scheduler;
+pub mod alarm_store;
 pub mod bench;
 pub mod bindings;
 pub mod bridge;
 pub mod channels;
 pub mod cluster;
 pub mod config;
+pub mod container;
 pub mod cron;
 pub mod entry;
 pub mod in_process;
 pub mod listen;
 pub mod loader;
 pub mod log;
+pub mod moved;
+pub mod multithread;
+pub mod otlp_export;
+pub mod process;
 pub mod pyodide;
 pub mod run;
 pub mod services;
 pub mod tasks;
+pub mod telemetry;
 pub mod worker;
 
 pub type Error = cxx::KjError;

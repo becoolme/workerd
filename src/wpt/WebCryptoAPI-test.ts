@@ -41,10 +41,7 @@ export default {
   'derive_bits_keys/ecdh_fixtures.js': {},
   'derive_bits_keys/ecdh_keys.https.any.js': {},
   'derive_bits_keys/ecdh_keys.js': supportFile,
-  'derive_bits_keys/hkdf.https.any.js': {
-    comment: 'Cannot cope with this many iterations, keeps timing out',
-    omittedTests: [/with 100000 iterations/],
-  },
+  'derive_bits_keys/hkdf.https.any.js': {},
   'derive_bits_keys/hkdf.js': {},
   'derive_bits_keys/hkdf_vectors.js': {},
   'derive_bits_keys/kdf.js': {},
@@ -146,26 +143,8 @@ export default {
   },
   'import_export/crashtests/importKey-unsettled-promise.https.any.js': {},
   'import_export/ec_importKey.https.any.js': {},
-  'import_export/ec_importKey_failures_ECDH.https.any.js': {
-    comment:
-      'EC JWK import does not check the "crv" field, so a missing or mismatched crv is accepted when the coordinates fit namedCurve',
-    expectedFailures: [
-      /^Missing JWK 'crv' parameter: importKey\(jwk\(private\), \{name: ECDH, namedCurve: P-521\}/,
-      "Invalid 'crv' field: importKey(jwk(private), {name: ECDH, namedCurve: P-256}, true, [deriveKey, deriveBits])",
-      "Invalid 'crv' field: importKey(jwk(private), {name: ECDH, namedCurve: P-384}, true, [deriveKey, deriveBits])",
-      "Invalid 'crv' field: importKey(jwk(private), {name: ECDH, namedCurve: P-521}, true, [deriveKey, deriveBits])",
-    ],
-  },
-  'import_export/ec_importKey_failures_ECDSA.https.any.js': {
-    comment:
-      'EC JWK import does not check the "crv" field, so a missing or mismatched crv is accepted when the coordinates fit namedCurve',
-    expectedFailures: [
-      /^Missing JWK 'crv' parameter: importKey\(jwk\(private\), \{name: ECDSA, namedCurve: P-521\}/,
-      "Invalid 'crv' field: importKey(jwk(private), {name: ECDSA, namedCurve: P-256}, true, [sign])",
-      "Invalid 'crv' field: importKey(jwk(private), {name: ECDSA, namedCurve: P-384}, true, [sign])",
-      "Invalid 'crv' field: importKey(jwk(private), {name: ECDSA, namedCurve: P-521}, true, [sign])",
-    ],
-  },
+  'import_export/ec_importKey_failures_ECDH.https.any.js': {},
+  'import_export/ec_importKey_failures_ECDSA.https.any.js': {},
   'import_export/ec_importKey_failures_fixtures.js': {},
   'import_export/importKey_failures.js': {},
   'import_export/okp_fixed_length.https.any.js': {},
@@ -197,24 +176,8 @@ export default {
     ],
   },
   'import_export/okp_importKey_X25519.https.any.js': {},
-  'import_export/okp_importKey_failures_Ed25519.https.any.js': {
-    comment:
-      'Private JWK import ignores "x", so a key pair whose "x" does not match "d" is accepted',
-    expectedFailures: [
-      /Invalid key pair: importKey\(jwk\(private\), .*, true, \[sign\]\)/,
-      /Invalid key pair: importKey\(jwk\(private\), .*, true, \[sign, sign\]\)/,
-    ],
-  },
-  'import_export/okp_importKey_failures_X25519.https.any.js': {
-    comment:
-      'Private JWK import ignores "x", so a key pair whose "x" does not match "d" is accepted',
-    expectedFailures: [
-      /Invalid key pair: importKey\(jwk\(private\), .*, true, \[deriveKey\]\)/,
-      /Invalid key pair: importKey\(jwk\(private\), .*, true, \[deriveBits, deriveKey\]\)/,
-      /Invalid key pair: importKey\(jwk\(private\), .*, true, \[deriveBits\]\)/,
-      /Invalid key pair: importKey\(jwk\(private\), .*, true, \[deriveKey, deriveBits, deriveKey, deriveBits\]\)/,
-    ],
-  },
+  'import_export/okp_importKey_failures_Ed25519.https.any.js': {},
+  'import_export/okp_importKey_failures_X25519.https.any.js': {},
   'import_export/okp_importKey_failures_fixtures.js': {},
   'import_export/okp_importKey_fixtures.js': {
     comment:
@@ -443,25 +406,8 @@ export default {
   'sign_verify/ecdsa.js': supportFile,
   'sign_verify/ecdsa_vectors.js': supportFile,
   'sign_verify/eddsa.js': supportFile,
-  'sign_verify/eddsa_curve25519.https.any.js': {
-    comment: 'To be investigated',
-    expectedFailures: [
-      'EdDSA Ed25519 verification failure due to shortened signature',
-      'EdDSA Ed25519 verification with transferred signature during call',
-    ],
-  },
-  'sign_verify/eddsa_small_order_points.https.any.js': {
-    comment: 'To be investigated',
-    expectedFailures: [
-      'Ed25519 Verification checks with small-order key of order - Test 0',
-      'Ed25519 Verification checks with small-order key of order - Test 1',
-      'Ed25519 Verification checks with small-order key of order - Test 2',
-      'Ed25519 Verification checks with small-order key of order - Test 7',
-      'Ed25519 Verification checks with small-order key of order - Test 11',
-      'Ed25519 Verification checks with small-order key of order - Test 12',
-      'Ed25519 Verification checks with small-order key of order - Test 13',
-    ],
-  },
+  'sign_verify/eddsa_curve25519.https.any.js': {},
+  'sign_verify/eddsa_small_order_points.https.any.js': {},
   'sign_verify/eddsa_small_order_points.js': supportFile,
   'sign_verify/eddsa_vectors.js': supportFile,
   'sign_verify/hmac.https.any.js': {},

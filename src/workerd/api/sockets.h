@@ -4,14 +4,17 @@
 
 #pragma once
 
+#include <workerd/api/basics.h>
 #include <workerd/api/js-readable-stream.h>
 #include <workerd/api/js-writable-stream.h>
+#include <workerd/api/service-stub.h>
 #include <workerd/io/features.h>
 #include <workerd/io/worker-interface.h>
 #include <workerd/jsg/jsg.h>
 #include <workerd/jsg/modules-new.h>
 #include <workerd/jsg/url.h>
 
+#include <kj/mutex.h>
 #include <kj/refcount.h>
 #include <kj/sticky-flag.h>
 
@@ -110,39 +113,22 @@ struct TlsOptions {
   JSG_STRUCT(expectedServerHostname);
 };
 
-// A non-standard extension: not part of the proposed sockets spec
-// (https://sockets-api.proposal.wintertc.org/), which only covers TCP.
-//
-// The value-mode chunk type carried by a UDP Socket's readable/writable streams. Deliberately
-// not a Uint8Array to avoid consumers treating a UDP stream as a byte stream.
-class Datagram: public jsg::Object {
- public:
-  Datagram(jsg::Lock& js, jsg::JsUint8Array data): data(js, data) {}
-
-  jsg::JsUint8Array getData(jsg::Lock& js) const {
-    return data.getHandle(js);
-  }
-
-  static jsg::Ref<Datagram> constructor(jsg::Lock& js, jsg::JsUint8Array data) {
-    return js.alloc<Datagram>(js, data);
-  }
-
-  JSG_RESOURCE_TYPE(Datagram) {
-    JSG_READONLY_PROTOTYPE_PROPERTY(data, getData);
-  }
-
-  void visitForGc(jsg::GcVisitor& visitor) {
-    visitor.visit(data);
-  }
-
- private:
-  jsg::JsRef<jsg::JsUint8Array> data;
+struct ProxyToOptions {
+  // Aborting the signal fails the relay and tears down both connections.
+  jsg::Optional<jsg::Ref<AbortSignal>> signal;
+  JSG_STRUCT(signal);
 };
 
-// The errno names of the first recognized read and write failures on a socket's connection.
-struct SocketStreamErrnos final: public kj::Refcounted {
-  kj::Maybe<kj::StringPtr> read;
-  kj::Maybe<kj::StringPtr> write;
+// The errno names of the first recognized read and write failures on a socket's connection. The
+// connection's stream records them in I/O code, without the isolate lock, and the Socket that
+// reads them may be destroyed on another thread that holds the lock, so the count is atomic and
+// the names are guarded by a mutex.
+struct SocketStreamErrnos final: public kj::AtomicRefcounted {
+  struct Names {
+    kj::Maybe<kj::StringPtr> read;
+    kj::Maybe<kj::StringPtr> write;
+  };
+  kj::MutexGuarded<Names> names;
 };
 
 // The answer to a CONNECT delivered to a connect() handler, when the peer asked for TLS from the
@@ -196,6 +182,38 @@ class ConnectAcceptance final {
   kj::StickyFlag accepted;
 
   void setFailed(kj::StringPtr reason);
+};
+
+// The relay that proxyTo() runs on the socket passed to a connect() handler. The handler's
+// connection stays open until the relay ends, not just until the handler finishes, so a handler can
+// hand its socket to proxyTo() and return without waiting for anything.
+//
+// ServiceWorkerGlobalScope::connect() creates one for each handler and waits on whenEnded() once
+// the handler has finished.
+class ConnectHandlerRelay final {
+ public:
+  // Whether the handler has finished, after which its connection closes and can't be relayed.
+  bool isHandlerFinished() const {
+    return handlerFinished;
+  }
+
+  // Records the relay that proxyTo() started on the handler's socket. Resolves once the relay has
+  // ended, whatever its outcome, which the socket's `closed` reports.
+  void start(kj::Promise<void> relay);
+
+  // Records that the handler has finished, however it finished: a handler that throws leaves its
+  // connection neutered too.
+  void markHandlerFinished() {
+    handlerFinished = true;
+  }
+
+  // Records that the handler has finished normally. Resolves once the relay ends, at once if the
+  // handler never started one. A relay that fails doesn't fail the handler's request.
+  kj::Promise<void> whenEnded();
+
+ private:
+  kj::Maybe<kj::Promise<void>> relay;
+  bool handlerFinished = false;
 };
 
 class Socket: public jsg::Object {
@@ -255,17 +273,17 @@ class Socket: public jsg::Object {
 
   kj::Maybe<kj::StringPtr> getReadErrno() {
     KJ_IF_SOME(e, streamErrnos) {
-      return e->read;
+      return e->names.lockShared()->read;
     }
     return kj::none;
   }
   kj::Maybe<kj::StringPtr> getWriteErrno() {
     KJ_IF_SOME(e, streamErrnos) {
-      return e->write;
+      return e->names.lockShared()->write;
     }
     return kj::none;
   }
-  void setStreamErrnos(kj::Rc<SocketStreamErrnos> errnos) {
+  void setStreamErrnos(kj::Arc<SocketStreamErrnos> errnos) {
     streamErrnos = kj::mv(errnos);
   }
 
@@ -314,13 +332,27 @@ class Socket: public jsg::Object {
   // closing.
   jsg::Promise<void> close(jsg::Lock& js);
 
-  // Relays this socket to the other one in both directions. Equivalent to:
-  //   Promise.all([a.readable.pipeTo(b.writable), b.readable.pipeTo(a.writable)])
-  // The result resolves once both directions have finished and rejects as soon as either fails.
-  // A connect() handler that relays its socket should await it: the handler's socket is closed
-  // when the handler returns.
-  jsg::Promise<void> proxyTo(
-      jsg::Lock& js, jsg::Ref<Socket> sock, jsg::Optional<PipeToOptions> options);
+  // Marks this socket as the one passed to a connect() handler, whose connection stays open for a
+  // relay that proxyTo() runs on it.
+  void setHandlerRelay(IoOwn<ConnectHandlerRelay> relay);
+
+  // Relays this socket to the other one in both directions, until both directions have ended.
+  // The relay is the runtime's from then on: proxyTo() returns nothing to wait for, and both
+  // sockets' readable and writable are locked to it. When it ends, both sockets close and their
+  // `closed` resolves, or rejects with the reason if the relay fails. A failure in either direction,
+  // or aborting `options.signal`, tears down both connections.
+  //
+  // Each direction ends on its own, whatever either socket's allowHalfOpen says: when one
+  // connection reaches EOF, the relay closes the other's write side and keeps relaying the
+  // opposite direction until it ends too.
+  //
+  // A connect() handler can relay its socket and return at once: its connection stays open until
+  // the relay ends. A relay that fails doesn't fail the handler's request: its outcome is reported
+  // only through `closed`. See ConnectHandlerRelay.
+  //
+  // A relay of any other sockets is kept going after the request has finished as a
+  // ctx.waitUntil() task would be, and is subject to the same limits.
+  void proxyTo(jsg::Lock& js, jsg::Ref<Socket> other, jsg::Optional<ProxyToOptions> options);
 
   // Flushes write buffers then performs a TLS handshake on the current Socket connection.
   // The current `Socket` instance is closed and its readable/writable instances are also closed.
@@ -448,10 +480,18 @@ class Socket: public jsg::Object {
   // Set on the socket passed to a connect() handler whose peer asked for TLS from the start: the
   // pending answer to the peer, which the handler gives with accept().
   kj::Maybe<IoOwn<ConnectAcceptance>> acceptance;
+  // Set on the socket passed to a connect() handler: where proxyTo() hands the handler the relay
+  // that its connection stays open for.
+  kj::Maybe<IoOwn<ConnectHandlerRelay>> handlerRelay;
+  // Set once proxyTo() has handed this socket to a relay, which settles `closed` when it ends.
+  bool isRelayed = false;
+  // Set once the connection has ended without close(): the peer disconnected, or the connection
+  // attempt failed.
+  bool isDisconnected = false;
   // Whether the port this socket connected to is 80/443. Used for nicer errors.
   bool isDefaultFetchPort;
   kj::Maybe<kj::StringPtr> connectErrno;
-  kj::Maybe<kj::Rc<SocketStreamErrnos>> streamErrnos;
+  kj::Maybe<kj::Arc<SocketStreamErrnos>> streamErrnos;
   // This fulfiller is used to resolve the `openedPromise` below.
   jsg::Promise<SocketInfo>::Resolver openedResolver;
   // Copy kept so that it can be used in `close`.
@@ -475,6 +515,9 @@ class Socket: public jsg::Object {
 
   kj::Promise<kj::Own<kj::AsyncIoStream>> processConnection();
   jsg::Promise<void> maybeCloseWriteSide(jsg::Lock& js);
+  // Cancels the disconnect watcher once `closed` has been settled. The connection stays open, so
+  // writes still queued on the writable reach the peer.
+  void cancelDisconnectWatcher();
   jsg::Promise<void> closeImplOld(jsg::Lock& js);
   jsg::Promise<void> closeImplNew(jsg::Lock& js);
 
@@ -484,6 +527,12 @@ class Socket: public jsg::Object {
   // Neutralizes the socket's streams when its connection is handed to another owner (startTls(),
   // takeConnectionStream()), releasing their hold on the connection.
   void detachStreams(jsg::Lock& js);
+
+  // Throws if proxyTo() can't hand this socket to a relay.
+  void requireRelayable(jsg::Lock& js);
+
+  // Closes the socket once its relay has ended, settling `closed` with `error` if it failed.
+  void endRelay(jsg::Lock& js, kj::Maybe<jsg::Value> error);
 
   void resolveFulfiller(jsg::Lock& js, kj::Maybe<kj::Exception> maybeErr) {
     KJ_IF_SOME(err, maybeErr) {
@@ -588,7 +637,7 @@ class UdpConnectCustomEvent final: public WorkerInterface::CustomEvent {
 };
 
 jsg::Ref<Socket> connectImpl(jsg::Lock& js,
-    kj::Maybe<jsg::Ref<Fetcher>> fetcher,
+    kj::Maybe<ServiceStub> fetcher,
     AnySocketAddress address,
     jsg::Optional<SocketOptions> options);
 
@@ -634,7 +683,7 @@ class SocketsModule final: public jsg::Object {
       jsg::Lock& js, AnySocketAddress address, jsg::Optional<SocketOptions> options);
 
   // Creates a Fetcher from a Socket that can perform HTTP requests over the socket connection
-  jsg::Promise<jsg::Ref<Fetcher>> internalNewHttpClient(jsg::Lock& js, jsg::Ref<Socket> socket);
+  jsg::Promise<ServiceStub> internalNewHttpClient(jsg::Lock& js, jsg::Ref<Socket> socket);
 
   // Returns the synthetic IP registered for a magic hostname, or undefined. Used by node:dns.
   jsg::Optional<kj::StringPtr> getCallerDnsOverride(jsg::Lock& js, kj::String hostname);
@@ -665,7 +714,7 @@ class SocketsModule final: public jsg::Object {
     JSG_METHOD(getWriteFailureCode);
     JSG_METHOD(getInboundListeners);
 
-    if (flags.getWorkerdExperimental()) {
+    if (flags.getInternalNewHttpClient() || flags.getWorkerdExperimental()) {
       JSG_METHOD(internalNewHttpClient);
     }
   }
@@ -696,7 +745,7 @@ kj::Own<jsg::modules::ModuleBundle> getInternalSocketModuleBundle(auto featureFl
 
 #define EW_SOCKETS_ISOLATE_TYPES                                                                   \
   api::Socket, api::SocketOptions, api::SocketAddress, api::TlsOptions, api::SocketsModule,        \
-      api::SocketInfo, api::SocketsModule::InboundListener, api::Datagram
+      api::SocketInfo, api::SocketsModule::InboundListener, api::ProxyToOptions
 
 // The list of sockets.h types that are added to worker.c++'s JSG_DECLARE_ISOLATE_TYPE
 }  // namespace workerd::api

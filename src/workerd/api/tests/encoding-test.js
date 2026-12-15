@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 import { deepStrictEqual, strictEqual, throws, ok } from 'node:assert';
+import { inspect } from 'node:util';
 
 // Test for the Encoding standard Web API implementation.
 // The implementation for these are in api/encoding.{h|c++}
@@ -186,6 +187,72 @@ export const textEncoderTest = {
       encoder.encode('foo 😺'),
       new Uint8Array([102, 111, 111, 32, 240, 159, 152, 186])
     );
+  },
+};
+
+export const textEncoderInterfaceTest = {
+  test() {
+    const encoder = new TextEncoder();
+    ok(encoder instanceof TextEncoder);
+
+    // `encoding` is an accessor on the prototype under jsg_property_on_prototype_template and
+    // an own property of each instance before it; either way it is in exactly one place.
+    strictEqual(
+      Object.hasOwn(encoder, 'encoding'),
+      !Object.hasOwn(TextEncoder.prototype, 'encoding')
+    );
+
+    // JSG's and the language's messages differ.
+    throws(() => TextEncoder(), TypeError);
+    throws(() => TextEncoder.prototype.encode.call({}, 'a'), TypeError);
+    throws(
+      () => TextEncoder.prototype.encodeInto.call({}, 'a', new Uint8Array(1)),
+      TypeError
+    );
+
+    // `optional USVString input = ""`: only undefined is missing; anything else is
+    // stringified, null included.
+    const decoder = new TextDecoder();
+    strictEqual(decoder.decode(encoder.encode(undefined)), '');
+    strictEqual(decoder.decode(encoder.encode(null)), 'null');
+    strictEqual(decoder.decode(encoder.encode(123)), '123');
+    strictEqual(
+      decoder.decode(encoder.encode({ toString: () => 'obj' })),
+      'obj'
+    );
+    throws(() => encoder.encode(Symbol()), TypeError);
+
+    throws(() => encoder.encodeInto('a', new Uint16Array(1)), TypeError);
+    throws(() => encoder.encodeInto('a'), TypeError);
+    throws(() => encoder.encodeInto(), {
+      name: 'TypeError',
+      message:
+        "Failed to execute 'encodeInto' on 'TextEncoder': parameter 1 is not of type 'String'.",
+    });
+    // The arguments are converted in order, so the source is converted to a string, which can
+    // run JavaScript or throw, before the destination is checked.
+    let sourceConverted = false;
+    const source = {
+      toString() {
+        sourceConverted = true;
+        return 'a';
+      },
+    };
+    throws(() => encoder.encodeInto(source, new Uint16Array(1)), TypeError);
+    ok(sourceConverted);
+    throws(() => encoder.encodeInto(Symbol(), new Uint16Array(1)), {
+      name: 'TypeError',
+      message: 'Cannot convert a Symbol value to a string',
+    });
+    deepStrictEqual(encoder.encodeInto(null, new Uint8Array(8)), {
+      read: 4,
+      written: 4,
+    });
+    // Only a missing source is an error; `undefined` converts to "undefined".
+    deepStrictEqual(encoder.encodeInto(undefined, new Uint8Array(16)), {
+      read: 9,
+      written: 9,
+    });
   },
 };
 
@@ -1257,5 +1324,258 @@ export const decodeBufferKinds = {
       strictEqual(dec.decode(u8), '', `${label}: detached view`);
       strictEqual(dec.decode(u8.buffer), '', `${label}: detached buffer`);
     }
+  },
+};
+
+export const utf8StreamBomAfterAscii = {
+  test() {
+    const bomB = new Uint8Array([0xef, 0xbb, 0xbf, 0x62]);
+    for (const fatal of [false, true]) {
+      const dec = new TextDecoder('utf-8', { fatal });
+
+      // An initial pure-ASCII streaming chunk starts the stream, so a BOM
+      // arriving in a later chunk must be preserved as U+FEFF.
+      let out = dec.decode(Uint8Array.of(0x61), { stream: true });
+      out += dec.decode(bomB);
+      strictEqual(out, 'a\uFEFFb', `fatal=${fatal}: BOM after ASCII chunk`);
+
+      // After flush, the next stream still strips a leading BOM.
+      strictEqual(
+        dec.decode(bomB),
+        'b',
+        `fatal=${fatal}: leading BOM stripped after flush`
+      );
+
+      // A split BOM arriving after an ASCII chunk must also be preserved.
+      out = dec.decode(Uint8Array.of(0x61), { stream: true });
+      out += dec.decode(new Uint8Array([0xef, 0xbb]), { stream: true });
+      out += dec.decode(new Uint8Array([0xbf, 0x62]));
+      strictEqual(out, 'a\uFEFFb', `fatal=${fatal}: split BOM after ASCII`);
+
+      // Non-streaming ASCII decode resets the decoder, so a subsequent decode
+      // strips its leading BOM.
+      strictEqual(dec.decode(Uint8Array.of(0x61)), 'a');
+      strictEqual(
+        dec.decode(bomB),
+        'b',
+        `fatal=${fatal}: leading BOM stripped after non-streaming ASCII`
+      );
+
+      // An empty streaming chunk does not mark the stream as started.
+      out = dec.decode(new Uint8Array(0), { stream: true });
+      out += dec.decode(bomB);
+      strictEqual(
+        out,
+        'b',
+        `fatal=${fatal}: leading BOM stripped after empty stream chunk`
+      );
+    }
+
+    // An initial fatal streaming error on the slow path leaves BOM detection
+    // pending, while an error after a completed chunk (including BOM-only)
+    // preserves a subsequent BOM.
+    {
+      const utf8 = new TextDecoder('utf-8', { fatal: true });
+      throws(
+        () => utf8.decode(new Uint8Array([0xff]), { stream: true }),
+        TypeError
+      );
+      strictEqual(utf8.decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x41])), 'A');
+
+      strictEqual(
+        utf8.decode(new Uint8Array([0xef, 0xbb, 0xbf]), { stream: true }),
+        ''
+      );
+      throws(
+        () => utf8.decode(new Uint8Array([0xff]), { stream: true }),
+        TypeError
+      );
+      strictEqual(
+        utf8.decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x41])),
+        '\uFEFFA'
+      );
+
+      const u16be = new TextDecoder('utf-16be', { fatal: true });
+      throws(
+        () => u16be.decode(new Uint8Array([0xdc, 0x00]), { stream: true }),
+        TypeError
+      );
+      strictEqual(u16be.decode(new Uint8Array([0xfe, 0xff, 0x00, 0x41])), 'A');
+
+      strictEqual(
+        u16be.decode(new Uint8Array([0xfe, 0xff]), { stream: true }),
+        ''
+      );
+      throws(
+        () => u16be.decode(new Uint8Array([0xdc, 0x00]), { stream: true }),
+        TypeError
+      );
+      strictEqual(
+        u16be.decode(new Uint8Array([0xfe, 0xff, 0x00, 0x41])),
+        '\uFEFFA'
+      );
+
+      // BOM followed by a partial character in the same successful chunk still
+      // marks the BOM as consumed even if the next chunk fails fatally.
+      strictEqual(
+        utf8.decode(new Uint8Array([0xef, 0xbb, 0xbf, 0xc3]), { stream: true }),
+        ''
+      );
+      throws(
+        () => utf8.decode(new Uint8Array([0x41]), { stream: true }),
+        TypeError
+      );
+      strictEqual(
+        utf8.decode(new Uint8Array([0xef, 0xbb, 0xbf, 0x42])),
+        '\uFEFFB'
+      );
+
+      strictEqual(
+        u16be.decode(new Uint8Array([0xfe, 0xff, 0xdc]), { stream: true }),
+        ''
+      );
+      throws(
+        () => u16be.decode(new Uint8Array([0x00]), { stream: true }),
+        TypeError
+      );
+      strictEqual(
+        u16be.decode(new Uint8Array([0xfe, 0xff, 0x00, 0x42])),
+        '\uFEFFB'
+      );
+
+      const u16le = new TextDecoder('utf-16le', { fatal: true });
+      strictEqual(
+        u16le.decode(new Uint8Array([0xff, 0xfe, 0x00]), { stream: true }),
+        ''
+      );
+      throws(
+        () => u16le.decode(new Uint8Array([0xdc]), { stream: true }),
+        TypeError
+      );
+      strictEqual(
+        u16le.decode(new Uint8Array([0xff, 0xfe, 0x42, 0x00])),
+        '\uFEFFB'
+      );
+    }
+  },
+};
+
+export const textDecoderInterfaceTest = {
+  test() {
+    const decoder = new TextDecoder();
+    ok(decoder instanceof TextDecoder);
+
+    for (const prop of ['encoding', 'fatal', 'ignoreBOM']) {
+      strictEqual(
+        Object.hasOwn(decoder, prop),
+        !Object.hasOwn(TextDecoder.prototype, prop)
+      );
+    }
+
+    throws(() => TextDecoder(), TypeError);
+    throws(
+      () => TextDecoder.prototype.decode.call({}, new Uint8Array(0)),
+      TypeError
+    );
+
+    // Constructor argument conversion order: label ToString runs before options
+    // check, and options conversion runs before label validation.
+    let labelConverted = false;
+    throws(
+      () =>
+        new TextDecoder(
+          {
+            toString() {
+              labelConverted = true;
+              return 'utf-8';
+            },
+          },
+          123
+        ),
+      {
+        name: 'TypeError',
+        message:
+          "Failed to construct 'TextDecoder': constructor parameter 2 is not of type 'ConstructorOptions'.",
+      }
+    );
+    ok(labelConverted);
+
+    let optionsRead = false;
+    throws(
+      () =>
+        new TextDecoder('invalid-encoding', {
+          get fatal() {
+            optionsRead = true;
+            return false;
+          },
+        }),
+      {
+        name: 'RangeError',
+        message: '"invalid-encoding" is not a valid encoding.',
+      }
+    );
+    ok(optionsRead);
+
+    throws(() => new TextDecoder('utf-8', null), {
+      name: 'TypeError',
+      message:
+        'Cannot initialize ConstructorOptions with required members from an undefined or null value.',
+    });
+    throws(() => new TextDecoder(Symbol()), TypeError);
+
+    // ASCII label stored in a two-byte V8 string (slice >= 13 chars from a
+    // non-Latin-1 parent) must still resolve.
+    strictEqual(
+      new TextDecoder('あx-user-defined'.slice(1)).encoding,
+      'x-user-defined'
+    );
+
+    // decode() argument order: parameter 1 type is checked before options are
+    // read, while parameter 1 bytes are read after options are converted.
+    let decodeOptsRead = false;
+    throws(
+      () =>
+        decoder.decode(123, {
+          get stream() {
+            decodeOptsRead = true;
+            return false;
+          },
+        }),
+      {
+        name: 'TypeError',
+        message:
+          "Failed to execute 'decode' on 'TextDecoder': parameter 1 is not of type 'BufferSource or ArrayBuffer or ArrayBufferView'.",
+      }
+    );
+    strictEqual(decodeOptsRead, false);
+
+    const detachedDuringOpts = new Uint8Array([0x68, 0x69]);
+    strictEqual(
+      decoder.decode(detachedDuringOpts, {
+        get stream() {
+          detachedDuringOpts.buffer.transfer();
+          return false;
+        },
+      }),
+      ''
+    );
+
+    throws(() => decoder.decode(new Uint8Array(0), null), {
+      name: 'TypeError',
+      message:
+        'Cannot initialize DecodeOptions with required members from an undefined or null value.',
+    });
+    throws(() => decoder.decode(new Uint8Array(0), 'bad'), {
+      name: 'TypeError',
+      message:
+        "Failed to execute 'decode' on 'TextDecoder': parameter 2 is not of type 'DecodeOptions'.",
+    });
+
+    throws(() => structuredClone(decoder), { name: 'DataCloneError' });
+    const inspected = inspect(decoder);
+    ok(inspected.startsWith('TextDecoder {'));
+    ok(inspected.includes("encoding: 'utf-8'"));
+    ok(inspected.includes('fatal: false'));
+    ok(inspected.includes('ignoreBOM: false'));
   },
 };

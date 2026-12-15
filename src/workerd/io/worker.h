@@ -57,7 +57,6 @@ struct CryptoAlgorithm;
 struct QueueExportedHandler;
 class WebSocket;
 class WebSocketRequestResponsePair;
-class CacheContext;
 class ExecutionContext;
 namespace pyodide {
 struct ArtifactBundler_State;
@@ -77,6 +76,7 @@ class AsyncTraceIsolate;
 class AsyncTraceListener;
 class AsyncTracePromiseHook;
 class IoContext_IncomingRequest;
+struct IncomingRequestAccess;
 class InputGate;
 class OutputGate;
 
@@ -774,12 +774,14 @@ class Worker::Api {
   }
 
   // Creates the `ctx` passed to a stateless entrypoint's handlers, or to its class constructor.
-  // `versionInfo` is the version of the Worker handling the request, if known. The default
+  // `versionInfo` is the version of the Worker handling the request, if known. `access` is the
+  // Access information of the request the `ctx` belongs to, if it has any. The default
   // implementation creates a C++ api::ExecutionContext.
   virtual api::exportedhandler::ExecutionContext newExecutionContext(jsg::Lock& js,
       jsg::JsValue exports,
       jsg::JsValue props,
-      kj::Maybe<VersionInfo> versionInfo) const;
+      kj::Maybe<VersionInfo> versionInfo,
+      kj::Maybe<IncomingRequestAccess> access) const;
 
   // Whether `value` is a Rust ExecutionContext, which a handler may be passed as its `ctx`; see
   // newExecutionContext(). An implementation that creates them overrides this. The default
@@ -788,12 +790,8 @@ class Worker::Api {
     return false;
   }
 
-  // Hook for the embedding application to provide a CacheContext for the ctx.cache property.
-  // The default implementation returns kj::none (undefined).
-  virtual jsg::Optional<jsg::Ref<api::CacheContext>> getCtxCacheProperty(jsg::Lock& js) const;
-
-  // A typed Rust JSG implementation of the same property. The legacy hook is used when this
-  // returns none; both return none in standalone workerd.
+  // Hook for the embedding application to provide its Rust implementation of the ctx.cache
+  // property. The default implementation returns none (undefined), as in standalone workerd.
   virtual jsg::Optional<api::RustCacheContext> getCtxCacheRustProperty(jsg::Lock& js) const;
   // Whether `value` is the wrapper of the resource getCtxCacheRustProperty() returns, or none if
   // the check left an exception pending.
@@ -900,6 +898,9 @@ class Worker::Lock {
   //
   // `versionInfo` is used to populate `ctx.version` when enabled.
   // `props` is the value to place in `ctx.props`.
+  // `access` populates `ctx.access` of a newly created `ctx`: the Access information of the
+  // request whose event is being delivered, from IoContext::IncomingRequest::getAccess(). It is
+  // passed explicitly, rather than taken from the IoContext; see IncomingRequestAccess.
   //
   // If running in an actor, the name and props are ignored and the entrypoint originally used to
   // construct the actor is returned.
@@ -913,6 +914,7 @@ class Worker::Lock {
       kj::Maybe<VersionInfo> versionInfo,
       Frankenvalue props,
       kj::Maybe<Worker::Actor&> actor,
+      kj::Maybe<IncomingRequestAccess> access,
       bool isDynamicDispatch = false);
 
   // Get the C++ object representing the global scope.
@@ -1022,10 +1024,10 @@ class Worker::Actor final: public kj::Refcounted {
 
     virtual kj::Own<Loopback> addRef() = 0;
 
-    // Runs `actor`'s onHibernate handler by calling Worker::Actor::runOnHibernate() with the
-    // embedder's per-request objects. It lives here because, like hibernatable WebSocket events,
-    // the hook runs without an inbound request. `actor` is explicit because a Loopback can outlive
-    // its actor.
+    // Runs `actor`'s onHibernate handler by delivering an OnHibernateCustomEvent to it. The caller
+    // then calls flushAfterOnHibernate(). It lives here because, like hibernatable WebSocket
+    // events, the hook runs without an inbound request. `actor` is explicit because a Loopback can
+    // outlive its actor.
     //
     // Returns kj::none if the actor has no handler, or if the embedder doesn't deliver the hook
     // through the Loopback.
@@ -1169,34 +1171,30 @@ class Worker::Actor final: public kj::Refcounted {
   // support publicly).
   void ensureConstructed(IoContext&);
 
-  // Whether the actor's class instance has an onHibernate handler. Always false without the
-  // experimental compatibility flag. Reads state that requests modify, so only call it while the
-  // actor is idle.
+  // Whether the actor's class instance has an onHibernate handler that can still run. Always false
+  // without the experimental compatibility flag, and once the actor has lost its IoContext, e.g. to
+  // an abort. Reads state that requests modify, so only call it while the actor is idle.
   bool hasOnHibernateHandler();
 
-  // Runs the actor's onHibernate handler, then waits for the storage writes it made to be flushed.
-  // Call it before a planned shutdown(), and only if hasOnHibernateHandler() returns
-  // true; skipping the call keeps the shutdown timing of actors without a handler unchanged.
+  // Runs the actor's onHibernate handler in `incomingRequest`, and returns its outcome.
+  // OnHibernateCustomEvent calls this: deliver the hook before a planned shutdown(), and only if
+  // hasOnHibernateHandler() returns true just before the WorkerInterface that delivers it is built.
+  // Without an IoContext, WorkerEntrypoint would build the actor a new one. Skipping the hook keeps
+  // the shutdown timing of actors without a handler unchanged.
   //
-  // The handler runs on a lightweight IncomingRequest built from the given objects. This doesn't
-  // call addRef(), whose request tracking would cancel the shutdown that called it. When the
-  // handler finishes, or this call is canceled while it runs, any work it left behind is
-  // canceled, so no more JavaScript runs in the actor.
+  // The WorkerInterface must hold the actor through kj::addRef() rather than addRef(), whose
+  // request tracking would cancel the shutdown that runs the hook. When the handler finishes, or
+  // the event is canceled while it runs, any work it left behind is canceled, so no more JavaScript
+  // runs in the actor. abort() cancels the event, through the WorkerEntrypoint.
   //
-  // abort() cancels this call. The outcome is reported to `observer` and to the ActorObserver,
-  // unless this call is canceled before the handler finishes. Failures of the handler itself don't
-  // reject the promise. It rejects if and only if the actor is broken afterwards: it was already
-  // shut down, its IoContext was aborted, its output gate is broken, or the final flush failed.
-  //
-  // `triggerContext` is the user trace that the handler runs in. Without one, the handler starts a
-  // trace of its own. `selfTokenFactory` lets the handler call ctx.restore(), as for the actor's
-  // requests.
-  kj::Promise<void> runOnHibernate(HibernationReason reason,
-      kj::Rc<IoChannelFactory> ioChannelFactory,
-      kj::Own<RequestObserver> observer,
-      kj::Maybe<kj::Rc<BaseTracer>> workerTracer,
-      kj::Maybe<tracing::InvocationSpanContext> triggerContext,
-      kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory);
+  // Once the event completes, call flushAfterOnHibernate().
+  kj::Promise<EventOutcome> runOnHibernate(
+      kj::Own<IoContext_IncomingRequest> incomingRequest, HibernationReason reason);
+
+  // Waits for the storage writes that the onHibernate handler made to be flushed, then best-effort
+  // drains any queued outgoing WebSocket frames (bounded by a short timeout). Rejects if the actor
+  // is broken: its IoContext was aborted, its output gate is broken, or the storage flush failed.
+  kj::Promise<void> flushAfterOnHibernate();
 
   // Forces cancellation of all "background work" this actor is executing, i.e. work that is not
   // happening on behalf of an active request. Note that this is not a part of the dtor because
@@ -1346,13 +1344,6 @@ class Worker::Actor final: public kj::Refcounted {
   friend class Worker;
 
   kj::Promise<void> ensureConstructedImpl(IoContext&, ActorClassInfo& info);
-
-  kj::Promise<void> runOnHibernateImpl(HibernationReason reason,
-      kj::Rc<IoChannelFactory> ioChannelFactory,
-      kj::Own<RequestObserver> observer,
-      kj::Maybe<kj::Rc<BaseTracer>> workerTracer,
-      kj::Maybe<tracing::InvocationSpanContext> triggerContext,
-      kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory);
 };
 
 WD_STRONG_BOOL(PopulateVersionInfoMetadata);

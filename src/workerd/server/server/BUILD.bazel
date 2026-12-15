@@ -7,17 +7,22 @@ wd_rust_crate(
     name = "workerd-server",
     cxx_bridge_deps = [
         "//src/rust/cxx/kj-rs-tokio:kj-rs-tokio-lib",
+        "//src/rust/sqlite-rs:ffi.rs@cxx",
         "//src/workerd/io/frankenvalue:ffi.rs@cxx",
+        "//src/workerd/io/io-channels:ffi.rs@cxx",
+        "//src/workerd/io/io-context:ffi",
         "//src/workerd/server/factory:bootstrap-hdrs",
+        "//src/workerd/server/factory:loop-io",
+        "//src/workerd/server/factory:per-process-hdrs",
         "//src/workerd/server/factory:worker-factory-hdrs",
         "//src/workerd/util:thread-scopes",
     ],
     cxx_bridge_hdrs = [],
     cxx_bridge_src = "bridge.rs",
-    # The factory's C++, and the REPL's that runs loaded configs, include the bridge header.
+    # The factory's C++ includes the bridge header.
     cxx_bridge_visibility = [
+        "//src/workerd/server:__pkg__",
         "//src/workerd/server/factory:__pkg__",
-        "//src/workerd/server/repl:__pkg__",
     ],
     link_deps = [
         # The command line's bootstrap, called from entry.rs.
@@ -26,6 +31,9 @@ wd_rust_crate(
     ],
     proc_macro_deps = [
         "@crates_vendor//async-trait",
+    ],
+    test_compile_data = [
+        "testdata/c++-alarm-scheduler.sqlite",
     ],
     # The tests link C++ that reaches kj::setupAsyncIo(), the binary's tokio-backed one.
     test_deps = [
@@ -38,11 +46,16 @@ wd_rust_crate(
         "//src/rust/cxx/kj-rs-io",
         "//src/rust/cxx/kj-rs-tokio",
         "//src/rust/kj",
+        "//src/rust/otlp",
+        "//src/rust/sqlite-rs",
+        "//src/rust/tracing",
         "//src/rust/worker",
         "//src/workerd/api/bench-core",
         "//src/workerd/io:bench_capnp_rust",
         "//src/workerd/io:outcome_capnp_rust",
         "//src/workerd/io/frankenvalue",
+        "//src/workerd/io/io-channels",
+        "//src/workerd/io/io-context",
         "//src/workerd/server:compiled-bindings_capnp_rust",
         "//src/workerd/server:workerd_capnp_rust",
         "//src/workerd/server/cluster",
@@ -68,7 +81,6 @@ wd_rust_crate(
         "@crates_vendor//serde_json",
         "@crates_vendor//socket2",
         "@crates_vendor//tokio",
-        "@crates_vendor//tracing",
         "@crates_vendor//url",
     ] + select({
         "@platforms//os:windows": ["@crates_vendor//windows-sys"],

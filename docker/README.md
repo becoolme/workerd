@@ -42,14 +42,20 @@ Replace <code><var>VERSION</var></code> with the image's version tag.
 ## Serve a Wrangler project
 
 By default, the image runs the following command, which serves the Wrangler
-project in `/app` on port 8080:
+project in `/app` on port 8787:
 
 ```sh
-workerd serve /app --socket-addr=http=*:8080
+workerd serve /app --socket-addr=http=*:8787
 ```
 
 The command reads the project's `wrangler.json` file, or its `wrangler.jsonc`
 file if the project has no `wrangler.json` file.
+
+If the project has a build output in `.cloudflare/output/v1/`, which `cf build`
+and the Cloudflare Vite plugin write, the command serves its `workers/default/`
+Worker instead. A build output is already bundled, so it doesn't need esbuild or
+the `no_bundle` setting. Run `cf build` before you build the image, and copy
+`.cloudflare/output/` with the project.
 
 To build an image for an app, copy the project to `/app` in a Dockerfile:
 
@@ -60,8 +66,8 @@ COPY . /app/
 
 Replace <code><var>VERSION</var></code> with a version tag of the image.
 
-The project must set `"no_bundle": true`, because the image doesn't include
-esbuild. Without that setting, workerd runs esbuild for every project, even a
+A Wrangler project must set `"no_bundle": true`, because the image doesn't
+include esbuild. Without that setting, workerd runs esbuild for every project, even a
 project whose `main` module is already bundled. Build `main` beforehand as a
 `.js` or `.mjs` ES module. The `serve` command adds the modules in the directory
 of `main` and its subdirectories to the project, so `main` can import them.
@@ -71,7 +77,7 @@ arguments to add flags. For example, the following command runs an app image
 named `my-app` with experimental features enabled:
 
 ```sh
-docker run -p 8080:8080 my-app --experimental
+docker run -p 8787:8787 my-app --experimental
 ```
 
 In Kubernetes, `args:` adds flags in the same way. To keep the image's command,
@@ -83,7 +89,7 @@ A project without state doesn't need a writable path. For example, the following
 command runs the app with a read-only root file system and no capabilities:
 
 ```sh
-docker run --read-only --cap-drop ALL --security-opt no-new-privileges -p 8080:8080 my-app
+docker run --read-only --cap-drop ALL --security-opt no-new-privileges -p 8787:8787 my-app
 ```
 
 In Kubernetes, set `readOnlyRootFilesystem: true`, `runAsNonRoot: true`, and
@@ -91,14 +97,14 @@ In Kubernetes, set `readOnlyRootFilesystem: true`, `runAsNonRoot: true`, and
 
 ### Keep state on a volume
 
-A project with state keeps that state in `.wrangler/state/workerd` next to its
-config file, unless `--data-dir` names a different directory. Durable Objects,
-`kv_namespaces`, `triggers.crons`, `queues`, `workflows`, and `d1_databases` all
-keep state. To keep the state on a volume, mount the volume at `/data` and add
-`--data-dir=/data`:
+A project with state keeps that state in its `.cloudflare/state/workerd/v1`,
+unless `--data-dir` names a different directory. Durable Objects,
+`kv_namespaces`, `triggers.crons`, `queues`, `workflows`, and `d1_databases`
+all keep state. To keep the state on a volume, mount the volume at `/data` and
+add `--data-dir=/data`:
 
 ```sh
-docker run --read-only -v my-app-data:/data -p 8080:8080 my-app --data-dir=/data
+docker run --read-only -v my-app-data:/data -p 8787:8787 my-app --data-dir=/data
 ```
 
 A new named volume, such as `my-app-data`, starts as a copy of the image's

@@ -23,8 +23,9 @@ beforeEach(async () => {
     workerdBinary: env.WORKERD_BINARY,
     workerdConfig: env.WORKERD_CONFIG,
 
-    // Hard-coded to match a socket name expected in the `workerdConfig` file.
-    listenPortNames: ['http'],
+    // Socket names expected in the `workerdConfig` file: `WORKERD_LISTEN_PORTS`, comma-separated,
+    // or `http` alone.
+    listenPortNames: env.WORKERD_LISTEN_PORTS?.split(',') ?? ['http'],
 
     // The config's Worker Loader binding needs the "experimental" compat flag.
     extraArgs: ['--experimental'],
@@ -39,10 +40,19 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  // A test that called stopWorkerd() has stopped it already.
+  if (workerd === null) return;
   const [code, signal] = await workerd.stop();
   assert(code === 0 || signal === 'SIGTERM');
   workerd = null;
 });
+
+// Stops workerd with SIGTERM within the test, and returns its exit [code, signal].
+export async function stopWorkerd() {
+  const result = await workerd.stop();
+  workerd = null;
+  return result;
+}
 
 // `target` defaults to a service name expected in the `workerdConfig` file.
 export async function connectInspector(port, target = '/main') {

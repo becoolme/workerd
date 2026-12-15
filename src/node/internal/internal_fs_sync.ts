@@ -40,6 +40,7 @@ import {
   type WriteSyncOptions,
   type ValidEncoding,
   validatePosition,
+  toFsPosition,
   validateAccessArgs,
   validateChownArgs,
   validateChmodArgs,
@@ -370,8 +371,17 @@ export function fsyncSync(fd: number): void {
   }
 }
 
-export function ftruncateSync(fd: number, len: number = 0): void {
+// Like Node.js, an undefined or negative integer length truncates to 0.
+export function getValidatedTruncateLen(len: unknown = 0): number {
+  if (typeof len === 'number' && Number.isInteger(len) && len < 0) {
+    return 0;
+  }
   validateUint32(len, 'len');
+  return len;
+}
+
+export function ftruncateSync(fd: number, len: number = 0): void {
+  len = getValidatedTruncateLen(len);
   cffs.truncate(getValidatedFd(fd), len);
 }
 
@@ -463,7 +473,7 @@ export function lstatSync(
 
 export function mkdirSync(
   path: FilePath,
-  options: number | MakeDirectoryOptions = {}
+  options: number | string | MakeDirectoryOptions = {}
 ): string | undefined {
   const { path: normalizedPath, recursive } = validateMkDirArgs(path, options);
 
@@ -498,6 +508,33 @@ export function mkdtempSync(
     throw new ERR_EINVAL({ syscall: 'mkdtemp' });
   }
   return ret;
+}
+
+type MkdtempDisposableSyncResult = {
+  path: string;
+  remove: () => void;
+  [Symbol.dispose](): void;
+};
+
+export function mkdtempDisposableSync(
+  prefix: FilePath,
+  options: ValidEncoding | MkdirTempSyncOptions = {}
+): MkdtempDisposableSyncResult {
+  // mkdtempSync returns an absolute path, so a later process.chdir()
+  // doesn't change which directory remove() deletes.
+  const path = mkdtempSync(prefix, options);
+  const remove = (): void => {
+    // Like Node.js, a directory that is already gone, or whose parent is
+    // gone, isn't an error. This could be rmSync()'s force option, but the
+    // file system doesn't implement force yet and throws for a missing parent.
+    if (lstatSync(path, { throwIfNoEntry: false }) === undefined) return;
+    rmSync(path, { recursive: true });
+  };
+  return {
+    path,
+    remove,
+    [Symbol.dispose]: remove,
+  };
 }
 
 export function opendirSync(path: FilePath, options: OpenDirOptions = {}): Dir {
@@ -686,7 +723,7 @@ export function readvSync(
   if (buffers.length === 0) {
     return 0;
   }
-  return cffs.read(fd, buffers, { position });
+  return cffs.read(fd, buffers, { position: toFsPosition(position) });
 }
 
 export function realpathSync(
@@ -805,7 +842,7 @@ export function symlinkSync(
 }
 
 export function truncateSync(path: FilePath, len: number = 0): void {
-  validateUint32(len, 'len');
+  len = getValidatedTruncateLen(len);
   cffs.truncate(normalizePath(path), len);
 }
 
@@ -871,7 +908,7 @@ export function writevSync(
   }
 
   if (isStdioFd(fd)) return writeStdio(fd, buffers);
-  return cffs.write(fd, buffers, { position });
+  return cffs.write(fd, buffers, { position: toFsPosition(position) });
 }
 
 export function globSync(
@@ -1014,6 +1051,7 @@ export function openAsBlob(
 // [x][x][2][x][x] fs.unlinkSync(path)
 // [x][x][2][x][x] fs.mkdirSync(path[, options])
 // [x][x][2][x][x] fs.mkdtempSync(prefix[, options])
+// [x][x][2][x][x] fs.mkdtempDisposableSync(prefix[, options])
 // [x][x][2][x][x] fs.rmdirSync(path[, options])
 // [x][x][2][x][x] fs.rmSync(path[, options])
 // [x][x][2][x][x] fs.ftruncateSync(fd[, len])
