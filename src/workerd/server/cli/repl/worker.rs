@@ -120,6 +120,8 @@ impl ReplWorker {
             inbound_listeners: Vec::new(),
             globals: globals.clone(),
             access_blob_header: None.into(),
+            // OF fork: the REPL's worker is unlimited.
+            limits: server_ffi::WorkerLimits::default(),
         };
         let mut table = ChannelTable::default();
         let worker = server_ffi::factory_new_worker(
@@ -146,6 +148,7 @@ impl ReplWorker {
             has_debug_port: false,
             server: Weak::new(),
             abort_isolate: None,
+            worker_limits: server_ffi::WorkerLimits::default(),
         });
         for warning in &info.warnings {
             eprintln!("warning: {warning}");
