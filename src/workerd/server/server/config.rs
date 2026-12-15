@@ -1881,7 +1881,7 @@ impl Server {
         // The per-entrypoint cache services, in the same order the globals
         // numbered them (right after the loopback entrypoints).
         for designator in &pending.loopback.entrypoint_caches {
-            subrequest.push(lookup(designator));
+            table.add_subrequest(SubrequestChannel::new(lookup(designator)));
         }
         // The access binding's entrypoint is a template: its props are each request's identity.
         let access_binding_channel = if let Some(designator) = &pending.access_binding
