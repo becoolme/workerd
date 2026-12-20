@@ -188,6 +188,15 @@ jobs:
           echo "workerd did not answer within 10s"
           exit 1
 
+      - name: Standby test
+        if: matrix.name != 'darwin-x64'
+        timeout-minutes: 5
+        env:
+          WORKERD_CONFIG: src/workerd/server/tests/do-standby/config.capnp
+        run: |
+          WORKERD_BINARY="$GITHUB_WORKSPACE/bazel-bin/src/workerd/server/workerd" \
+            node --test src/workerd/server/tests/do-standby/do-standby-test.mjs
+
       # Trim the same way upstream does: entries over 100 MB make the cache snowball and
       # GitHub caps the repository cache at ~10 GB.
       - name: Trim Bazel cache

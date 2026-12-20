@@ -111,6 +111,29 @@ fn serve_options() {
 }
 
 #[test]
+fn standby_needs_the_control_channel() {
+    let Command::Serve { serve, .. } =
+        parse(&["serve", "config.capnp", "--control-fd=3", "--do-standby"]).command
+    else {
+        panic!("expected serve")
+    };
+    assert!(serve.do_standby);
+    for refused in [
+        &["--do-standby"][..],
+        &["--do-standby", "--control-fd=3", "--watch"],
+        &["--do-standby", "--control-fd=3", "--multithreaded"],
+        &[
+            "--do-standby",
+            "--control-fd=3",
+            "--cluster-addr=0.0.0.0:7000",
+        ],
+    ] {
+        let args = ["workerd", "serve", "config.capnp"].iter().chain(refused);
+        assert!(Main::try_parse_from(args).is_err(), "{refused:?}");
+    }
+}
+
+#[test]
 fn serve_const_name_and_verbose_after_subcommand() {
     let main = parse(&["serve", "config.capnp", "myConfig", "--verbose"]);
     assert!(main.global.verbose);

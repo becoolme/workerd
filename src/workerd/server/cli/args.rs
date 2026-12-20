@@ -213,6 +213,13 @@ pub struct ServeArgs {
     #[arg(long, value_name = "fd", value_parser = parse_control_fd)]
     pub control_fd: Option<u32>,
 
+    #[arg(
+        long,
+        requires = "control_fd",
+        conflicts_with_all = ["watch", "multithreaded", "cluster_address"]
+    )]
+    pub do_standby: bool,
+
     #[arg(long = "cluster-addr", value_name = "addr")]
     pub cluster_address: Option<String>,
 

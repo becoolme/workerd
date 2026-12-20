@@ -1,0 +1,52 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+//     https://opensource.org/licenses/Apache-2.0
+
+use futures::FutureExt;
+
+use super::MAX_LINE;
+use super::Standby;
+use super::read_activate;
+
+#[test]
+fn only_the_activate_line_activates() {
+    assert_eq!(read_activate(&b"{\"event\":\"activate\"}\n"[..]), Ok(()));
+    let long = [b' '; MAX_LINE + 2];
+    for refused in [
+        &b""[..],
+        // Cut short: the supervisor died while it wrote.
+        b"{\"event\":\"activate\"}",
+        b"\n",
+        b"activate\n",
+        b"{\"event\":\"activated\"}\n",
+        b"{\"event\":\"listen\"}\n{\"event\":\"activate\"}\n",
+        &long,
+    ] {
+        assert!(read_activate(refused).is_err(), "{refused:?}");
+    }
+}
+
+#[test]
+fn requests_wait_for_the_activation() {
+    let standby = Standby::default();
+    let mut waiting = standby.active();
+    assert!(standby.is_waiting());
+    assert!((&mut waiting).now_or_never().is_none());
+    standby.set_active();
+    assert!(!standby.is_waiting());
+    assert!(matches!(waiting.now_or_never(), Some(Ok(()))));
+    assert!(matches!(standby.active().now_or_never(), Some(Ok(()))));
+    // The drain that ends an active server fails nobody.
+    standby.close();
+    assert!(matches!(standby.active().now_or_never(), Some(Ok(()))));
+}
+
+#[test]
+fn requests_fail_when_the_server_stops_first() {
+    let standby = Standby::default();
+    let waiting = standby.active();
+    standby.close();
+    assert!(matches!(waiting.now_or_never(), Some(Err(_))));
+    assert!(matches!(standby.active().now_or_never(), Some(Err(_))));
+    assert!(standby.is_waiting());
+}

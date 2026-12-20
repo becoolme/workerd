@@ -1,0 +1,19 @@
+load("//:build/wd_js_test.bzl", "wd_js_test")
+
+# `workerd serve --do-standby`: one process takes a directory of Durable Object databases over from
+# another.
+wd_js_test(
+    name = "do-standby-test",
+    size = "medium",
+    data = [
+        ":config.capnp",
+        ":worker.js",
+        "//src/workerd/server:workerd",
+    ],
+    entry_point = "do-standby-test.mjs",
+    env = {
+        "WORKERD_BINARY": "$(rootpath //src/workerd/server:workerd)",
+        "WORKERD_CONFIG": "$(rootpath :config.capnp)",
+    },
+    tags = ["js-test"],
+)

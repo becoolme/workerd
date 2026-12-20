@@ -81,6 +81,7 @@ use crate::otlp_export::OtlpExporter;
 use crate::services::DiskDirectoryService;
 use crate::services::assets::Assets;
 use crate::services::bucket::Home;
+use crate::standby::Standby;
 use crate::worker::FirstWithProps;
 use crate::worker::LinkedChannels;
 use crate::worker::WorkerService;
@@ -99,6 +100,8 @@ pub struct Factory {
     /// Worker ID for test-only eviction logging (`WORKERD_TEST_LAZY_COMPILE=1` under
     /// `--control-fd`).
     eviction_test_id: Cell<Option<usize>>,
+    /// Set before the server starts under `--do-standby`.
+    standby: OnceCell<Standby>,
 }
 
 impl Factory {
@@ -111,6 +114,7 @@ impl Factory {
             dropped_workers: RefCell::default(),
             isolates: Rc::default(),
             eviction_test_id: Cell::new(None),
+            standby: OnceCell::new(),
         }
     }
 
@@ -187,6 +191,18 @@ impl Factory {
                 }
             }
         });
+    }
+
+    /// Has the namespaces linked from here on leave their on-disk storage closed until
+    /// [`Server::activate_storage`].
+    pub fn enter_standby(&self) {
+        let _ = self.standby.set(Standby::default());
+    }
+
+    /// The server's standby; none unless it started in one.
+    #[must_use]
+    pub fn standby(&self) -> Option<&Standby> {
+        self.standby.get()
     }
 
     /// Unlinks `worker` on the next turn of the event loop, or when the server goes, if that is
@@ -955,6 +971,21 @@ impl Server {
     #[must_use]
     pub const fn is_multithreaded(&self) -> bool {
         self.multithreaded
+    }
+
+    /// Ends the standby: opens the on-disk storage of every namespace, scheduling its alarms, then
+    /// lets the requests that wait for it go on. After an error some of the storage is open, and
+    /// the server must end.
+    pub fn activate_storage(&self) -> Result<()> {
+        for (_, worker) in self.workers() {
+            for (_, namespace) in worker.namespaces() {
+                namespace.activate()?;
+            }
+        }
+        if let Some(standby) = self.factory.standby() {
+            standby.set_active();
+        }
+        Ok(())
     }
 
     /// Aborts every evictable actor. `reason` becomes the error of the actors' in-flight requests.
