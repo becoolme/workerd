@@ -258,7 +258,9 @@ async fn start(
         return Ok(None);
     }
     if options.do_standby && (options.multithread_host.is_some() || options.lazy_single_thread) {
-        return Err(kj::failed!("--do-standby cannot be used with --multithreaded"));
+        return Err(kj::failed!(
+            "--do-standby cannot be used with --multithreaded"
+        ));
     }
 
     let (drain, draining) = watch::channel(false);
