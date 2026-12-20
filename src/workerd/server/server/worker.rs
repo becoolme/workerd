@@ -401,6 +401,7 @@ impl WorkerService {
         let link =
             Arc::new(pending_link(name, conf, bindings, loopback, report).map_err(capnp_error)?);
         let lazy = info.lazy_eligible && !had_errors;
+        let config_limits = spec.limits;
         let (worker, config, config_spec) = if coordinator {
             // Validation includes compiling ctx.exports. The coordinator can discard the isolate
             // and start its own on first dispatch, just like a worker thread.
@@ -425,7 +426,6 @@ impl WorkerService {
             });
             (IsolateState::Compiled(Rc::new(compiled)), None, config_spec)
         };
-        let config_limits = spec.limits;
         let metadata = Arc::new(WorkerMetadata {
             default_handlers,
             named_entrypoints,
