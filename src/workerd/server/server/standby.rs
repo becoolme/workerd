@@ -105,6 +105,10 @@ fn read_activate(mut control: impl Read) -> std::result::Result<(), String> {
             Ok(_) if line.len() == MAX_LINE => return Err("the line is too long".to_owned()),
             Ok(_) => line.push(byte[0]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            // The descriptor may be shared with a non-blocking end; wait rather than give up.
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             Err(e) => return Err(e.to_string()),
         }
     }

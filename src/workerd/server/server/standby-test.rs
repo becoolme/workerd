@@ -26,6 +26,31 @@ fn only_the_activate_line_activates() {
     }
 }
 
+/// A reader whose first reads find nothing yet, as a non-blocking descriptor does.
+struct NotYet<'a> {
+    misses: usize,
+    rest: &'a [u8],
+}
+
+impl std::io::Read for NotYet<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.misses > 0 {
+            self.misses -= 1;
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        self.rest.read(buf)
+    }
+}
+
+#[test]
+fn a_read_that_would_block_waits() {
+    let reader = NotYet {
+        misses: 3,
+        rest: b"{\"event\":\"activate\"}\n",
+    };
+    assert_eq!(read_activate(reader), Ok(()));
+}
+
 #[test]
 fn requests_wait_for_the_activation() {
     let standby = Standby::default();

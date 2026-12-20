@@ -436,11 +436,19 @@ async fn activate(
             }
         }
         Either::Right((activated, _)) => {
-            activated?;
-            let server = server
-                .upgrade()
-                .ok_or_else(|| kj::disconnected!("Server shutting down."))?;
-            server.activate_storage()?;
+            let opened = activated.and_then(|()| {
+                server
+                    .upgrade()
+                    .ok_or_else(|| kj::disconnected!("Server shutting down."))?
+                    .activate_storage()
+            });
+            if let Err(e) = opened {
+                // Requests waiting for the storage fail now rather than when the process ends.
+                if let Some(standby) = context.factory.standby() {
+                    standby.close();
+                }
+                return Err(e);
+            }
             control.write(standby::ACTIVATED);
         }
     }
