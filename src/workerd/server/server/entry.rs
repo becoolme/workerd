@@ -24,7 +24,6 @@
 //! destructors, like `kj::ProcessContext::exit()`; with it, the Runtime is torn down and `main`
 //! returns the status.
 
-use std::convert::Infallible;
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
@@ -50,11 +49,15 @@ use crate::process::ServeOrTestOptions;
 use crate::process::TestOptions;
 use crate::process::command_options;
 use crate::process::config_settings;
+use crate::run::PreReload;
 use crate::run::RunOptions;
 
-/// `--watch`: fails if watching does; a config change replaces the process with a fresh run of
-/// the same command line instead.
-pub type Watch = LocalBoxFuture<'static, Result<Infallible>>;
+/// Replaces the current process with a fresh run of the same command line under `--watch`.
+pub type Reload = Box<dyn FnOnce() -> !>;
+
+/// `--watch`: fails if watching does; a config change resolves to a [`Reload`] action so the
+/// server can flush coordinator-side state before `exec` replaces the process.
+pub type Watch = LocalBoxFuture<'static, Result<Reload>>;
 
 /// Whether an error was reported (`error`): the exit status is then 1.
 static HAD_ERRORS: AtomicBool = AtomicBool::new(false);
@@ -63,7 +66,14 @@ static HAD_ERRORS: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServeMode {
     SingleThreaded,
-    Multithreaded,
+    /// `--multithreaded` was requested without `--loops`, and cgroup CPU/memory sizing resolved to
+    /// one loop. Runs on a single event loop (skipping worker pool startup) while still enforcing
+    /// multithreading compatibility checks and keeping lazy isolate compilation and memory-scaled
+    /// LRU eviction.
+    SingleThreadedAuto,
+    Multithreaded {
+        loops: usize,
+    },
 }
 
 enum CommandMode {
@@ -81,8 +91,10 @@ pub fn serve(
     mode: ServeMode,
     watch: Option<Watch>,
 ) -> Result<i32> {
+    let lazy_single_thread = matches!(mode, ServeMode::SingleThreadedAuto);
     let command = move |factory, structured, host| {
         run_options.multithread_host = host;
+        run_options.lazy_single_thread = lazy_single_thread;
         server_serve(factory, run_options, watch, structured)
     };
     run(verbose, config, options, CommandMode::Serve(mode), command)
@@ -146,7 +158,11 @@ pub fn without_config(
     command: impl FnOnce() -> Result<i32> + 'static,
 ) -> Result<i32> {
     let command = Box::new(PendingCommand(Box::new(command)));
-    Ok(ffi::with_process_context(verbose, false, command)?)
+    let logging = ffi::ProcessLogging {
+        verbose,
+        structured: false,
+    };
+    Ok(ffi::with_process_context(&logging, command)?)
 }
 
 /// A command's Rust half, for the C++ frame that sets up the process's logging around it
@@ -175,22 +191,39 @@ fn run<Fut: Future<Output = Result<()>> + 'static>(
     let command = move || {
         crate::log::set_structured(structured);
         let mut runtime = kj_rs_tokio::Runtime::new()?;
-        let (test, bench, serve_options) = match mode {
-            CommandMode::Serve(ServeMode::SingleThreaded) => (None, None, None),
-            CommandMode::Serve(ServeMode::Multithreaded) => (None, None, Some(options.clone())),
-            CommandMode::Test(test) => (Some(test), None, None),
-            CommandMode::Bench(bench) => (None, Some(bench), None),
+        let multithreaded = matches!(
+            mode,
+            CommandMode::Serve(ServeMode::SingleThreadedAuto | ServeMode::Multithreaded { .. })
+        );
+        let (test, bench, multithread, v8_threads_override) = match mode {
+            CommandMode::Serve(ServeMode::SingleThreaded | ServeMode::SingleThreadedAuto) => {
+                (None, None, None, None)
+            }
+            CommandMode::Serve(ServeMode::Multithreaded { loops }) => (
+                None,
+                None,
+                Some((options.clone(), loops)),
+                Some(crate::multithread::v8_background_threads_for(loops)),
+            ),
+            CommandMode::Test(test) => (Some(test), None, None, None),
+            CommandMode::Bench(bench) => (None, Some(bench), None, None),
         };
-        let (process_options, mut factory_options) =
+        let (mut process_options, mut factory_options) =
             command_options(settings, options, test, bench)?;
+        if let Some(threads) = v8_threads_override {
+            process_options.v8_background_threads = threads;
+        }
         let process = ffi::process_start(&process_options)?;
         let io = ffi::loop_io_new(runtime.context())?;
-        let host = serve_options.map(|serve_options| MultithreadHost {
+        let config = ffi::encoded_config_new(config);
+        let host = multithread.map(|(serve_options, worker_count)| MultithreadHost {
             process: process.clone(),
             config: config.clone(),
             serve_options,
+            worker_count,
         });
         factory_options.share_process_state = host.is_some();
+        factory_options.multithreaded = multithreaded;
         let factory = ffi::factory_new(&process, io.clone(), config, &factory_options)?;
         // The command owns the factory and drops it when it completes (`shutdown`), then the
         // loop's I/O and the process's handle go after it: the factory holds both too, so each is
@@ -215,7 +248,11 @@ fn run<Fut: Future<Output = Result<()>> + 'static>(
         Ok(code)
     };
     let command = Box::new(PendingCommand(Box::new(command)));
-    Ok(ffi::with_process_context(verbose, structured, command)?)
+    let logging = ffi::ProcessLogging {
+        verbose,
+        structured,
+    };
+    Ok(ffi::with_process_context(&logging, command)?)
 }
 
 /// Reports an error -- a config error, failed tests, the run's failure -- and makes the exit
@@ -260,10 +297,12 @@ fn reporter(watching: bool, structured: bool, deployments: Deployments) -> Repor
     )
 }
 
-/// Runs `command` alongside the watcher, if any: a config change reloads the process instead.
+/// Runs `command` alongside the watcher, if any: a config change runs `before_reload` and then
+/// replaces the process instead.
 async fn with_watch<T>(
     command: impl Future<Output = Result<T>>,
     watch: Option<&mut Watch>,
+    before_reload: impl FnOnce(),
 ) -> Result<T> {
     let Some(watch) = watch else {
         return command.await;
@@ -271,7 +310,11 @@ async fn with_watch<T>(
     let command = std::pin::pin!(command);
     match futures::future::select(command, watch).await {
         Either::Left((result, _)) => result,
-        Either::Right((failed, _)) => failed.map(|never| match never {}),
+        Either::Right((Ok(reload), _)) => {
+            before_reload();
+            reload()
+        }
+        Either::Right((Err(err), _)) => Err(err),
     }
 }
 
@@ -320,15 +363,45 @@ async fn server_serve(
     structured: bool,
 ) -> Result<()> {
     crate::log::install();
+    if options.lazy_single_thread && options.multithread_host.is_none() {
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let mem_mib = crate::cgroup_memory_limit_bytes().map(|b| b / (1024 * 1024));
+        if let Some(mib) = mem_mib {
+            tracing::warn!(
+                "--multithreaded resolved to single-threaded mode \
+                 (cpus={cpus}, cgroup_memory_limit={mib} MiB); \
+                 lazy isolate eviction remains enabled"
+            );
+        } else {
+            tracing::warn!(
+                "--multithreaded resolved to single-threaded mode (cpus={cpus}); \
+                 lazy isolate eviction remains enabled"
+            );
+        }
+    }
     let deployments = std::mem::take(&mut options.deployments);
     options.announce = Some(Box::new(move |line| {
         report(structured, Severity::Info, line);
     }));
     let report = reporter(watch.is_some(), structured, deployments);
     let factory = Rc::new(Factory::new(factory));
+    #[cfg(target_os = "linux")]
+    factory.spawn_detached(crate::memory::watch());
+    let pre_reload = watch.as_ref().map(|_| PreReload::default());
     let result = with_watch(
-        crate::run::run(Rc::clone(&factory), options, report, sigterm()),
+        crate::run::run_with_pre_reload(
+            Rc::clone(&factory),
+            options,
+            report,
+            sigterm(),
+            pre_reload.clone(),
+        ),
         watch.as_mut(),
+        || {
+            if let Some(hook) = &pre_reload {
+                hook.run();
+            }
+        },
     )
     .await;
     let shutdown = shutdown(factory).await;
@@ -363,7 +436,7 @@ async fn run_local<T, Fut: Future<Output = Result<T>>>(
     let factory = Rc::new(Factory::new(factory));
     // Loopback sockets are for tests and benchmarks only.
     factory.loopback().enable();
-    let result = with_watch(command(Rc::clone(&factory), report), watch.as_mut()).await;
+    let result = with_watch(command(Rc::clone(&factory), report), watch.as_mut(), || {}).await;
     let shutdown = shutdown(factory).await;
     let result = result?;
     shutdown?;
@@ -394,7 +467,7 @@ async fn server_test(
     }
     if let Some(watch) = watch {
         // Under --watch the process stays for the next change rather than exiting.
-        watch.await?;
+        watch.await?();
     }
     Ok(())
 }
@@ -430,7 +503,7 @@ async fn server_bench(
     }
     if let Some(watch) = watch {
         // Under --watch the process stays for the next change rather than exiting.
-        watch.await?;
+        watch.await?();
     }
     Ok(())
 }

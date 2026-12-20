@@ -69,6 +69,19 @@ Cluster (experimental):
     };
 }
 
+macro_rules! memory_options {
+    () => {
+        "\
+Memory:
+  Worker.limits.memoryMb and workerLoader.limits.memoryMb set a per-isolate
+  limit of up to 3584 MiB. At 0 (the default), V8 can terminate the entire
+  process if it runs out of memory. WORKERD_ISOLATE_MEMORY_MB sets the
+  default only for Workers and loader bindings without a limits block.
+  On Linux, serve warns at 90% of a finite cgroup limit (working set).
+"
+    };
+}
+
 macro_rules! stopping {
     () => {
         "\
@@ -156,9 +169,13 @@ Wrangler configs:
   build; --watch does not follow a rebuild yet. main is bundled with
   esbuild (WORKERD_ESBUILD, node_modules or PATH) unless no_bundle is
   set; with assets, main may be omitted to serve files only. State lives
-  in .cloudflare/state/workerd/v1/ or --data-dir. --env-file variables,
-  except WORKERD_*, are also string bindings, over vars, so the Worker
-  can read every other variable of the files.
+  in .cloudflare/state/workerd/v1/ or --data-dir. Declared secrets
+  (env.<name>: { type: \"secret\" } in a build output, secrets.required
+  in wrangler.json) read the matching environment variable at startup
+  and error on serve if unset (warn in test, bench and repl; skipped in
+  compile). --env-file adds variables to workerd's environment (nonempty
+  variables win); for wrangler.json without secrets, non-WORKERD_* keys
+  also bind over vars (with secrets, only over existing vars).
   With --experimental:
   - kv_namespaces and d1_databases each run in one Durable Object. In a
     cluster, a KV read can be up to its cacheTtl (60 s) stale.
@@ -166,10 +183,11 @@ Wrangler configs:
     lifecycle rule that aborts incomplete multipart uploads (on Azure,
     one that deletes old upload records under <prefix>/uploads/).
   - caches store entries on disk; without --experimental they throw.
-  - secrets_store_secrets read WORKERD_SECRET_<NAME> at startup (upper-
-    cased, non-alphanumerics as _, e.g. api-key -> WORKERD_SECRET_API_KEY)
-    and never write values to disk; Workers can only call get().
-  - ratelimits count in memory per instance and reset on restart.
+  - secrets_store_secrets read <NAME> from the environment at startup
+    (upper-cased, non-alphanumerics as _, e.g. api-key -> API_KEY) and
+    never write values to disk; Workers can only call get().
+  - ratelimits count in memory per instance (per worker thread under
+    --multithreaded, so limits are approximate) and reset on restart.
   - secrets_store_secrets and ratelimits use JS RPC and need
     compatibility_date >= 2024-04-03 (or the rpc flag); secrets before
     2024-03-26 also need fetcher_no_get_put_delete.
@@ -232,7 +250,7 @@ Config:
   directory, which uses its .cloudflare/output/v1/workers/default, else
   wrangler.json, else wrangler.jsonc. Fields:
     $schema, name, main, compatibility_date, compatibility_flags, vars,
-    durable_objects, exports, migrations, no_bundle
+    secrets, durable_objects, exports, migrations, no_bundle
     with --experimental: kv_namespaces, r2_buckets, triggers, queues,
     workflows, d1_databases, secrets_store_secrets, ratelimits, assets
   Other fields are errors. Under --experimental, caches also work on
@@ -281,6 +299,8 @@ Usage:
     wrangler_options!(),
     "\n",
     capnp_options!(),
+    "\n",
+    memory_options!(),
     "\n",
     stopping!(),
     "\n",
@@ -375,10 +395,11 @@ Usage:
 Writes to stdout a copy of this workerd with <config> and all its code
 and data inside. The binary needs no other files:
 
-  $ workerd compile wrangler.json > app && chmod +x app && ./app
+  $ workerd compile wrangler.json > app && chmod +x app && ./app --experimental
 
-It takes serve's options (./app --help); pass it --experimental if the
-application needs it.
+It takes serve's options (./app --help). A compiled Wrangler project
+or build output uses --experimental for its cache service. The binary
+reads declared secrets at startup and binds null for missing values.
 
 ",
     config_arg!(),
@@ -495,6 +516,8 @@ Options:
     trace_options!(),
     "\n",
     python_options!(),
+    "\n",
+    memory_options!(),
     "\n",
     stopping!(),
 );

@@ -1067,10 +1067,17 @@ struct Worker {
         #
         # (If omitted, the binding will not share a cache with any other binding.)
 
-        maxWorkers @29 :UInt32;
-        # Optional: the maximum number of dynamic workers this loader may have live at once —
-        # loading, loaded, or still serving through a held entrypoint, named or not. Once the
-        # bound is reached, `get()` and `load()` reject until a worker's handles are released.
+        limits @29 :Limits;
+        # Optional resource limits for Workers loaded through this binding. Bindings sharing an
+        # `id` must specify matching limits.
+        #
+        # OF fork: only `memoryMb` is read here. The CPU, subrequest and connection ceilings of a
+        # dynamic Worker come from the loading Worker's own `limits`, lowered by `code.limits`.
+
+        maxWorkers @30 :UInt32;
+        # Optional (OF fork): the maximum number of dynamic workers this loader may have live at
+        # once — loading, loaded, or still serving through a held entrypoint, named or not. Once
+        # the bound is reached, `get()` and `load()` reject until a worker's handles are released.
         #
         # (If omitted or zero, only the process's own resources bound the loader. Bindings that
         # share a loader through `id` use the bound of the first binding that created it.)
@@ -1343,11 +1350,8 @@ struct Worker {
     # inherited by other workers, who will specify `durableObjectStorage`).
 
     inMemory @10 :Void;
-    # The `state.storage` API stores in-memory only. All stored data will persist for the
-    # lifetime of the process, but will be lost upon process exit.
-    #
-    # Individual objects will still shut down when idle as normal -- only data stored with the
-    # `state.storage` interface is persistent for the lifetime of the process.
+    # The `state.storage` API stores data in memory only. Recycling the Worker's isolate after
+    # a memory limit error can discard that data. All data is lost when the process exits.
     #
     # This mode is intended for local testing purposes.
 
@@ -1434,45 +1438,44 @@ struct Worker {
   workflowsEngine @20 :WorkflowsEngine;
   # the externally-supplied service responsible for running Workflows defined in this worker
 
-  limits :group {
-    # Per-Worker resource limits. Every dimension defaults to 0, meaning "unlimited", which is
-    # the behavior of an unmodified workerd: the Worker then runs on the null limit enforcers.
-    #
-    # These limits are enforced by the standalone server (OF fork) and are deliberately not part
-    # of the upstream configuration surface.
+  limits @21 :Limits;
+  # Resource limits for this Worker's isolate.
 
-    cpuMs @21 :UInt32;
+  struct Limits {
+    memoryMb @0 :UInt32 = 0;
+    # Per-isolate limit in MiB (at most 3584). At 0 (the default), V8 uses its own limits
+    # and can terminate the entire process if it runs out of memory. V8 can temporarily exceed
+    # a positive limit. If GC cannot reclaim enough heap and external memory (ArrayBuffers,
+    # Wasm), workerd restarts the isolate or unloads the dynamic Worker.
+
+    # The dimensions below are enforced by the standalone server (OF fork) and are not part of
+    # upstream's configuration surface. Every one defaults to 0, meaning "unlimited"; a Worker
+    # with all of them unset runs on upstream's enforcers alone.
+
+    cpuMs @1 :UInt32 = 0;
     # CPU budget per invocation, in milliseconds, accumulated from the thread CPU clock over the
     # Worker's JavaScript turns. When exhausted, the isolate is terminated through V8 and the
     # request fails as an exceeded-CPU error. Time spent awaiting I/O is not counted. Startup
     # (compilation, module resolution and top-level evaluation) has its own fixed budget, like
     # Cloudflare's: 1 second of CPU per startup entry point, which fails startup with the same
-    # exceeded-CPU error. Neither budget applies to a statically configured Worker whose `limits`
-    # group is entirely unset: it keeps the null enforcers and therefore stock workerd behavior. A
-    # dynamically loaded Worker always runs the enforcing enforcer (its `code.limits` can arrive per
-    # call), so its startup is always bounded.
+    # exceeded-CPU error. Neither budget applies to a statically configured Worker whose OF
+    # dimensions are all unset. A dynamically loaded Worker always runs the enforcing enforcer
+    # (its `code.limits` can arrive per call), so its startup is always bounded.
 
-    memoryMb @22 :UInt32;
-    # V8 JavaScript heap budget for the Worker's isolate, in MiB. Exhausting it terminates the
-    # running invocation instead of aborting the process. This approximates Cloudflare's isolate
-    # memory limit: it covers the JavaScript heap plus V8's external memory (ArrayBuffer and
-    # WebAssembly backing stores, and the accounting workerd applies to subrequests), which is
-    # checked at each JavaScript turn boundary because V8's own heap limit does not cover it.
-    # SQLite (Durable Object storage) and other native allocations are not counted.
-
-    subRequests @23 :UInt32;
+    subRequests @2 :UInt32 = 0;
     # Outbound subrequests per invocation. The (N+1)th subrequest throws `Error: Too many
     # subrequests.` before it has any effect. Calls to services provided internally (KV, R2,
     # actor storage, ...) are exempt, like Cloudflare's in-house subrequests.
 
-    outboundConnections @24 :UInt32;
+    outboundConnections @3 :UInt32 = 0;
     # Simultaneous outbound connections per invocation. A subrequest beyond this many waits for one
     # of the others to complete rather than failing, matching Cloudflare's documented behavior for
     # the dimension: the connection is considered in use until the caller has finished with the
     # client, which in practice means until the response body is read. Calls to services provided
     # internally (KV, R2, actor storage, ...) open no outbound connection and are exempt.
   }
-  entrypointCaches @25 :List(EntrypointCache);
+
+  entrypointCaches @22 :List(EntrypointCache);
   # Per-entrypoint cache policy for `ctx.exports` (OF fork). Empty by
   # default = today's behavior. A name must match one of the Worker's
   # exported fetch entrypoints; an unknown name or an unresolvable cache

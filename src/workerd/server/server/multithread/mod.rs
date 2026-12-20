@@ -4,10 +4,9 @@
 
 //! Simple multithreaded serving mode (`workerd serve --multithreaded`).
 //!
-//! The main thread acts as a lightweight coordinator: it accepts HTTP(S) and TCP connections and
-//! dispatches them to the least-loaded thread in a fixed pool of `N` worker threads
-//! ([`WorkerPool`]), serves UDP sockets, owns each durable namespace's `metadata.sqlite` and
-//! `AlarmScheduler`, and owns `cache` services.
+//! The coordinator serves UDP and `loopback:` sockets, owns each durable namespace's
+//! `metadata.sqlite` and `AlarmScheduler`, and owns `cache` services. A dedicated acceptor
+//! hands HTTP(S) and TCP connections to the least-loaded worker in the [`WorkerPool`].
 //!
 //! Each of the `N` worker threads runs its own `kj_rs_tokio::Runtime`, `LoopIo`, `WorkerFactory`
 //! and `Server` over the process's shared `ProcessState`, serving both incoming HTTP(S)/TCP
@@ -24,8 +23,8 @@
 //! event loop with the lease watchdog, and runs leadership, WAL capture, and drain handoff locally.
 
 mod alarm;
+mod obstacles;
 mod pool;
-mod transfer;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -35,17 +34,22 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use futures::future::Either;
+use kj_hyper::client::Dialed;
 use kj_rs::KjArc;
 use kj_rs::KjOwn;
 use tokio::sync::watch;
+use workerd_capnp::config;
 
+pub use self::alarm::AlarmDrain;
 pub use self::alarm::AlarmHub;
 pub use self::alarm::AlarmReceivers;
 pub use self::alarm::pump_alarms;
+pub(crate) use self::obstacles::refuse_obstacles;
 pub use self::pool::LoopSessions;
 pub use self::pool::ShutdownMode;
 pub use self::pool::WorkerPool;
-pub use self::pool::accept_to_pool;
+pub use self::pool::supervise_acceptor;
 use crate::Result;
 use crate::actor::ActorNamespace;
 use crate::bindings::Designator;
@@ -59,31 +63,79 @@ use crate::config::Factory;
 use crate::config::Overrides;
 use crate::config::Reporter;
 use crate::config::Server;
+use crate::config::WorkerConfigs;
+use crate::config::capnp_error;
+use crate::isolate_cache::IsolateLimits;
+use crate::listen;
 use crate::listen::TcpTls;
+use crate::listen::loopback::LoopbackStream;
+use crate::listen::stream::Acceptor;
+use crate::listen::stream::AcceptorPhase;
 use crate::process::ServeOrTestOptions;
 use crate::process::serve_factory_options;
+use crate::tasks::TaskHandle;
+use crate::worker::WorkerMetadata;
 
 /// Process-level inputs `entry::serve` passes to `run::run` when `--multithreaded` is enabled.
 pub struct MultithreadHost {
     pub process: KjArc<ffi::ProcessState>,
-    pub config: Vec<u64>,
+    pub config: KjArc<ffi::EncodedConfig>,
     pub serve_options: ServeOrTestOptions,
+    pub worker_count: usize,
 }
 
-/// Lower bound on the fixed worker thread count so concurrent requests replicate across distinct
-/// isolates even on single-core environments.
-pub(crate) const MIN_THREAD_CAP: usize = 2;
-
-/// Upper bound on the fixed worker thread count so per-thread event loops and V8 isolates stay
-/// bounded on very high core counts.
+/// Upper bound on the default fixed worker thread count so per-thread event loops and V8 isolates
+/// stay bounded on very high core counts (the hidden `--loops` flag may override up to 256 for
+/// testing and benchmarking).
 pub(crate) const MAX_THREAD_CAP: usize = 64;
 
-/// Default fixed worker thread count, sized to host CPU parallelism within
-/// `[MIN_THREAD_CAP, MAX_THREAD_CAP]`.
+/// Cgroup memory budget allocated per default worker thread (256 MiB).
+///
+/// Sizing worker threads against both CPU quota and cgroup memory limit prevents containers with
+/// tight `limits.memory` and no `limits.cpu` from spawning host-core-count V8 worker loops and
+/// OOM-killing on first traffic, while leaving large pods (>= 16 GiB) governed solely by CPU quota.
+pub(crate) const MEMORY_PER_WORKER_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Upper bound on V8's default background platform thread pool (`NewDefaultPlatform`).
+pub(crate) const MAX_V8_BACKGROUND_THREADS: u32 = 16;
+
+/// Resolves the default worker thread count from detected CPU parallelism and an optional Linux
+/// cgroup memory limit, bounded to `1..=MAX_THREAD_CAP`.
+///
+/// Returns `1` on single-CPU quotas or tight memory limits (< 512 MiB) so small containers run
+/// single-threaded instead of thrashing CFS quotas or exhausting memory.
+#[must_use]
+pub(crate) fn thread_cap_for(cpus: usize, memory_limit_bytes: Option<u64>) -> usize {
+    let cpu_cap = cpus.clamp(1, MAX_THREAD_CAP);
+    let mem_cap = memory_limit_bytes.map_or(MAX_THREAD_CAP, |bytes| {
+        usize::try_from(bytes / MEMORY_PER_WORKER_BYTES)
+            .unwrap_or(MAX_THREAD_CAP)
+            .clamp(1, MAX_THREAD_CAP)
+    });
+    cpu_cap.min(mem_cap)
+}
+
+/// Default fixed worker thread count, sized to cgroup CPU quota and memory limit within
+/// `1..=MAX_THREAD_CAP`.
 #[must_use]
 pub fn default_thread_cap() -> usize {
     let parallelism = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
-    parallelism.clamp(MIN_THREAD_CAP, MAX_THREAD_CAP)
+    thread_cap_for(parallelism, crate::cgroup_memory_limit_bytes())
+}
+
+/// Resolves V8's background thread pool size (`defaultPlatform`) from effective parallelism,
+/// matching V8's `(cpus - 1).clamp(1, 16)` heuristic against cgroup limits rather than host CPUs.
+#[must_use]
+pub fn v8_background_threads_for(effective_cpus: usize) -> u32 {
+    u32::try_from(effective_cpus.saturating_sub(1))
+        .unwrap_or(MAX_V8_BACKGROUND_THREADS)
+        .clamp(1, MAX_V8_BACKGROUND_THREADS)
+}
+
+/// Default V8 background thread pool size for this process, sized to cgroup CPU and memory limits.
+#[must_use]
+pub fn default_v8_background_threads() -> u32 {
+    v8_background_threads_for(default_thread_cap())
 }
 
 /// Identifies one Durable Object instance across threads.
@@ -95,8 +147,9 @@ pub struct ActorKey {
     pub key: String,
 }
 
-/// Deterministically maps `(service, class_name, key)` to a worker index in `0..worker_count`
-/// using 64-bit FNV-1a.
+/// Deterministically maps `(service, class_name, key)` to a worker index in `0..worker_count`.
+///
+/// Uses 64-bit FNV-1a followed by a `SplitMix64` finalizer for uniform low-bit distribution.
 #[must_use]
 pub fn worker_for_actor(service: &str, class_name: &str, key: &str, worker_count: usize) -> usize {
     let count = u64::try_from(worker_count.max(1)).unwrap_or(u64::MAX);
@@ -109,6 +162,9 @@ pub fn worker_for_actor(service: &str, class_name: &str, key: &str, worker_count
         hash ^= 0xff;
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
+    hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^= hash >> 31;
     usize::try_from(hash % count).unwrap_or(0)
 }
 
@@ -161,8 +217,8 @@ impl ActorIdentity {
 /// Which role a thread's `Server` plays in multithreaded mode.
 #[derive(Clone)]
 pub enum MultithreadRole {
-    /// Coordinator thread: owns `metadata.sqlite`, `AlarmScheduler`, and `cache` services; accepts
-    /// sockets and routes actor calls and fired alarms to each actor's owning worker thread.
+    /// The coordinator owns `metadata.sqlite`, `AlarmScheduler`, and `cache` services. It routes
+    /// actor calls and fired alarms to each actor's owning worker thread.
     Coordinator {
         pool: Arc<WorkerPool>,
         sessions: Rc<LoopSessions>,
@@ -276,13 +332,16 @@ pub enum SocketSpec {
 
 /// Immutable configuration shared across all fixed worker threads.
 pub struct ThreadConfig {
+    pub test_compiler: bool,
+    pub isolate_limits: IsolateLimits,
     pub host: MultithreadHost,
     pub overrides: Overrides,
     pub deployments: Deployments,
     /// Deployment services marked broken on the coordinator (for example due to coordinator-only
     /// `metadata.sqlite` failures) so worker threads mirror the exact same broken-deployment set.
     pub broken_services: HashSet<String>,
-    pub inbound: HashMap<String, Vec<ffi::InboundListener>>,
+    /// The coordinator's exports and inputs for first use on each loop.
+    pub workers: HashMap<String, Arc<WorkerMetadata>>,
     pub sockets: Vec<SocketSpec>,
     pub draining: watch::Receiver<bool>,
     pub pool: Arc<WorkerPool>,
@@ -303,6 +362,7 @@ async fn build_thread_server(
     }
     let mut factory_options = serve_factory_options(&config.host.serve_options);
     factory_options.share_process_state = true;
+    factory_options.multithreaded = true;
     let raw_factory = ffi::factory_new(
         &config.host.process,
         io,
@@ -310,6 +370,13 @@ async fn build_thread_server(
         &factory_options,
     )?;
     let factory = Rc::new(Factory::new(raw_factory));
+    factory.set_isolate_limits(config.isolate_limits);
+    if config.test_compiler
+        && let MultithreadRole::Worker { worker_id, .. } = &role
+    {
+        ffi::factory_enable_compiler_test(factory.raw(), *worker_id);
+        factory.enable_eviction_test_log(*worker_id);
+    }
     // The coordinator already reported all config errors and warnings; worker threads stay quiet,
     // while keeping deployment attribution so broken deployments fail with the same error surface.
     let report = Reporter::new(Box::new(|_| {}), Box::new(|_| {}), true).with_deployments(
@@ -317,6 +384,12 @@ async fn build_thread_server(
         Box::new(|_| {}),
         Box::new(|_| {}),
     );
+    let message = factory.config()?;
+    refuse_obstacles(
+        &factory,
+        message.get_root::<config::Reader>().map_err(capnp_error)?,
+        &report,
+    )?;
     let cluster = config
         .cluster
         .as_ref()
@@ -325,12 +398,12 @@ async fn build_thread_server(
         Rc::clone(&factory),
         &config.overrides,
         report,
-        config.inbound.clone(),
+        WorkerConfigs::Replicate(config),
         cluster,
         Some(role),
+        &config.broken_services,
     )
     .await?;
-    server.mark_workers_broken(&config.broken_services);
     Ok((factory, server))
 }
 
@@ -382,27 +455,95 @@ pub(super) fn spawn_with_logger(
         .map_err(|e| kj::failed!("spawning worker thread: {e}"))
 }
 
-/// Owns the fixed worker pool and coordinator-side outbound loop sessions for a multithreaded
-/// `serve` run.
+/// Serves one accepted in-process `WorkerdDebugPort` loopback session until either the peer closes
+/// the stream or `stop_serving` flips to `true` (or its sender is dropped).
+pub(super) async fn serve_loop_port(
+    factory: Rc<Factory>,
+    stream: LoopbackStream,
+    origin: ffi::LoopOrigin,
+    mut stop_serving: watch::Receiver<bool>,
+    error_context: &str,
+) {
+    if *stop_serving.borrow() {
+        return;
+    }
+    let kj_stream = Dialed::from(stream).into_kj();
+    let stopped = std::pin::pin!(stop_serving.wait_for(|&stopped| stopped));
+    let serve = std::pin::pin!(ffi::factory_accept_loop_port(
+        factory.raw(),
+        kj_stream,
+        origin,
+    ));
+    if let Either::Right((Err(error), _)) = futures::future::select(stopped, serve).await {
+        listen::log_connection_error(error_context, &error.into());
+    }
+}
+
+/// Owns the acceptor, fixed worker pool, coordinator-side outbound loop sessions, and coordinator
+/// alarm and loop-port serving state for a multithreaded `serve` run.
 pub struct MultithreadRuntime {
     pub pool: Arc<WorkerPool>,
     pub coordinator_sessions: Rc<LoopSessions>,
+    acceptor: Acceptor,
+    acceptor_phase: watch::Sender<AcceptorPhase>,
+    draining: Rc<watch::Sender<bool>>,
     factory: Weak<Factory>,
+    server: Weak<Server>,
+    alarm_drain: AlarmDrain,
+    stop_serving: watch::Sender<bool>,
+    pump_task: Option<TaskHandle>,
     shut_down: bool,
 }
 
 impl MultithreadRuntime {
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor wiring startup-created runtime components"
+    )]
     pub fn new(
         pool: Arc<WorkerPool>,
         coordinator_sessions: Rc<LoopSessions>,
+        acceptor: Acceptor,
+        acceptor_phase: watch::Sender<AcceptorPhase>,
+        draining: Rc<watch::Sender<bool>>,
         factory: Weak<Factory>,
+        server: Weak<Server>,
+        alarm_drain: AlarmDrain,
+        stop_serving: watch::Sender<bool>,
+        pump_task: TaskHandle,
     ) -> Self {
         Self {
             pool,
             coordinator_sessions,
+            acceptor,
+            acceptor_phase,
+            draining,
             factory,
+            server,
+            alarm_drain,
+            stop_serving,
+            pump_task: Some(pump_task),
             shut_down: false,
+        }
+    }
+
+    /// Releases the shared listeners once every worker has initialized its sockets.
+    pub(crate) fn begin_serving(&self) {
+        self.acceptor_phase.send_replace(AcceptorPhase::Serving);
+    }
+
+    /// Signals coordinator listeners, workers, and the acceptor to stop accepting new connections.
+    pub fn begin_draining(&self) {
+        self.draining.send_replace(true);
+        self.acceptor_phase.send_replace(AcceptorPhase::Draining);
+    }
+
+    /// Notes why the run failed, if `result` is an error, so a wedged-worker timeout exit logs the
+    /// failure before calling `cli_exit(1)`.
+    pub fn noting<T>(&self, result: &Result<T>) {
+        if let Err(error) = result {
+            self.pool.note_failure(error.description());
         }
     }
 
@@ -413,18 +554,51 @@ impl MultithreadRuntime {
         self.pool.drain_connections(mode).await;
     }
 
-    /// Drains (or aborts) accepted HTTP(S)/TCP connections first, clears coordinator-side
-    /// outbound RPC sessions, then shuts down and joins all worker threads, bounding connection
-    /// drain to `GracefulUntil`'s deadline (or `stop_deadline`) and worker teardown/joins to
-    /// `stop_deadline`.
+    async fn stop_coordinator_serving(&mut self, factory: &Factory) {
+        self.coordinator_sessions.clear();
+        let _ = self.stop_serving.send_replace(true);
+        self.pump_task = None;
+        self.alarm_drain.drain(&self.server);
+        // Turn the coordinator's KJ loop once so cancelled disconnect watchers, `pump_alarms`, and
+        // detached `factory_accept_loop_port` tasks drop their `RpcClient` / `TwoPartyServer`
+        // handles and close loopback pipes promptly before worker threads tear down.
+        factory.sleep(Duration::ZERO).await;
+    }
+
+    /// Stops the acceptor, drains (or aborts) accepted HTTP(S)/TCP connections first, then shuts
+    /// down and joins all worker threads asynchronously up to the sticky stop deadline.
+    ///
+    /// On graceful shutdown, outbound coordinator sessions are cleared before stopping workers,
+    /// while `pump_alarms` and coordinator-hosted loop ports stay active until worker teardown
+    /// completes so draining worker commands can still persist alarms and call coordinator
+    /// services. On abort, buffered alarm updates are flushed and coordinator loop serving and
+    /// `pump_alarms` stop before waiting on workers so any worker awaiting an alarm update or
+    /// coordinator RPC unblocks immediately.
+    ///
+    /// Returns the first late failure reported by any worker thread during drain or teardown.
     pub async fn shutdown(
         mut self,
         factory: &Factory,
         mode: ShutdownMode,
         stop_deadline: Option<tokio::time::Instant>,
-    ) {
+    ) -> Result<()> {
+        self.begin_draining();
+        let now = std::time::Instant::now();
+        let acceptor_deadline = if matches!(mode, ShutdownMode::Abort) {
+            now + Duration::from_secs(1)
+        } else {
+            stop_deadline.map_or(now + pool::WORKER_SHUTDOWN_GRACE, |stop| {
+                stop.into_std().max(now + pool::WORKER_JOIN_GRACE)
+            })
+        };
+        if !self.acceptor.stop_async(acceptor_deadline).await {
+            tracing::warn!("acceptor thread did not stop by the shutdown deadline");
+        }
         if matches!(mode, ShutdownMode::Abort) {
+            // A listener failure can bypass the coordinator's drain signal.
+            ffi::factory_stop_compiler(factory.raw());
             self.pool.abort_connections();
+            self.stop_coordinator_serving(factory).await;
         } else {
             let drain = self.pool.drain_connections(mode);
             let drain_deadline = match (mode, stop_deadline) {
@@ -443,36 +617,48 @@ impl MultithreadRuntime {
             } else {
                 drain.await;
             }
+            self.coordinator_sessions.clear();
+            factory.sleep(Duration::ZERO).await;
         }
-        self.coordinator_sessions.clear();
-        // Turn the coordinator's KJ loop once so any closing coordinator-side RPC streams finish
-        // dropping before worker threads tear down.
-        factory.sleep(Duration::ZERO).await;
-        let pool = Arc::clone(&self.pool);
-        let _ = tokio::task::spawn_blocking(move || {
-            if matches!(mode, ShutdownMode::Abort) {
-                pool.abort_and_join();
-            } else {
-                pool.shutdown_until(stop_deadline);
-            }
-        })
-        .await;
+        let result = self.pool.stop_async(mode, stop_deadline).await;
+        if !matches!(mode, ShutdownMode::Abort) {
+            // Stop coordinator lazy compilation once worker teardown finishes so coordinator
+            // teardown cannot hang while keeping coordinator-hosted services available during
+            // graceful worker drain.
+            ffi::factory_stop_compiler(factory.raw());
+            self.stop_coordinator_serving(factory).await;
+        }
         self.shut_down = true;
+        result
     }
 }
 
 impl Drop for MultithreadRuntime {
     fn drop(&mut self) {
         if !self.shut_down {
-            // Fallback for early `?` failures in `start()` or task cancellation (e.g. `--watch`):
-            // drop coordinator background tasks first so `pump_alarms` closes the alarm channels
-            // and unblocks any worker waiting in `AlarmHub::schedule`, then abort and join all
-            // worker threads.
-            self.coordinator_sessions.clear();
-            if let Some(factory) = self.factory.upgrade() {
-                ffi::factory_clear_tasks(factory.raw());
+            // Fallback for early `?` failures in `start()` or task cancellation (`--watch` reloads
+            // flush buffered alarms via the pre-reload hook before `exec` without running `Drop`):
+            // stop accepting, close the schedule outbox and flush any buffered updates into
+            // `metadata.sqlite`, cancel coordinator loop sessions and `pump_alarms` so any worker
+            // awaiting an alarm update or inter-thread RPC unblocks immediately, then wait
+            // synchronously via `Condvar` (exiting via `cli_exit(1)` if any worker thread is wedged
+            // past the sticky stop deadline).
+            self.begin_draining();
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            if !self.acceptor.stop_sync(deadline) {
+                tracing::warn!("acceptor thread did not stop by the abort deadline");
             }
-            self.pool.abort_and_join();
+            self.coordinator_sessions.clear();
+            let _ = self.stop_serving.send_replace(true);
+            self.pump_task = None;
+            self.alarm_drain.drain(&self.server);
+            if let Some(factory) = self.factory.upgrade() {
+                ffi::factory_stop_compiler(factory.raw());
+                if !self.pool.is_idle() {
+                    ffi::factory_clear_tasks(factory.raw());
+                }
+            }
+            self.pool.stop_sync();
         }
     }
 }

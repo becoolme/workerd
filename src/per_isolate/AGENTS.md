@@ -52,12 +52,9 @@ at context creation, before any user code. C++ entry point:
   `expose_draining_reader`, and the internal-testing cloneable
   `CloneableTestBox` (`testing/cloneable-test-box.ts`, tested over RPC in
   `src/tests/serialization/`) under `expose_serialization_test_class`.
-- Under the `TS_URL` autogate, `main-post.ts` installs the TypeScript `URL` and
-  `URLSearchParams` (`url/`), which replace both C++ implementations; see
-  `url/AGENTS.md`.
-- Under the `TS_URL_PATTERN` autogate, `main-post.ts` installs the TypeScript
-  `URLPattern` (`urlpattern/`), which replaces both C++ implementations;
-  see `urlpattern/AGENTS.md`.
+- `main-post.ts` installs `URL` and `URLSearchParams` (`url/`), and
+  `URLPattern` (`urlpattern/`); see `url/AGENTS.md` and
+  `urlpattern/AGENTS.md`.
 - Under the `TS_TEXT_DECODER` autogate, `main-post.ts` installs the TypeScript
   `TextDecoder` (`text-decoder.ts`), a WebIDL layer over the static methods
   of the Rust `nativeOps('encoding').TextDecoderUtil`
@@ -67,20 +64,38 @@ at context creation, before any user code. C++ entry point:
   TS `TextDecoderStream` (`webstreams/encoding.ts`), `EventSource`, and
   `url/urlencoded.ts` also use this `TextDecoder` when `TS_TEXT_DECODER` is
   enabled.
-- Under the `TS_TEXT_ENCODER` autogate, `main-post.ts` installs the TypeScript
-  `TextEncoder` (`text-encoder.ts`), a WebIDL layer over the static methods
-  of the Rust `nativeOps('encoding').TextEncoderUtil`
-  (`src/rust/encoding/text_encoder.rs`),
-  which replaces the C++ class.
+- `main-post.ts` installs `TextEncoder` (`text-encoder.ts`), a WebIDL layer
+  over the static methods of the Rust `nativeOps('encoding').TextEncoderUtil`
+  (`src/rust/encoding/text_encoder.rs`).
 - `main.ts` installs `structuredClone()` (`structured-clone.ts`, a WebIDL
   layer over the native `nativeOps('serialization').structuredClone()`); its
   suite is in
   `src/tests/structured-clone/`, and its types in
   `types/defines/structured-clone.d.ts`.
+- `main.ts` installs `reportError()`, which calls the C++
+  `ServiceWorkerGlobalScope::reportError()` through
+  `nativeOps('util').reportError()`; its types are in
+  `types/defines/report-error.d.ts`. V8 would place a reported value
+  that has no stack of its own, such as a string, at the wrapper's
+  frame, so the C++ method takes the ErrorEvent's location from the
+  first frame outside the bootstrap instead. A value with a stack of
+  its own, such as an Error the bootstrap made, keeps V8's location,
+  the innermost frame of that stack. Its suite is
+  `src/workerd/api/tests/reporterror-test.js`.
 - Under the `TS_CLOUDFLARE_GLOBAL` autogate, the `Cloudflare` global is the
-  object `cloudflare-global.ts` makes, which replaces the C++ class's; see
-  `main.ts` for how it loads. Its `compatibilityFlags` is a frozen copy of
-  `nativeOps('bootstrap').getCompatFlags()`. `src/tests/cloudflare-global/AGENTS.md`
+  object `cloudflare-global.ts` makes, which replaces the C++ class's.
+  `main.ts` defines it as a lazy data property
+  (`nativeOps('bootstrap').defineLazyDataProperty()`), so the module loads
+  when the global is first read. Its `compatibilityFlags` is a frozen copy of
+  `nativeOps('bootstrap').getCompatFlags()`.
+  `src/tests/cloudflare-global/AGENTS.md` describes the behavior and keeps
+  the ledger of differences.
+- Under the `TS_SCHEDULER` autogate, the `scheduler` global is the object
+  `scheduler.ts` makes, which replaces the C++ class's. `main.ts` defines it
+  as a lazy data property
+  (`nativeOps('bootstrap').defineLazyDataProperty()`), so the module loads
+  when the global is first read. Its `wait()` is the WebIDL layer over the
+  native `nativeOps('scheduler').wait()`. `src/tests/scheduler/AGENTS.md`
   describes the behavior and keeps the ledger of differences.
 - `main-post.ts` defines `MessageChannel` and `MessagePort` (`messagechannel/`)
   under `expose_global_message_channel`, as lazy data properties
@@ -93,14 +108,20 @@ at context creation, before any user code. C++ entry point:
   must not read what user code can change, such as a constructor's
   `prototype`, which `extends` reads; see `EventTargetHeritage` in
   `messagechannel/messagechannel.ts`.
+- `main.ts` defines `crypto`, `scheduler`, `performance`, `caches` and
+  `Cloudflare` as lazy data properties of the global, as
+  `JSG_LAZY_INSTANCE_PROPERTY` did. `native-globals.ts` creates each value,
+  the C++ instance (`nativeOps('globals')`), when its global is first read,
+  except `scheduler` under the `TS_SCHEDULER` autogate and `Cloudflare`
+  under the `TS_CLOUDFLARE_GLOBAL` autogate, which the TypeScript modules
+  make.
 - `main.ts` installs `performance.now()` and `performance.timeOrigin`
   (`performance/`), which the C++ `Performance` class does not register, and
   `main-post.ts` names the getter as the flags say; see
   `performance/AGENTS.md`.
-- Under the `TS_ATOB_BTOA` autogate, `main-post.ts` installs the TypeScript
-  `atob()` and `btoa()` (`atob-btoa.ts`), which replace the C++ methods of
-  the global scope; see `src/tests/atob-btoa/AGENTS.md`. Their types are in
-  `types/defines/atob-btoa.d.ts`.
+- `main-post.ts` installs `atob()` and `btoa()` (`atob-btoa.ts`) on the
+  global scope's prototype; see `src/tests/atob-btoa/AGENTS.md`. Their types
+  are in `types/defines/atob-btoa.d.ts`.
 - Under the `TS_TIMERS` autogate, `main.ts` installs the TypeScript
   `setTimeout()`, `clearTimeout()`, `setInterval()`, `clearInterval()` and
   `queueMicrotask()` (`timers.ts`), and `main-post.ts`, under
@@ -110,15 +131,40 @@ at context creation, before any user code. C++ entry point:
   in `types/defines/timers.d.ts`, but for `setImmediate()` and
   `clearImmediate()`, which the global scope's `nodejs_compat_v2` override
   declares.
-- Under the `TS_NAVIGATOR` autogate, `main-post.ts` installs the `navigator`
-  global and the TypeScript `Navigator` (`navigator.ts`), which replace the
-  C++ ones, as data properties defined when the context is created.
+- Under `global_navigator`, `main-post.ts` installs the `navigator` global.
+  Under the `TS_NAVIGATOR` autogate it is the TypeScript one, with the
+  TypeScript `Navigator` (`navigator.ts`), which replace the C++ ones, made
+  when the context is created. Otherwise it is a lazy data property whose
+  C++ instance `native-globals.ts` makes on the first read.
   `src/tests/navigator/AGENTS.md` describes the behavior and keeps the
   ledger of differences.
+- Under `spec_compliant_property_attributes`, `main-post.ts` defines the
+  (still C++) `EventTarget` on the global scope's prototype and as an own
+  property of the global, which JSG cannot do for a nested type of the
+  parent `WorkerGlobalScope`.
+- Under the `TS_RPC_ENTRYPOINTS` autogate, `main-post.ts` loads
+  `entrypoints.ts`, whose `WorkerEntrypoint`, `DurableObject` and
+  `WorkflowEntrypoint` replace the C++ classes in `api/workers-module.h`.
+  They are not globals: the module exports them to C++, which reads them by
+  name (`EntrypointsBootstrap::getClass()`), so that
+  `cloudflare-internal:workers` hands them out and
+  `api::getEntrypointClasses()` gives them to the runtime, which recognizes a
+  Worker's exported class by which of these constructors the class's own
+  prototype chain reaches. `nativeOps('entrypoints')` checks the `ctx`
+  argument as the C++ constructors' parameter types do.
+  See `src/tests/entrypoints/AGENTS.md`.
+- Under `nodejs_compat_v2`, `main-post.ts` defines `Buffer` and `process` as
+  lazy data properties of the global, as `JSG_INSTANCE_PROPERTY` made them
+  native data properties before. `node-globals.ts` resolves each one's
+  module (`nativeOps('globals')`) when that global is first read. V8 then
+  holds the value, or what user code assigned, as a data property of the
+  global, so a startup snapshot carries it with the context.
 - EventTarget subclasses reach the (still C++) EventTarget they extend only
   through `events/event-target-internals`; see `events/AGENTS.md`.
 - Files are auto-discovered (`BUILD.bazel` and `tsconfig.json` both glob
-  `**/*.ts`). No registration needed for new files.
+  `**/*.ts`). No registration needed for new files. A file can't share its
+  name with a directory, such as `crypto.ts` beside `crypto/`: their
+  outputs in the bundle would clash.
 - Local convention: no copyright headers in this directory's bootstrap
   scripts (deviation from the repo-wide new-file rule; keep consistent).
 - `public-types.d.ts` lists the declarations the bootstrap contributes to
@@ -177,6 +223,12 @@ returns it from `Worker::Api::getEmbedderBootstrap()`.
      held to this rule.
 
   The failure names what changed, such as `Array.prototype.foo: added`.
+- **WebIDL sequences**: convert an iterable argument to a `sequence<T>`
+  with `forEachOfIterable()` from `webidl-iterable`, which steps the
+  iterator as WebIDL does, not as `for...of` does, nor as C++ JSG's
+  `jsg::Sequence` does (`jsg-sequence.ts`, below). Readable
+  streams step one pull at a time, so `webstreams/readable.ts` keeps its
+  own steps.
 - **JSG property capture trap**: readonly JSG properties live on the
   PROTOTYPE only under modern compat
   (`workers_api_getters_setters_on_prototype`, default-on 2022-01-31).

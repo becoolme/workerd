@@ -14,12 +14,6 @@
 //   scopes. A process-global watchdog samples the JS thread's CPU every 5 ms and terminates the
 //   isolate through V8 once the budget is spent, so IoContext reports `EXCEEDED_CPU` and the
 //   exception carries `CPU_LIMIT_DETAIL_ID`.
-// - Memory: a per-isolate V8 JavaScript heap limit, plus a near-heap-limit callback that
-//   blames the running invocation and terminates it instead of letting V8 abort the process.
-//   V8's external memory -- ArrayBuffer and WebAssembly backing stores, plus the accounting
-//   workerd applies to subrequests -- counts toward the same budget, checked at each JavaScript
-//   turn boundary because V8's own heap limit does not cover it. SQLite (Durable Object storage)
-//   and other native allocations are not counted; see `memoryMb` in `workerd.capnp`.
 // - Subrequests: a per-invocation count checked before each outbound subrequest, throwing
 //   `Error: Too many subrequests.` before the request has any effect.
 // - Outbound connections: a per-invocation cap on how many outbound subrequests are in flight at
@@ -34,8 +28,12 @@
 //   cost to bootstrap its isolate before any Worker code runs, and charging that to the Worker
 //   would fail it long before 1 second of its own work.
 //
-// Zero always means "unlimited". A Worker with every dimension at zero keeps the `Null*`
-// enforcers and behaves exactly as an unmodified workerd.
+// Zero always means "unlimited". A Worker with every dimension at zero keeps upstream's enforcers
+// and behaves exactly as an unmodified workerd.
+//
+// Memory (`limits.memoryMb`) is upstream's: `SingleTenantIsolateLimitEnforcer` and
+// `SingleTenantLimitEnforcer` enforce it. The enforcers here wrap upstream's pair and delegate the
+// memory pieces to them, so a Worker with both CPU and memory limits gets both.
 //
 // Everything here is standalone-server policy, deliberately kept out of the shared I/O core: the
 // shared code only calls the generic `LimitEnforcer` / `IsolateLimitEnforcer` hooks.
@@ -62,10 +60,10 @@ namespace jsg {
 class IsolateLiveness;
 }  // namespace jsg
 
-// The `limits` group of a config Worker. 0 means the dimension is unlimited.
+// The OF dimensions of a config Worker's `limits` group (memory is upstream's). 0 means the
+// dimension is unlimited.
 struct OfWorkerLimits {
   uint32_t cpuMs = 0;
-  uint32_t memoryMb = 0;
   uint32_t subRequests = 0;
   uint32_t outboundConnections = 0;
 
@@ -74,9 +72,9 @@ struct OfWorkerLimits {
     return cpuMs != 0 || subRequests != 0 || outboundConnections != 0;
   }
 
-  // Whether any limit is configured. When false the Worker keeps the `Null*` enforcers.
+  // Whether any OF limit is configured. When false the Worker keeps upstream's enforcers.
   bool any() const {
-    return cpuMs != 0 || memoryMb != 0 || subRequests != 0 || outboundConnections != 0;
+    return hasInvocationLimits();
   }
 };
 
@@ -88,30 +86,19 @@ constexpr uint32_t ofLowerOf(uint32_t a, uint32_t b) {
 
 constexpr OfWorkerLimits ofLowerOf(OfWorkerLimits a, OfWorkerLimits b) {
   return {.cpuMs = ofLowerOf(a.cpuMs, b.cpuMs),
-    .memoryMb = ofLowerOf(a.memoryMb, b.memoryMb),
     .subRequests = ofLowerOf(a.subRequests, b.subRequests),
     .outboundConnections = ofLowerOf(a.outboundConnections, b.outboundConnections)};
 }
 
-// The memory budget in bytes, 0 when unlimited. Cannot overflow: `memoryMb` is 32 bits.
-uint64_t ofMemoryLimitBytes(uint32_t memoryMb);
-
-// Whether a heap snapshot is over the configured memory budget, counting V8's external memory
-// (ArrayBuffer and WebAssembly backing stores, plus the adjustment workerd applies to subrequests)
-// alongside the committed JavaScript heap. 0 means unlimited. Written so the addition of the two
-// sizes cannot overflow.
-bool ofMemoryBudgetExceeded(uint32_t memoryMb, uint64_t heapBytes, uint64_t externalBytes);
-
 // Cloudflare's documented Worker startup limit: 1 second of CPU per startup entry point. Not
 // configurable, and only enforced for a Worker that runs on the enforcing enforcer (any configured
-// `limits` dimension, or a dynamic worker): an unlimited static Worker keeps the null enforcers and
+// OF `limits` dimension, or a dynamic worker): any other static Worker keeps upstream's enforcers and
 // therefore unmodified workerd behavior.
 constexpr kj::Duration OF_STARTUP_CPU_BUDGET = 1000 * kj::MILLISECONDS;
 
-// The stable exceptions Cloudflare's embedder throws for these limits. Both are `Error`s carrying
-// the detail id that turns a termination into the matching `EventOutcome`.
+// The stable exception Cloudflare's embedder throws for the CPU limit: an `Error` carrying the
+// detail id that turns a termination into the matching `EventOutcome`.
 kj::Exception ofCpuLimitException();
-kj::Exception ofMemoryLimitException();
 // A startup overrun. Carries `CPU_LIMIT_DETAIL_ID`, like the per-invocation exception, so the
 // failure maps to Cloudflare's exceeded-CPU outcome (HTTP 1102) wherever it is reported.
 kj::Exception ofStartupCpuLimitException();
@@ -121,9 +108,7 @@ class OfInvocationLimitState;
 // The isolate-level state one isolate shares with its invocations.
 //
 // The isolate enforcer owns it along with the isolate; every request enforcer holds a reference.
-// `currentInvocation` is only read and written while the isolate lock is held (the heap callback
-// runs on the allocating JS thread), so a raw pointer is enough there. The termination counter is
-// atomic because the watchdog thread increments it.
+// The termination counter is atomic because the watchdog thread increments it.
 class OfIsolateLimitState final: public kj::AtomicRefcounted {
  public:
   OfIsolateLimitState();
@@ -149,25 +134,8 @@ class OfIsolateLimitState final: public kj::AtomicRefcounted {
   // kill the next one.
   void cancelPendingLimitTerminations();
 
-  // The invocation whose JS turn is running, or null between turns.
-  void setCurrentInvocation(OfInvocationLimitState& invocation);
-  void clearCurrentInvocation(OfInvocationLimitState& invocation);
-
-  // Called by the near-heap-limit callback: flags the heap, blames the running invocation if
-  // any, and terminates the isolate.
-  void condemnMemory(v8::Isolate* isolate);
-
-  bool hasExcessivelyExceededHeapLimit() const {
-    return heapLimitHit.load(std::memory_order_relaxed);
-  }
-  void clearHeapLimit() {
-    heapLimitHit.store(false, std::memory_order_relaxed);
-  }
-
  private:
   kj::MutexGuarded<kj::Maybe<kj::Arc<const jsg::IsolateLiveness>>> liveness;
-  std::atomic<OfInvocationLimitState*> currentInvocation{nullptr};
-  std::atomic<bool> heapLimitHit{false};
   std::atomic<uint32_t> pendingLimitTerminations{0};
 };
 
@@ -180,13 +148,9 @@ class OfInvocationLimitState final: public kj::AtomicRefcounted {
   // Marks the invocation as over its CPU budget. `requestTermination` is false when the budget
   // ran out between turns, where terminating would leave V8's flag set for the next turn.
   void markCpuExceeded(bool requestTermination);
-  void markMemoryExceeded(bool requestTermination);
 
   bool cpuExceeded() const {
     return cpuExceededFlag.load(std::memory_order_relaxed);
-  }
-  bool memoryExceeded() const {
-    return memoryExceededFlag.load(std::memory_order_relaxed);
   }
 
   // The outcome to report, or none when this invocation has not exceeded a limit.
@@ -200,7 +164,6 @@ class OfInvocationLimitState final: public kj::AtomicRefcounted {
  private:
   kj::Own<OfIsolateLimitState> isolateState;
   std::atomic<bool> cpuExceededFlag{false};
-  std::atomic<bool> memoryExceededFlag{false};
 };
 
 // Bounds how many outbound connections one invocation may have in flight.
@@ -300,10 +263,13 @@ class OfLimitWatchdog final {
   kj::Maybe<kj::Own<kj::Thread>> thread;
 };
 
-// The `LimitEnforcer` of one invocation of a limited Worker.
+// The `LimitEnforcer` of one invocation of a limited Worker. `inner` is upstream's enforcer for the
+// same invocation (memory); every hook that concerns memory is forwarded to it. Tests may omit it.
 class OfLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
  public:
-  OfLimitEnforcer(OfWorkerLimits limits, kj::Own<OfIsolateLimitState> isolateState);
+  OfLimitEnforcer(OfWorkerLimits limits,
+      kj::Own<OfIsolateLimitState> isolateState,
+      kj::Maybe<kj::Own<LimitEnforcer>> inner = kj::none);
 
   // ---------------------------------------------------------------------------
   // LimitEnforcer
@@ -326,14 +292,14 @@ class OfLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
   kj::Duration consumeTimeElapsedForPeriodicLogging() override {
     return 0 * kj::SECONDS;
   }
-  size_t getSqliteMemoryUsage() const override {
-    return 0;
-  }
+  size_t getSqliteMemoryUsage() const override;
 
  private:
   // A nested class, so it can call the private endJs().
   class JsScope;
 
+  // The OF part of enterJs(): CPU accounting and the stable-exception check.
+  kj::Own<void> enterOfJs();
   // Throws this invocation's stable limit exception if it has exceeded one.
   void throwIfExceeded();
   // Bills the turn that just ended and clears the per-turn state.
@@ -343,6 +309,7 @@ class OfLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
   const OfWorkerLimits limits;
   kj::Own<OfIsolateLimitState> isolateState;
   kj::Own<OfInvocationLimitState> invocation;
+  kj::Maybe<kj::Own<LimitEnforcer>> inner;
 
   // The invocation's outbound-connection slots, when the dimension is limited.
   kj::Maybe<kj::Own<OfOutboundConnections>> outboundConnections;
@@ -357,11 +324,12 @@ class OfLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
   kj::Maybe<OfLimitWatchdog::Token> token;
 };
 
-// The `IsolateLimitEnforcer` of a Worker with at least one limit. Every dimension it does not
-// implement keeps the same defaults the unlimited enforcer has.
+// The `IsolateLimitEnforcer` of a Worker with at least one OF limit. It adds the startup CPU budget
+// and the isolate liveness the watchdog needs, and forwards everything else -- the heap limit, its
+// condemnation and upstream's lazy-start guard -- to `inner`, upstream's enforcer for the isolate.
 class OfIsolateLimitEnforcer final: public IsolateLimitEnforcer {
  public:
-  OfIsolateLimitEnforcer(uint32_t memoryMb, kj::Own<OfIsolateLimitState> state);
+  OfIsolateLimitEnforcer(kj::Own<IsolateLimitEnforcer> inner, kj::Own<OfIsolateLimitState> state);
 
   // ---------------------------------------------------------------------------
   // IsolateLimitEnforcer
@@ -379,34 +347,32 @@ class OfIsolateLimitEnforcer final: public IsolateLimitEnforcer {
       jsg::Lock& lock, kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const override;
   kj::Own<void> enterInspectorJs(
       jsg::Lock& lock, kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const override;
-  void completedRequest(kj::StringPtr) const override {}
+  void completedRequest(kj::StringPtr id) const override {
+    inner->completedRequest(id);
+  }
   bool exitJs(jsg::Lock& lock) const override;
-  void reportMetrics(IsolateObserver&) const override {}
-  kj::Maybe<size_t> checkPbkdfIterations(jsg::Lock&, size_t) const override {
-    return kj::none;
+  void reportMetrics(IsolateObserver& metrics) const override {
+    inner->reportMetrics(metrics);
+  }
+  kj::Maybe<size_t> checkPbkdfIterations(jsg::Lock& lock, size_t iterations) const override {
+    return inner->checkPbkdfIterations(lock, iterations);
   }
   bool hasExcessivelyExceededHeapLimit() const override;
   const TrackedWasmInstanceList& getTrackedWasmInstances() const override {
-    return trackedWasmInstances;
+    return inner->getTrackedWasmInstances();
   }
 
  private:
-  // Condemns the running invocation and gives V8 emergency headroom so it can unwind instead of
-  // aborting the process.
-  static size_t onNearHeapLimit(void* data, size_t currentHeapLimit, size_t initialHeapLimit);
-
   // Opens one startup scope under the isolate's startup CPU budget. Shared by
   // `enterStartupJs()` and `enterStartupPython()`. Throws (and records the error in
   // `limitErrorOrTime`) when the budget is already spent or cannot be measured.
   kj::Own<void> enterStartupScope(
       kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const;
 
-  const uint32_t memoryMb;
+  kj::Own<IsolateLimitEnforcer> inner;
   // Mutable: the startup scopes are opened from the const `enterStartupJs()` / `enterStartupPython()`
   // overrides, and they must hold a reference to the state sharing the startup budget.
   mutable kj::Own<OfIsolateLimitState> state;
-  v8::Isolate* isolate = nullptr;
-  TrackedWasmInstanceList trackedWasmInstances;
 };
 
 }  // namespace workerd

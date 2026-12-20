@@ -22,7 +22,8 @@
 import type { NavigatorExports } from './navigator';
 import type { TimersExports } from './timers';
 
-const { ObjectDefineProperties, ObjectGetPrototypeOf } = primordials;
+const { EventTarget, ObjectDefineProperties, ObjectGetPrototypeOf } =
+  primordials;
 
 const { defineLazyDataProperty } = nativeOps('bootstrap');
 
@@ -36,6 +37,36 @@ const globalPrototype = ObjectGetPrototypeOf(globalThis) as object;
 
 // main.ts installed performance.now() and performance.timeOrigin.
 require('performance/now').nameGetterIfFlagged();
+
+// EventTarget, a nested type of WorkerGlobalScope, is on that prototype
+// whatever the flags. Under spec_compliant_property_attributes it is also
+// defined as JSG_NESTED_TYPE would define it on the leaf global scope: on the
+// global scope's prototype, with all three attributes true, and as an own
+// property of the global, non-enumerable per Web IDL. JSG cannot do this
+// itself, since V8's FunctionTemplate::Inherit() does not propagate the parent
+// type's instance-template properties.
+if (compatFlags['spec_compliant_property_attributes']) {
+  ObjectDefineProperties(globalPrototype, {
+    __proto__: null,
+    EventTarget: {
+      __proto__: null,
+      configurable: true,
+      enumerable: true,
+      writable: true,
+      value: EventTarget,
+    },
+  });
+  ObjectDefineProperties(globalThis, {
+    __proto__: null,
+    EventTarget: {
+      __proto__: null,
+      configurable: true,
+      enumerable: false,
+      writable: true,
+      value: EventTarget,
+    },
+  });
+}
 
 if (
   autogates['ts-web-streams'] ||
@@ -141,10 +172,11 @@ if (autogates['ts-text-decoder']) {
   }
 }
 
-// The TypeScript TextEncoder replaces the C++ one on the global, keeping the
-// property's place. The C++ class stays registered for primordials.ts, which
-// captures it before main.ts runs. The module reads the flags as it loads.
-if (autogates['ts-text-encoder']) {
+// TextEncoder, installed as JSG_NESTED_TYPE installs a global class: on the
+// global scope's prototype, with all three attributes true, and under
+// spec_compliant_property_attributes also as an own property of the global,
+// non-enumerable per Web IDL. The module reads the flags as it loads.
+{
   const { TextEncoder } = require('text-encoder');
   removeToStringTagUnlessFlagged(TextEncoder.prototype);
   ObjectDefineProperties(globalPrototype, {
@@ -171,11 +203,10 @@ if (autogates['ts-text-encoder']) {
   }
 }
 
-// The TypeScript URL and URLSearchParams replace the C++ ones, which
-// global-scope.h then leaves out. Installed as WebIDL installs an interface:
-// own, non-enumerable properties of the global, and not on its prototype. The
+// URL and URLSearchParams, installed as WebIDL installs an interface: own,
+// non-enumerable properties of the global, and not on its prototype. The
 // module reads the flags as it loads, the url_standard backend among them.
-if (autogates['ts-url']) {
+{
   const {
     URL,
     URLSearchParams,
@@ -205,10 +236,9 @@ if (autogates['ts-url']) {
   });
 }
 
-// The TypeScript URLPattern replaces the C++ ones, which global-scope.h then
-// leaves out, installed as URL is. The module reads the flags as it loads,
+// URLPattern, installed as URL is. The module reads the flags as it loads,
 // the urlpattern_standard parser among them.
-if (autogates['ts-url-pattern']) {
+{
   const { URLPattern } = require('urlpattern/urlpattern');
   removeToStringTagUnlessFlagged(URLPattern.prototype);
   ObjectDefineProperties(globalThis, {
@@ -256,12 +286,10 @@ if (autogates['ts-timers']) {
   }
 }
 
-// The TypeScript atob() and btoa() replace the C++ methods, which
-// global-scope.h then leaves out. Installed where JSG_METHOD installs those,
-// in its order and with the same attributes whatever the flags: on the global
-// scope's prototype, with all three true. The module reads the flags as it
-// loads.
-if (autogates['ts-atob-btoa']) {
+// atob() and btoa(), installed as JSG_METHOD installs a method, with the same
+// attributes whatever the flags: on the global scope's prototype, with all
+// three true, btoa first. The module reads the flags as it loads.
+{
   const { atob, btoa } = require('atob-btoa');
   ObjectDefineProperties(globalPrototype, {
     __proto__: null,
@@ -282,48 +310,69 @@ if (autogates['ts-atob-btoa']) {
   });
 }
 
-// The `navigator` global and the TypeScript Navigator replace the C++ ones,
-// which global-scope.h then leaves out. Each is the data property that JSG
-// defines for the C++ one: `navigator` is the global's own property;
-// `Navigator` is where JSG_NESTED_TYPE puts a class, and under
+// The `navigator` global, a writable, enumerable, configurable own data
+// property of the global. Under the ts-navigator autogate, it and the
+// TypeScript Navigator replace the C++ ones, which global-scope.h then leaves
+// out, and the navigator is made here, as the context is created: `Navigator`
+// is where JSG_NESTED_TYPE puts a class, and under
 // spec_compliant_property_attributes also a non-enumerable own property of
-// the global. The navigator is made here, as the context is created, rather
-// than on first read. The module reads the flags as it loads.
-if (autogates['ts-navigator'] && compatFlags['global_navigator']) {
-  const { Navigator, createNavigator }: NavigatorExports = require('navigator');
-  removeToStringTagUnlessFlagged(Navigator.prototype);
-  ObjectDefineProperties(globalThis, {
-    __proto__: null,
-    navigator: {
-      __proto__: null,
-      configurable: true,
-      enumerable: true,
-      writable: true,
-      value: createNavigator(),
-    },
-  });
-  ObjectDefineProperties(globalPrototype, {
-    __proto__: null,
-    Navigator: {
-      __proto__: null,
-      configurable: true,
-      enumerable: true,
-      writable: true,
-      value: Navigator,
-    },
-  });
-  if (compatFlags['spec_compliant_property_attributes']) {
+// the global. The module reads the flags as it loads.
+if (compatFlags['global_navigator']) {
+  if (autogates['ts-navigator']) {
+    const {
+      Navigator,
+      createNavigator,
+    }: NavigatorExports = require('navigator');
+    removeToStringTagUnlessFlagged(Navigator.prototype);
     ObjectDefineProperties(globalThis, {
+      __proto__: null,
+      navigator: {
+        __proto__: null,
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: createNavigator(),
+      },
+    });
+    ObjectDefineProperties(globalPrototype, {
       __proto__: null,
       Navigator: {
         __proto__: null,
         configurable: true,
-        enumerable: false,
+        enumerable: true,
         writable: true,
         value: Navigator,
       },
     });
+    if (compatFlags['spec_compliant_property_attributes']) {
+      ObjectDefineProperties(globalThis, {
+        __proto__: null,
+        Navigator: {
+          __proto__: null,
+          configurable: true,
+          enumerable: false,
+          writable: true,
+          value: Navigator,
+        },
+      });
+    }
+  } else {
+    // The C++ Navigator, whose class global-scope.h registers as a nested
+    // type under the same flag. A lazy data property, as
+    // JSG_LAZY_INSTANCE_PROPERTY defined it: native-globals.ts makes the
+    // instance on the first read, so a Worker that never reads it does not
+    // pay for it.
+    defineLazyDataProperty(globalThis, 'navigator', 'native-globals', true);
   }
+}
+
+// WorkerEntrypoint, DurableObject and WorkflowEntrypoint replace the C++
+// classes, which workers-module.h then leaves out. They are no globals:
+// the runtime reads them from the module's exports, for
+// cloudflare-internal:workers (EntrypointsModule) and
+// api::getEntrypointClasses(). The module reads the flags as it loads.
+if (autogates['ts-rpc-entrypoints']) {
+  require('entrypoints');
 }
 
 // Internal-only: a cloneable class for testing the serialization protocol
@@ -344,6 +393,12 @@ if (compatFlags['expose_serialization_test_class']) {
 }
 
 if (compatFlags['nodejs_compat_v2']) {
+  // `Buffer` and `process` are lazy data properties of the global, writable,
+  // enumerable and configurable, as JSG_INSTANCE_PROPERTY's native data
+  // properties were. node-globals.ts resolves each one's module when that
+  // global is first read.
+  defineLazyDataProperty(globalThis, 'Buffer', 'node-globals', true);
+  defineLazyDataProperty(globalThis, 'process', 'node-globals', true);
   ObjectDefineProperties(globalThis, {
     __proto__: null,
     global: {

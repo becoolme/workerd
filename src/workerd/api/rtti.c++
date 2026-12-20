@@ -35,9 +35,7 @@
 #include <workerd/api/trace.h>
 #include <workerd/api/tracing.h>
 #include <workerd/api/unsafe.h>
-#include <workerd/api/url-standard.h>
-#include <workerd/api/urlpattern-standard.h>
-#include <workerd/api/urlpattern.h>
+#include <workerd/api/url.h>
 #include <workerd/api/worker-loader.h>
 #include <workerd/api/worker-rpc.h>
 #include <workerd/api/workers-module.h>
@@ -73,9 +71,6 @@
   F("streams", EW_STREAMS_ISOLATE_TYPES)                                                           \
   F("trace", EW_TRACE_ISOLATE_TYPES)                                                               \
   F("url", EW_URL_ISOLATE_TYPES)                                                                   \
-  F("url-standard", EW_URL_STANDARD_ISOLATE_TYPES)                                                 \
-  F("url-pattern", EW_URLPATTERN_ISOLATE_TYPES)                                                    \
-  F("url-pattern-standard", EW_URLPATTERN_STANDARD_ISOLATE_TYPES)                                  \
   F("websocket", EW_WEBSOCKET_ISOLATE_TYPES)                                                       \
   F("sql", EW_SQL_ISOLATE_TYPES)                                                                   \
   F("sockets", EW_SOCKETS_ISOLATE_TYPES)                                                           \
@@ -154,12 +149,6 @@ struct EncoderModuleRegistryImpl {
     TypeScriptModuleContents contents(module.getTsDeclaration());
     ModuleInfo info(module.getName(), module.getType(), kj::mv(contents));
     modules.add(kj::mv(info));
-  }
-
-  void addBuiltinModule(kj::StringPtr specifier,
-      jsg::ModuleRegistry::ModuleCallback callback,
-      jsg::ModuleRegistry::Type type = jsg::ModuleRegistry::Type::BUILTIN) {
-    // TODO(soon): Implement this function
   }
 
   template <typename T>

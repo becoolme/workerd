@@ -28,6 +28,7 @@ use crate::bridge::ffi;
 use crate::channels::ActorClass;
 use crate::channels::ActorClassChannel;
 use crate::channels::Channel;
+use crate::channels::CompiledPin;
 use crate::channels::DynamicSource;
 use crate::channels::Frankenvalue;
 use crate::channels::NewActor;
@@ -46,31 +47,46 @@ use crate::worker::WorkerService;
 pub struct WorkerLoaderNamespace {
     server: Weak<Server>,
     name: String,
-    /// The cap on live workers, from `workerLoader.maxWorkers`; 0 means unbounded.
+    memory_limit_mb: u32,
+    /// The cap on live workers, from `workerLoader.maxWorkers` (OF fork); 0 means unbounded.
     max_workers: u32,
     /// The workers the namespace owns a slot for: every stub it has created and not yet
     /// released. `load()` rejects a new worker once this reaches `max_workers`.
     live: Cell<usize>,
-    /// The named workers. A worker that aborts its isolate leaves the map, so the next load under
-    /// its name compiles afresh. Unnamed workers are owned by their JS handles alone.
-    isolates: RefCell<HashMap<String, Rc<WorkerStub>>>,
+    next_id: Cell<u64>,
+    /// The named workers, keyed by name and paired with a monotonic instance id so a deferred
+    /// abort from a condemned stub never evicts a newer replacement. Unnamed workers are owned by
+    /// their JS handles alone.
+    isolates: RefCell<HashMap<String, (u64, Rc<WorkerStub>)>>,
 }
 
 impl WorkerLoaderNamespace {
     /// `name` is the binding's name, for error logging.
     #[must_use]
-    pub fn new(server: Weak<Server>, name: String, max_workers: u32) -> Rc<Self> {
+    pub fn new(
+        server: Weak<Server>,
+        name: String,
+        memory_limit_mb: u32,
+        max_workers: u32,
+    ) -> Rc<Self> {
         Rc::new(Self {
             server,
             name,
+            memory_limit_mb,
             max_workers,
             live: Cell::new(0),
+            next_id: Cell::new(0),
             isolates: RefCell::new(HashMap::new()),
         })
     }
 
+    #[must_use]
+    pub const fn memory_limit_mb(&self) -> u32 {
+        self.memory_limit_mb
+    }
+
     /// Loads (or, under a `name` already loaded, finds) a dynamic worker. `limits` is the
-    /// loading worker's `limits` group, the ceiling the source's `code.limits` may tighten.
+    /// loading worker's `limits`, the ceiling the source's `code.limits` may tighten.
     pub fn load(
         self: &Rc<Self>,
         name: Option<&str>,
@@ -85,15 +101,28 @@ impl WorkerLoaderNamespace {
         // An isolate's name is never keyed on nor shown to the app; it is for error logs.
         let stub = match name {
             Some(name) => {
-                if let Some(stub) = self.isolates.borrow().get(name) {
-                    return Ok(Rc::clone(stub));
+                let existing = self
+                    .isolates
+                    .borrow()
+                    .get(name)
+                    .map(|(_, stub)| Rc::clone(stub));
+                if let Some(stub) = existing {
+                    if !stub.is_condemned() {
+                        return Ok(stub);
+                    }
+                    self.isolates.borrow_mut().remove(name);
                 }
                 self.check_quota(name)?;
+                let id = self.next_id.get();
+                self.next_id.set(id + 1);
                 let namespace = Rc::downgrade(self);
                 let key = name.to_owned();
                 let on_abort: Box<dyn Fn()> = Box::new(move || {
                     if let Some(namespace) = namespace.upgrade() {
-                        namespace.isolates.borrow_mut().remove(&key);
+                        let mut isolates = namespace.isolates.borrow_mut();
+                        if isolates.get(&key).is_some_and(|(cur, _)| *cur == id) {
+                            isolates.remove(&key);
+                        }
                     }
                 });
                 let stub = WorkerStub::new(
@@ -101,13 +130,14 @@ impl WorkerLoaderNamespace {
                     Weak::clone(&self.server),
                     format!("{}:{name}", self.name),
                     source,
+                    self.memory_limit_mb,
                     Some(on_abort),
                     self.quota_release(),
                     limits,
                 );
                 self.isolates
                     .borrow_mut()
-                    .insert(name.to_owned(), Rc::clone(&stub));
+                    .insert(name.to_owned(), (id, Rc::clone(&stub)));
                 stub
             }
             None => {
@@ -117,6 +147,7 @@ impl WorkerLoaderNamespace {
                     Weak::clone(&self.server),
                     format!("{}:dynamic:{:032x}", self.name, rand::random::<u128>()),
                     source,
+                    self.memory_limit_mb,
                     None,
                     self.quota_release(),
                     limits,
@@ -139,7 +170,7 @@ impl WorkerLoaderNamespace {
 
     /// Drops every loaded worker's links, as the server does its own at teardown.
     pub fn unlink(&self) {
-        for stub in self.isolates.borrow().values() {
+        for (_, stub) in self.isolates.borrow().values() {
             stub.unlink();
         }
     }
@@ -185,11 +216,16 @@ impl WorkerStub {
     /// `unlink()` or drop. The stub's startup compiles the worker from its source (which the
     /// factory fetches) and links it. `limits` is the loading worker's `limits` group, the
     /// ceiling the source's `code.limits` may tighten.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "upstream's stub inputs plus the OF fork's quota release and limits"
+    )]
     fn new(
         factory: Rc<Factory>,
         server: Weak<Server>,
         isolate_name: String,
         source: KjOwn<DynamicSource>,
+        memory_limit_mb: u32,
         on_abort: Option<Box<dyn Fn()>>,
         on_release: Box<dyn FnOnce()>,
         limits: ffi::WorkerLimits,
@@ -207,6 +243,7 @@ impl WorkerStub {
             factory,
             isolate_name,
             source,
+            memory_limit_mb,
             server,
             abort_isolate,
             limits,
@@ -230,6 +267,12 @@ impl WorkerStub {
     /// Resolves once the worker has started; fails with the startup error.
     pub fn startup(&self) -> Shared<LocalBoxFuture<'static, Result<Rc<WorkerService>>>> {
         self.startup.clone()
+    }
+
+    /// Whether the started worker's isolate has exceeded its V8 heap limit.
+    #[must_use]
+    pub fn is_condemned(&self) -> bool {
+        self.service().is_ok_and(|service| service.is_condemned())
     }
 
     /// The started worker, once startup has resolved.
@@ -381,10 +424,21 @@ impl DynamicActorClass {
 }
 
 impl ActorClass for DynamicActorClass {
-    fn when_ready(&self) -> LocalBoxFuture<'_, Result<()>> {
+    fn start_recycle(&self) {
+        if let Ok(worker) = self.stub.service()
+            && worker.is_condemned()
+        {
+            worker.abort_facets();
+        }
+    }
+
+    fn when_ready(&self) -> LocalBoxFuture<'_, Result<Option<CompiledPin>>> {
         Box::pin(async move {
-            self.stub.startup().await?;
-            self.inner().map(drop)
+            if self.stub.startup().await?.is_condemned() {
+                return Err(kj::overloaded!("Worker has exceeded memory limit."));
+            }
+            self.inner()?;
+            Ok(None)
         })
     }
 

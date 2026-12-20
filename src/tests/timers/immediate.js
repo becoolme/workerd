@@ -5,10 +5,10 @@
 // setImmediate() and clearImmediate(), which are globals under
 // nodejs_compat_v2. Without it, each test only checks that they are absent.
 
-import { ok, strictEqual, throws } from 'node:assert';
+import { ok, strictEqual } from 'node:assert';
 import timers from 'node:timers';
-import { afterTimer, noop, notOfType, recorder } from 'helpers';
-import { nodeJsCompatV2, substituteNullOnTypeError } from 'which-impl';
+import { afterTimer, noop, recorder } from 'helpers';
+import { nodeJsCompatV2 } from 'which-impl';
 
 export const returnsAnImmediate = {
   test() {
@@ -41,7 +41,6 @@ export const immediatesCallTheirCallback = {
     const argument = {};
     const order = [];
     const { calls, called, callback } = recorder();
-    setTimeout(() => order.push('timeout'), 1);
     setImmediate(
       function (...args) {
         order.push('immediate');
@@ -50,6 +49,7 @@ export const immediatesCallTheirCallback = {
       argument,
       2
     );
+    setTimeout(() => order.push('timeout'), 1);
     const { self, args } = await called;
     strictEqual(self, globalThis);
     strictEqual(args.length, 2);
@@ -89,17 +89,9 @@ export const clearImmediateTakesAnImmediate = {
     }
     clearImmediate(undefined);
     clearImmediate(null);
-    // Anything else throws, or under substitute_null_on_type_error, which
-    // dates before 2022-06-01 have, is taken as null.
+    // Like Node.js, anything else is ignored.
     for (const value of [0, 1, 'x', {}, [], noop, Symbol(), 1n, true]) {
-      if (substituteNullOnTypeError) {
-        strictEqual(clearImmediate(value), undefined);
-      } else {
-        throws(() => clearImmediate(value), {
-          name: 'TypeError',
-          message: notOfType('clearImmediate', 'Immediate'),
-        });
-      }
+      strictEqual(clearImmediate(value), undefined);
     }
   },
 };
