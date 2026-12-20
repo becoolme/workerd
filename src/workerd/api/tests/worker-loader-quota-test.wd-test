@@ -11,6 +11,7 @@ const unitTests :Workerd.Config = (
         bindings = [
           (name = "one", workerLoader = (maxWorkers = 1)),
           (name = "two", workerLoader = (maxWorkers = 2)),
+          (name = "unnamed", workerLoader = (maxWorkers = 1)),
         ],
       )
     ),

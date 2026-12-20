@@ -59,6 +59,12 @@ jobs:
           } >> "$GITHUB_ENV"
           df -h /
 
+      # Ubuntu pipes core dumps to apport, which runs even under RLIMIT_CORE=0; a process that
+      # SIGQUIT ends then outlives the REPL terminal test's 10 s deadline. Plain `core` files
+      # obey the limit.
+      - name: Disable apport core dumps
+        run: echo core | sudo tee /proc/sys/kernel/core_pattern
+
       - name: Install Bazelisk
         run: |
           set -euo pipefail
@@ -69,8 +75,10 @@ jobs:
           sudo install -m 0755 /tmp/bazelisk /usr/local/bin/bazel
           bazel version | head -3
 
-      - name: Cache Bazel actions
-        uses: actions/cache@v6
+      # Restore and save separately: `actions/cache` skips the save when the job fails, and a
+      # failing test would then leave the next run cold.
+      - name: Restore Bazel cache
+        uses: actions/cache/restore@v6
         with:
           path: ~/bazel-disk-cache
           key: bazel-test-${{ runner.os }}-linux-x64-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'build/ci.bazelrc') }}
@@ -105,3 +113,10 @@ jobs:
             find "$HOME/bazel-disk-cache" -size +100M -type f -delete || true
             du -sh "$HOME/bazel-disk-cache" || true
           fi
+
+      - name: Save Bazel cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: ~/bazel-disk-cache
+          key: bazel-test-${{ runner.os }}-linux-x64-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'build/ci.bazelrc') }}-${{ github.run_id }}
