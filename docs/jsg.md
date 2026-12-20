@@ -1741,8 +1741,9 @@ Classes that the runtime implements in JavaScript, in the per-isolate bootstrap
 part through a protocol modelled on Node.js's js_transferable, which
 `src/per_isolate/serialization.ts` sets up:
 
-- `markUncloneable(instance)`: serializing the instance throws `DataCloneError`
-  (unless the `ExternalHandler`, such as RPC's, serializes it as an external).
+- `markUncloneable(instance, message?)`: serializing the instance throws
+  `DataCloneError`, with `message` if given (unless the `ExternalHandler`, such
+  as RPC's, serializes it as an external).
 - `makeCloneable(ctor, 'module:Export', clone, deserialize)` once per class
   returns the class's `Cloneable`, and `markCloneable(instance, cloneable)` in
   the constructor marks each instance with it. The instance is written as
@@ -2348,33 +2349,6 @@ if (a.equal(b, Option::IGNORE_FRAGMENTS)) { /* same ignoring #hash */ }
 if (a.equal(b, Option::IGNORE_FRAGMENTS | Option::IGNORE_SEARCH)) { /* ... */ }
 ```
 
-### `jsg::UrlSearchParams`
-
-```cpp
-KJ_IF_SOME(params, jsg::UrlSearchParams::tryParse("foo=1&bar=2&foo=3")) {
-  KJ_IF_SOME(value, params.get("foo")) { /* "1" (first occurrence) */ }
-  auto allFoo = params.getAll("foo");  // ["1", "3"]
-
-  // Check existence
-  bool hasFoo = params.has("foo");
-  bool hasFooWithValue = params.has("foo", "1"_kj);
-
-  // Modify
-  params.append("baz", "4");
-  params.set("foo", "new");  // Replaces all "foo" entries
-  params.delete_("bar");
-
-  // Iterate
-  auto keys = params.getKeys();
-  while (keys.hasNext()) {
-    KJ_IF_SOME(key, keys.next()) { /* ... */ }
-  }
-
-  params.sort();
-  kj::Array<const char> str = params.toStr();  // "baz=4&foo=new"
-}
-```
-
 ### `jsg::UrlPattern`
 
 ```cpp
@@ -2456,18 +2430,22 @@ connection between a C++ object and its JavaScript "wrapper" object.
 3. **Identity Preservation** — The same C++ object always returns the same JS wrapper,
    preserving object identity and monkey-patches.
 
-#### Internal Fields
+#### Wrapper Tags
 
-JavaScript wrapper objects have one internal field (`Wrappable::INTERNAL_FIELD_COUNT`), which is
-never written. It is there because V8's `ValueSerializer` and JSG's serializers treat objects with
-internal fields as API objects. Storing a pointer in an internal field would cost a CppHeap
-allocation per wrapper.
+The native `Wrappable` of a JavaScript wrapper object is owned by a cppgc shim reached through V8's
+tagged CppHeap pointer table (`v8::Object::Wrap()`), and the tag says what the wrapper wraps
+(`wrappable-tag.h`): a resource type's own tag, `kNonResourceWrappableTag` for functions and opaque
+wrappers, `kContextGlobalWrappableTag` for a context's global, or `kRustResourceWrappableTag` for a
+Rust JSG resource.
 
-Get the C++ object behind a workerd API object, or nullptr for any other object:
-`jsg::Wrappable::tryUnwrapWorkerdApiObject(isolate, object)`, which looks for a JSG tag on the
-object's CppHeap pointer.
+A wrapper has no internal fields. `v8::ValueSerializer` by default takes only an object that has
+some for a host object, so a delegate that writes wrappers says which objects are host objects
+itself (`HasCustomHostObject()`, `IsHostObject()`), as `jsg::Serializer` does.
 
-The native `Wrappable` is owned by a cppgc shim reached through V8's tagged CppHeap pointer table.
+`jsg::Wrappable::tryGetWrapperTag(isolate, object)` returns the tag of any object, or `kj::none`
+for one that is not a wrapper. Get the C++ object behind a workerd API object, or nullptr for any
+other object: `jsg::Wrappable::tryUnwrapWorkerdApiObject(isolate, object)`.
+
 Unwrapping validates the resource tag range, exact JavaScript wrapper identity, and native RTTI
 before dispatch.
 

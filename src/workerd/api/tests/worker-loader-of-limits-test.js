@@ -8,10 +8,9 @@ import { DurableObject } from 'cloudflare:workers';
 // (`WorkerCode.limits`, `getEntrypoint`/`getDurableObjectClass` `options.limits`):
 // the lower of the call-site limits and the Worker's own applies per invocation, and the
 // loading Worker's `limits` group is the ceiling `code.limits` may tighten but never exceed.
-// The test worker itself runs under `limits = (memoryMb = 96)`.
+// Memory is upstream's (`WorkerLoader.limits.memoryMb`) and is tested there.
 
 const CPU_EXCEEDED = 'Worker exceeded CPU time limit.';
-const MEMORY_EXCEEDED = 'Worker has exceeded memory limit.';
 const TOO_MANY_SUBREQUESTS = 'Too many subrequests.';
 
 // A worker that burns CPU in a counted loop (long enough that any small cpuMs budget trips,
@@ -46,20 +45,6 @@ const FETCH_CHILD = `
         }
       }
       return new Response(results.join("|"));
-    },
-  }
-`;
-
-// A worker that grows its V8 heap in 1 MiB chunks until it has ~300 MiB, well over the
-// parent's 96 MiB ceiling.
-const HOG_CHILD = `
-  export default {
-    async fetch() {
-      let chunks = [];
-      for (let i = 0; i < 300; i++) {
-        chunks.push(new Array(131072).fill(i));
-      }
-      return new Response("kept " + chunks.length);
     },
   }
 `;
@@ -126,9 +111,6 @@ export class FacetHost extends DurableObject {
 
 function overCpu(e) {
   return e instanceof Error && e.message.includes(CPU_EXCEEDED);
-}
-function overMemory(e) {
-  return e instanceof Error && e.message.includes(MEMORY_EXCEEDED);
 }
 
 // `code.limits.cpuMs` bounds every invocation of the loaded Worker.
@@ -234,23 +216,8 @@ export let doClassLimits = {
   },
 };
 
-// The loading Worker's `limits` group is the ceiling: a dynamic Worker that asks for no
-// limit still inherits it, and `ResourceLimits` has no memory dimension to argue with.
-// The parent's 96 MiB cap turns a ~300 MiB hog into an exceeded-memory error.
-export let parentCeiling = {
-  async test(ctrl, env, ctx) {
-    let worker = env.loader.get('parentCeiling', () =>
-      makeCode({ modules: { 'main.js': HOG_CHILD } })
-    );
-    await assert.rejects(
-      worker.getEntrypoint().fetch('https://example.com'),
-      overMemory
-    );
-  },
-};
-
-// A Worker loaded under a ceiling but with tight `code.limits` is still governed by the
-// lower of the two.
+// A Worker with tight `code.limits` is governed by the lower of those and the loading
+// Worker's (here unlimited) `limits` group.
 export let codeLimitsUnderCeiling = {
   async test(ctrl, env, ctx) {
     let worker = env.loader.get('codeLimitsUnderCeiling', () =>

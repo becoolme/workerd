@@ -7,9 +7,9 @@
 // The worker factory: the part of workerd's server that needs the isolate, kept in C++ and driven
 // by the Rust server through the cxx bridge in server/bridge.rs. It compiles workers, starts
 // requests on them, constructs actors and their storage, speaks the capnp RPC protocols, encodes
-// channel tokens and runs the inspector. Policy that is workerd's alone (the unlimited
-// LimitEnforcer, the clock-corrected TimerChannel, the null IsolateLimitEnforcer, the default
-// observers) lives here too: the production runtime supplies its own.
+// channel tokens and runs the inspector. Policy that is workerd's alone (the optional memory
+// limit enforcers, the clock-corrected TimerChannel, the default observers) lives here too:
+// the production runtime supplies its own.
 //
 // Every function the bridge declares is a free function in this namespace taking the object as its
 // first argument, and is documented on its declaration there. One that can throw is declared
@@ -32,6 +32,7 @@
 #include <kj/async-io.h>
 #include <kj/compat/http.h>
 #include <kj/filesystem.h>
+#include <kj/refcount.h>
 
 namespace workerd::api {
 class MemoryCacheProvider;
@@ -54,6 +55,7 @@ struct ServerHandle;
 // declaration is enough for callers that never construct one.
 struct WorkerLimits;
 struct ChannelFactory;
+struct WorkerHandle;
 struct SubrequestChannel;
 struct SpawnedTask;
 struct ActorClassChannel;
@@ -69,6 +71,7 @@ struct WorkerStub;
 struct OtlpExportHandle;
 struct UdpFlow;
 struct ContainerHandle;
+struct UdpEgress;
 enum class LoopOrigin : uint8_t;
 
 // The hibernation manager of an evicted actor, handed to its replacement.
@@ -96,6 +99,7 @@ using FacetStart = kj::Function<kj::Promise<Worker::Actor::FacetManager::StartIn
 using ActorBroken = kj::Promise<void>;
 
 class CompiledWorker;
+class BundledProcessState;
 class ActorHandle;
 class ActorStorage;
 class EgressChannel;
@@ -117,8 +121,31 @@ struct UdpDatagram;
 // How the config message is read: configs can legitimately be very large and are not malicious.
 constexpr capnp::ReaderOptions CONFIG_READER_OPTIONS = {.traversalLimitInWords = kj::maxValue};
 inline kj::ArrayPtr<const capnp::word> asWords(kj::ArrayPtr<const uint64_t> words) {
+  static_assert(sizeof(capnp::word) == sizeof(uint64_t));
+  static_assert(alignof(capnp::word) == alignof(uint64_t));
   return kj::arrayPtr(reinterpret_cast<const capnp::word*>(words.begin()), words.size());
 }
+
+// An immutable, atomically reference-counted encoded `Config` message (segment table followed by
+// segments, in 8-byte words). Shared across `WorkerFactory` instances (for example, the
+// coordinator and worker threads under `--multithreaded`) so the serialized config is stored once
+// per process rather than cloned per thread.
+//
+// Each `WorkerFactory` owns its own `capnp::FlatArrayMessageReader` over `asWords()`, which is
+// safe for concurrent read-only access from multiple threads.
+class EncodedConfig final: public kj::AtomicRefcounted {
+ public:
+  explicit EncodedConfig(::rust::Vec<uint64_t> words);
+  ~EncodedConfig() noexcept;
+
+  kj::ArrayPtr<const capnp::word> asWords() const;
+  ::rust::Slice<const uint8_t> asBytes() const;
+
+ private:
+  const ::rust::Vec<uint64_t> words;
+};
+
+kj::Arc<EncodedConfig> encoded_config_new(::rust::Vec<uint64_t> config);
 
 // =======================================================================================
 
@@ -127,6 +154,7 @@ class WorkerFactory final: private ChannelTokenHandler::Resolver {
  public:
   struct Options {
     bool experimental = false;
+    bool multithreaded = false;
     // When set, every worker uses this compatibility date and none may specify its own.
     kj::Maybe<kj::String> testCompatibilityDateOverride;
     // When set, the compatibility date of workers that don't specify one, which is otherwise an
@@ -174,11 +202,15 @@ class WorkerFactory final: private ChannelTokenHandler::Resolver {
     // so named `memoryCache` bindings share entries across threads. When unset, the factory owns a
     // private provider.
     kj::Maybe<api::MemoryCacheProvider&> memoryCacheProvider;
+    // Process-wide `BundledProcessState`, shared across factories built on the same `ProcessState`
+    // so bundled server Workers share a process UUID and per-service test clock across threads.
+    // When unset, the factory owns a private state.
+    kj::Maybe<const BundledProcessState&> bundledProcessState;
   };
 
-  // `config` is the encoded config message; the factory owns it for the run and reads it with an
-  // unlimited traversal limit, as the server does. `options` is owned rather than moved because
-  // `PythonConfig` cannot be moved.
+  // `config` is the shared encoded config message; the factory retains a reference for the run and
+  // reads it with an unlimited traversal limit, as the server does. `options` is owned rather than
+  // moved because `PythonConfig` cannot be moved.
   // `monotonicClock` must read consistently with `timer` whenever the timer is advanced.
   WorkerFactory(jsg::V8System& v8System,
       kj::Timer& timer,
@@ -187,7 +219,7 @@ class WorkerFactory final: private ChannelTokenHandler::Resolver {
       kj::EntropySource& entropySource,
       kj::Filesystem& fs,
       kj::Own<Options> options,
-      ::rust::Vec<uint64_t> config);
+      kj::Arc<const EncodedConfig> config);
   ~WorkerFactory() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(WorkerFactory);
 
@@ -228,6 +260,12 @@ kj::Promise<kj::Own<CompiledWorker>> factory_new_worker(const WorkerFactory& fac
     kj::Maybe<uint32_t> configService,
     kj::Maybe<kj::Own<DynamicSource>> dynamicSource,
     ChannelTable& channels);
+kj::Promise<kj::Own<CompiledWorker>> factory_compile_lazy_worker(const WorkerFactory& factory,
+    const WorkerSpec& spec,
+    uint32_t configService,
+    ::rust::Slice<const uint64_t> ctxExports);
+void factory_stop_compiler(const WorkerFactory& factory);
+void factory_enable_compiler_test(const WorkerFactory& factory, size_t workerId);
 kj::Promise<WorkerStartupTiming> factory_start_throwaway_worker(
     const WorkerFactory& factory, const WorkerSpec& spec, uint32_t configService);
 
@@ -249,11 +287,17 @@ class CompiledWorker final {
 
 bool factory_assets_navigation_prefers_asset_serving(
     const WorkerFactory& factory, uint32_t configService);
+// Returns the compatibility flag refusal for services[configService], or an empty string.
+::rust::String factory_refused_in_multithreaded(
+    const WorkerFactory& factory, uint32_t configService);
 WorkerInfo worker_info(const CompiledWorker& worker);
 void worker_set_ctx_exports(const CompiledWorker& worker, ::rust::Slice<const uint64_t> globals);
 void worker_set_otlp_exporter(const CompiledWorker& worker,
     ::rust::Box<OtlpExportHandle> exporter,
     const OtlpExportSettings& settings);
+bool worker_is_condemned(const CompiledWorker& worker);
+bool worker_is_idle(const CompiledWorker& worker);
+void worker_watch_termination(const CompiledWorker& worker, ::rust::Box<WorkerHandle> handle);
 void worker_unlink(const CompiledWorker& worker);
 kj::Own<WorkerInterface> worker_start_request(const CompiledWorker& worker,
     kj::Maybe<::rust::Str> entrypoint,
@@ -296,7 +340,8 @@ kj::Own<ActorHandle> worker_new_actor(const CompiledWorker& worker,
 // `Worker::Actor::isShared()` is "a request holds the actor".
 class ActorHandle final {
  public:
-  ActorHandle(kj::Own<Worker::Actor::FacetManager> hooks,
+  ActorHandle(kj::Own<CompiledWorker::Impl> worker,
+      kj::Own<Worker::Actor::FacetManager> hooks,
       kj::Own<RequestTracker> tracker,
       kj::Own<Worker::Actor> actor);
   // Silences the tracker's hooks: references handed out earlier may outlive the handle.
@@ -306,6 +351,10 @@ class ActorHandle final {
   kj::Own<Worker::Actor> addRef() const;
 
  private:
+  // Keeps `CompiledWorker::Impl` (and its `timerChannel`) alive for the actor and ensures
+  // `worker_is_idle()` sees live actors via `impl.isShared()`. Declared before `actor` so it
+  // outlives the actor.
+  mutable kj::Own<CompiledWorker::Impl> worker;
   kj::Own<Worker::Actor::FacetManager> hooks;
   kj::Own<RequestTracker> tracker;
   mutable kj::Own<Worker::Actor> actor;
@@ -315,6 +364,7 @@ kj::Own<ActorBroken> actor_on_broken(const ActorHandle& actor);
 kj::Promise<void> actor_broken(kj::Own<ActorBroken> broken);
 void actor_abort(const ActorHandle& actor, kj::Exception reason);
 void actor_stop(const ActorHandle& actor);
+void actor_shut_down_storage(const ActorHandle& actor, kj::Exception reason);
 bool actor_has_on_hibernate_handler(const ActorHandle& actor);
 bool actor_is_shared(const ActorHandle& actor);
 kj::Promise<kj::Own<ActorLock>> actor_lock(const ActorHandle& actor);
@@ -586,6 +636,10 @@ kj::Own<kj::HttpService::ConnectResponse> new_host_connect_response(
 kj::Own<kj::WebSocketErrorHandler> new_jsgify_websocket_errors();
 kj::Own<WorkerInterface::CustomEvent> new_udp_connect_event(
     ::rust::Str address, ::rust::Box<UdpFlow> flow);
+bool is_udp_egress(WorkerInterface::CustomEvent& event);
+::rust::String udp_egress_host(WorkerInterface::CustomEvent& event);
+kj::Promise<rust::worker::CustomEventResult> complete_udp_egress(
+    kj::Own<WorkerInterface::CustomEvent> event, ::rust::Box<UdpEgress> socket);
 
 // Channel tokens, through the factory's ChannelTokenHandler.
 kj::Own<PendingToken> factory_encode_subrequest_token(const WorkerFactory& factory,

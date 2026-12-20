@@ -3,7 +3,7 @@
 //     https://opensource.org/licenses/Apache-2.0
 
 //! Fixed-size worker + Durable Object thread pool, persistent inter-thread `WorkerdDebugPort`
-//! sessions, and coordinator accept loop.
+//! sessions, and supervision of worker threads and shared listeners.
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -12,17 +12,19 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::rc::Weak;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::sync::OnceLock;
+use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 
 use cxx::KjException;
-use cxx::KjExceptionType;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::LocalBoxFuture;
@@ -37,6 +39,8 @@ use kj::io::AsyncIoStream;
 use kj_hyper::client::Dialed;
 use kj_hyper::server::Shutdown;
 use kj_rs::KjOwn;
+use tokio::sync::Notify;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
@@ -58,8 +62,8 @@ use super::SocketSpec;
 use super::TcpSpec;
 use super::ThreadConfig;
 use super::run_thread_server;
+use super::serve_loop_port;
 use super::spawn_with_logger;
-use super::transfer::StdAccepted;
 use super::worker_for_actor;
 use crate::Result;
 use crate::actor::ActorNamespace;
@@ -78,17 +82,15 @@ use crate::config::Factory;
 use crate::config::Server;
 use crate::config::capnp_error;
 use crate::listen;
+use crate::listen::Accepted;
 use crate::listen::HttpSocket;
 use crate::listen::ListenContext;
-use crate::listen::StreamListener;
 use crate::listen::TcpTls;
 use crate::listen::loopback::LoopbackStream;
+use crate::listen::stream::StreamShare;
 use crate::services::not_transferable;
 use crate::services::rewriter::HttpRewriter;
 use crate::tasks::TaskHandle;
-
-/// Capacity of each worker thread's accepted-connection channel.
-const CONN_CHANNEL_CAPACITY: usize = 256;
 
 /// Capacity of each worker thread's command channel (alarms, evictions, handoff).
 const CMD_CHANNEL_CAPACITY: usize = 256;
@@ -96,30 +98,32 @@ const CMD_CHANNEL_CAPACITY: usize = 256;
 /// Capacity of each worker thread's inter-thread `WorkerdDebugPort` loopback-port channel.
 const PORT_CHANNEL_CAPACITY: usize = 256;
 
-/// Backoff after a transient `accept()` or dispatch queue overload before retrying.
-const ACCEPT_OVERLOAD_BACKOFF: Duration = Duration::from_millis(50);
+/// Grace period for in-flight commands and Docker container cleanup on a worker thread at shutdown
+/// when no cluster stop deadline is set (strictly less than [`WORKER_STOP_TIMEOUT`]).
+pub(super) const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
-/// Grace period for in-flight commands and Docker container cleanup on a worker thread at shutdown.
-const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// Headroom reserved before a cluster `stop` deadline so worker threads finish local command drain
+/// and container cleanup and join before `stop` arrives.
+pub(super) const WORKER_JOIN_GRACE: Duration = Duration::from_millis(250);
 
-/// Minimum window reserved for healthy worker threads to wake from `ShutdownSignal::Shutdown` and
-/// complete V8/KJ/SQLite teardown before a deadline-bounded join leaves wedged threads behind.
-const WORKER_JOIN_GRACE: Duration = Duration::from_millis(250);
+/// How long worker threads get to end once told to stop (or after a cluster `stop` deadline) before
+/// the process exits without them: a worker running a long synchronous turn of JavaScript cannot
+/// stop sooner.
+const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Maximum time `abort_and_join` waits for worker threads to finish fast teardown before leaving a
-/// wedged thread behind.
-const WORKER_ABORT_JOIN_GRACE: Duration = Duration::from_secs(1);
-
-/// How [`WorkerPool::drain_connections`] handles in-flight HTTP(S)/TCP connections.
+/// How [`WorkerPool::drain_connections`] and [`WorkerPool::stop_async`] handle in-flight
+/// connections and worker teardown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShutdownMode {
-    /// Wait for in-flight connections to finish draining.
+    /// Wait for in-flight connections to finish draining, and allow buffered commands and container
+    /// cleanup up to `stop_deadline` (or [`WORKER_SHUTDOWN_GRACE`] when unset).
     Graceful,
     /// Wait for in-flight connections until the deadline (cluster `connections` deadline), then
-    /// drop remaining connections so the process exits within `stopTimeoutMs`.
+    /// drop remaining connections so the process exits within `stopTimeoutMs`, while still allowing
+    /// graceful command and container cleanup up to `stop_deadline`.
     GracefulUntil(tokio::time::Instant),
-    /// Cancel in-flight connections immediately so a fatal listener error cannot hang process exit
-    /// on a long-lived raw TCP connection.
+    /// Cancel in-flight connections immediately and skip graceful command and container wait
+    /// periods so a fatal listener error cannot hang process exit.
     Abort,
 }
 
@@ -233,22 +237,6 @@ impl LoopSessions {
     }
 }
 
-/// RAII guard tracking one accepted HTTP(S)/TCP connection assigned to a worker thread.
-struct ActiveGuard(Arc<AtomicUsize>);
-
-impl ActiveGuard {
-    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
-        Self(Arc::clone(counter))
-    }
-}
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// Ensures every spawned worker thread signals connection-drain completion exactly once, even if
 /// it exits early during startup.
 struct DrainedGuard(Option<watch::Sender<usize>>);
@@ -265,12 +253,6 @@ impl Drop for DrainedGuard {
     fn drop(&mut self) {
         self.signal();
     }
-}
-
-struct PendingConnection {
-    socket_index: usize,
-    accepted: StdAccepted,
-    active: ActiveGuard,
 }
 
 enum WorkerCommand {
@@ -295,15 +277,235 @@ enum WorkerCommand {
     },
     HandOff {
         deadlines: Deadlines,
+        slots: Arc<Semaphore>,
         reply: oneshot::Sender<bool>,
     },
 }
 
+/// How many worker threads still run, for [`WorkerPool`] to wait on without polling.
+#[derive(Default)]
+struct Running {
+    count: Mutex<usize>,
+    ended: Condvar,
+    /// `ended`, for an async waiter on the coordinator.
+    ended_async: Notify,
+}
+
+impl Running {
+    fn started(&self) {
+        *self.lock() += 1;
+    }
+
+    /// Records that one worker thread has finished and wakes any synchronous or async waiters.
+    fn ended(&self) {
+        *self.lock() -= 1;
+        self.ended.notify_all();
+        self.ended_async.notify_waiters();
+    }
+
+    fn is_idle(&self) -> bool {
+        *self.lock() == 0
+    }
+
+    /// Resolves once every worker thread ended, or at `deadline`, without blocking the thread.
+    async fn all_ended_by_async(&self, deadline: Instant) {
+        loop {
+            let mut notified = std::pin::pin!(self.ended_async.notified());
+            // Waits from here on, so that a worker that ends after the count was read wakes it.
+            notified.as_mut().enable();
+            if *self.lock() == 0 {
+                return;
+            }
+            let deadline = tokio::time::Instant::from_std(deadline);
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Whether every worker thread ended by `deadline`.
+    fn all_ended_by(&self, deadline: Instant) -> bool {
+        self.all_ended_by_on_wait(deadline, || {})
+    }
+
+    fn all_ended_by_on_wait(&self, deadline: Instant, mut on_wait: impl FnMut()) -> bool {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        let waited = self
+            .ended
+            .wait_timeout_while(self.lock(), timeout, |count| {
+                let waiting = *count > 0;
+                if waiting {
+                    on_wait();
+                }
+                waiting
+            });
+        let (count, _) = waited.unwrap_or_else(PoisonError::into_inner);
+        let ended = *count == 0;
+        drop(count);
+        ended
+    }
+
+    fn lock(&self) -> MutexGuard<'_, usize> {
+        self.count.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Sticky stop deadline for the coordinator waiting on worker threads.
+#[derive(Default)]
+struct StopDeadline(Mutex<Option<Instant>>);
+
+impl StopDeadline {
+    /// Returns the stored stop deadline, or computes and stores one from `now`, optional cluster
+    /// `until` (`d.stop`), and `timeout`: grants `timeout` beyond `until.max(now)` (or `now` when
+    /// `until` is `None`) so worker container cleanup up to `until` never hits a premature
+    /// `cli_exit(1)`.
+    fn get_or_init(
+        &self,
+        now: Instant,
+        until: Option<tokio::time::Instant>,
+        timeout: Duration,
+    ) -> Instant {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *slot.get_or_insert_with(|| {
+            until.map_or_else(|| now + timeout, |d| d.into_std().max(now) + timeout)
+        })
+    }
+}
+
+/// How a worker thread ended, reported once on early failure or thread exit.
+struct WorkerExit {
+    worker_id: usize,
+    result: Result<()>,
+}
+
+/// Shared slot holding the worker exit receiver when [`WorkerPool::supervise_workers`] is not
+/// polling it.
+type Exits = Arc<Mutex<Option<mpsc::Receiver<WorkerExit>>>>;
+
+/// Holds the worker exit receiver while [`WorkerPool::supervise_workers`] polls it and returns it
+/// to `exits` on drop, whether supervision completes, fails, or is cancelled.
+struct RestoreExits {
+    events: Option<mpsc::Receiver<WorkerExit>>,
+    exits: Exits,
+}
+
+impl RestoreExits {
+    async fn recv(&mut self) -> Option<WorkerExit> {
+        match self.events.as_mut() {
+            Some(events) => events.recv().await,
+            None => None,
+        }
+    }
+}
+
+impl Drop for RestoreExits {
+    fn drop(&mut self) {
+        if let Some(events) = self.events.take() {
+            *self.exits.lock().unwrap_or_else(PoisonError::into_inner) = Some(events);
+        }
+    }
+}
+
+/// Reports how a worker thread ended and decrements [`Running`] when its OS thread finishes,
+/// however it gets there (normally or unwinding).
+struct ExitReport {
+    worker_id: usize,
+    events: mpsc::Sender<WorkerExit>,
+    running: Arc<Running>,
+    reported: bool,
+    result: Option<Result<()>>,
+}
+
+impl ExitReport {
+    fn new(worker_id: usize, events: mpsc::Sender<WorkerExit>, running: Arc<Running>) -> Self {
+        running.started();
+        Self {
+            worker_id,
+            events,
+            running,
+            reported: false,
+            result: None,
+        }
+    }
+
+    /// Reports a failure immediately so the coordinator sees it without waiting for drop, and
+    /// prevents [`Drop`] from sending a second `WorkerExit`.
+    fn failed(&mut self, error: &crate::Error) {
+        if !self.reported {
+            self.reported = true;
+            let _ = self.events.try_send(WorkerExit {
+                worker_id: self.worker_id,
+                result: Err(error.clone()),
+            });
+        }
+    }
+}
+
+impl Drop for ExitReport {
+    fn drop(&mut self) {
+        if !self.reported {
+            self.reported = true;
+            let result = self.result.take().unwrap_or_else(|| {
+                Err(kj::failed!("the worker thread was dropped before it ended"))
+            });
+            // The channel is sized for one exit event per worker thread (`worker_count.max(1)`), so
+            // `try_send` never fails due to backpressure.
+            let _ = self.events.try_send(WorkerExit {
+                worker_id: self.worker_id,
+                result,
+            });
+        }
+        // Decrement `running` after reporting the exit so a coordinator waking on `running == 0`
+        // always observes the worker's `WorkerExit` in `exits`.
+        self.running.ended();
+    }
+}
+
+/// The error of worker `worker_id` that ended with `result`; `what` says what it did if that was
+/// not an error.
+fn worker_exit_error(worker_id: usize, result: Result<()>, what: &str) -> crate::Error {
+    match result {
+        Ok(()) => kj::failed!("worker thread {worker_id} {what}"),
+        Err(error) => {
+            let description = format!("worker thread {worker_id}: {}", error.description());
+            let located = crate::Error::new(error.exception_type(), description);
+            match (error.file(), error.line()) {
+                (Some(file), Some(line)) => located.with_location(file.to_owned(), line),
+                _ => located,
+            }
+        }
+    }
+}
+
+/// The first failure among the worker exit events buffered in `events` once supervision has
+/// finished or been cancelled.
+fn failure_after_drain(events: &mut mpsc::Receiver<WorkerExit>) -> Result<()> {
+    while let Ok(WorkerExit { worker_id, result }) = events.try_recv() {
+        if result.is_err() {
+            return Err(worker_exit_error(worker_id, result, "failed"));
+        }
+    }
+    Ok(())
+}
+
+/// Action invoked when a worker thread fails to stop before the sticky stop deadline.
+type WedgedHandler = Box<dyn Fn(Option<&str>, Duration) + Send + Sync>;
+
+fn exit_on_wedged_workers(failure: Option<&str>, timeout: Duration) {
+    if let Some(failure) = failure {
+        crate::log::fatal_nonblocking(failure);
+    }
+    crate::log::fatal_nonblocking(&format!(
+        "a worker thread did not stop within {} s of being told to; exiting",
+        timeout.as_secs()
+    ));
+    // Worker threads are still running: bypass atexit handlers and static destructors.
+    ffi::cli_exit(1);
+}
+
 struct WorkerSlot {
-    conn_tx: mpsc::Sender<PendingConnection>,
     cmd_tx: mpsc::Sender<WorkerCommand>,
     port_tx: mpsc::Sender<(ffi::LoopOrigin, LoopbackStream)>,
-    active: Arc<AtomicUsize>,
 }
 
 /// Fixed-size pool of `N` worker threads, each running replicated Workers and owning the Durable
@@ -311,15 +513,26 @@ struct WorkerSlot {
 pub struct WorkerPool {
     worker_count: usize,
     workers: OnceLock<Vec<WorkerSlot>>,
+    running: Arc<Running>,
     handles: Mutex<Vec<JoinHandle<()>>>,
     shutting_down: AtomicBool,
     drain_tx: watch::Sender<Option<ShutdownMode>>,
     drained_tx: watch::Sender<usize>,
     shutdown_tx: watch::Sender<ShutdownSignal>,
-    /// Populated if any worker thread exits or panics while `shutting_down` is false, so the
-    /// coordinator fails the server immediately instead of continuing with dead Durable Object
-    /// shards.
-    worker_failed_tx: watch::Sender<Option<String>>,
+    /// Shared slot holding the worker exit receiver when `supervise_workers` is not polling it, so
+    /// late worker failures during drain or teardown are still observed after supervision ends or
+    /// is cancelled.
+    exits: Exits,
+    /// Why the run failed, if it did (`note_failure`), logged before `cli_exit(1)` if any worker
+    /// thread fails to stop by the deadline.
+    failure: Mutex<Option<String>>,
+    /// Sticky deadline by which worker threads must finish once told to stop.
+    stop_deadline: StopDeadline,
+    /// Timeout added to `max(now, d.stop)` when initializing `stop_deadline`.
+    stop_timeout: Duration,
+    /// Invoked if worker threads fail to exit by `stop_deadline` (`ffi::cli_exit(1)` in
+    /// production; overridable in tests).
+    on_wedged: WedgedHandler,
     /// Serializes shutdown joins so concurrent or repeated calls wait for all worker joins to
     /// complete.
     shutdown_lock: Mutex<()>,
@@ -328,19 +541,31 @@ pub struct WorkerPool {
 impl WorkerPool {
     #[must_use]
     pub fn new(worker_count: usize) -> Arc<Self> {
+        Self::build(
+            worker_count,
+            WORKER_STOP_TIMEOUT,
+            Box::new(exit_on_wedged_workers),
+        )
+    }
+
+    fn build(worker_count: usize, stop_timeout: Duration, on_wedged: WedgedHandler) -> Arc<Self> {
         let (drain_tx, _) = watch::channel(None);
         let (drained_tx, _) = watch::channel(0);
         let (shutdown_tx, _) = watch::channel(ShutdownSignal::Running);
-        let (worker_failed_tx, _) = watch::channel(None);
         Arc::new(Self {
             worker_count: worker_count.max(1),
             workers: OnceLock::new(),
+            running: Arc::default(),
             handles: Mutex::new(Vec::new()),
             shutting_down: AtomicBool::new(false),
             drain_tx,
             drained_tx,
             shutdown_tx,
-            worker_failed_tx,
+            exits: Arc::default(),
+            failure: Mutex::new(None),
+            stop_deadline: StopDeadline::default(),
+            stop_timeout,
+            on_wedged,
             shutdown_lock: Mutex::new(()),
         })
     }
@@ -355,50 +580,74 @@ impl WorkerPool {
         self.shutting_down.load(Ordering::Acquire)
     }
 
-    fn record_worker_failure(&self, reason: String) {
-        if self.is_shutting_down() {
-            return;
+    /// Whether no worker threads are currently running.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.running.is_idle()
+    }
+
+    /// Records the run's first failure reason so a wedged-worker timeout exit logs it before
+    /// calling `cli_exit(1)`.
+    pub fn note_failure(&self, reason: &str) {
+        self.failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(|| reason.to_owned());
+    }
+
+    fn failure_after_drain(&self) -> Result<()> {
+        let mut guard = self.exits.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.as_mut() {
+            Some(events) => failure_after_drain(events),
+            None => Ok(()),
         }
-        self.worker_failed_tx.send_if_modified(|slot| {
-            if slot.is_none() {
-                *slot = Some(reason);
-                true
-            } else {
-                false
-            }
-        });
     }
 
     /// Supervises all worker threads for the lifetime of the server, resolving `Ok(())` once
-    /// `draining` flips to `true` or failing immediately if any worker thread exits unexpectedly.
+    /// `draining` flips to `true` or failing immediately if any worker thread fails or exits
+    /// unexpectedly. Restores the exit receiver into `self.exits` on completion, error, or
+    /// cancellation so late worker failures during drain or teardown are still observed.
     pub async fn supervise_workers(
         self: Arc<Self>,
         mut draining: watch::Receiver<bool>,
     ) -> Result<()> {
-        let mut failed = self.worker_failed_tx.subscribe();
         let mut drained = std::pin::pin!(
             async move {
                 let _ = draining.wait_for(|d| *d).await;
             }
             .fuse()
         );
-        let mut failure = std::pin::pin!(
-            async {
-                let _ = failed.wait_for(Option::is_some).await;
-                failed.borrow().clone()
-            }
-            .fuse()
-        );
-        futures::select_biased! {
-            () = drained => Ok(()),
-            reason = failure => {
-                if self.is_shutting_down() {
-                    Ok(())
-                } else {
-                    Err(kj::failed!(
-                        "{}",
-                        reason.unwrap_or_else(|| "a worker thread exited unexpectedly".to_owned())
-                    ))
+        let events = self
+            .exits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(events) = events else {
+            drained.await;
+            return Ok(());
+        };
+        let mut exits = RestoreExits {
+            events: Some(events),
+            exits: Arc::clone(&self.exits),
+        };
+        loop {
+            let mut next_exit = std::pin::pin!(exits.recv().fuse());
+            futures::select_biased! {
+                () = drained => return Ok(()),
+                exit = next_exit => {
+                    let Some(WorkerExit { worker_id, result }) = exit else {
+                        if self.is_shutting_down() {
+                            return Ok(());
+                        }
+                        return Err(kj::failed!("a worker thread ended without reporting how"));
+                    };
+                    if result.is_err() || !self.is_shutting_down() {
+                        return Err(worker_exit_error(
+                            worker_id,
+                            result,
+                            "exited unexpectedly",
+                        ));
+                    }
                 }
             }
         }
@@ -411,24 +660,32 @@ impl WorkerPool {
 
     /// Spawns all `N` fixed worker threads once the coordinator has validated the config and bound
     /// its sockets, and waits for every worker to initialize its factory, server, and sockets
-    /// before returning. If any worker fails to initialize, aborts and joins the pool and returns
-    /// that error.
-    pub async fn start(self: &Arc<Self>, config: &Arc<ThreadConfig>) -> Result<()> {
+    /// before returning. If any worker fails to initialize, stops the pool asynchronously and
+    /// returns that error.
+    pub async fn start(
+        self: &Arc<Self>,
+        config: &Arc<ThreadConfig>,
+        worker_shares: Vec<Vec<(usize, StreamShare)>>,
+    ) -> Result<()> {
+        if worker_shares.len() != self.worker_count {
+            return Err(kj::failed!("expected one set of socket shares per worker"));
+        }
         let mut slots = Vec::with_capacity(self.worker_count);
         let mut handles = Vec::with_capacity(self.worker_count);
         let mut ready_rxs = Vec::with_capacity(self.worker_count);
-        for worker_id in 0..self.worker_count {
-            let (conn_tx, conn_rx) = mpsc::channel(CONN_CHANNEL_CAPACITY);
+        let (exit_tx, exit_rx) = mpsc::channel(self.worker_count.max(1));
+        *self.exits.lock().unwrap_or_else(PoisonError::into_inner) = Some(exit_rx);
+
+        for (worker_id, shares) in worker_shares.into_iter().enumerate() {
             let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAPACITY);
             let (port_tx, port_rx) = mpsc::channel(PORT_CHANNEL_CAPACITY);
             let (ready_tx, ready_rx) = oneshot::channel();
-            let active = Arc::new(AtomicUsize::new(0));
             let args = WorkerThreadArgs {
                 config: Arc::clone(config),
                 worker_id,
                 worker_count: self.worker_count,
+                shares,
                 channels: WorkerChannels {
-                    conns: conn_rx,
                     cmds: cmd_rx,
                     ports: port_rx,
                     drain: self.drain_tx.subscribe(),
@@ -436,100 +693,47 @@ impl WorkerPool {
                 },
                 drained: DrainedGuard(Some(self.drained_tx.clone())),
             };
+            let exit = ExitReport::new(worker_id, exit_tx.clone(), Arc::clone(&self.running));
             let handle = match spawn_with_logger(format!("workerd-worker-{worker_id}"), move || {
-                run_worker_thread(args, ready_tx);
+                let mut exit = exit;
+                run_worker_thread(args, ready_tx, &mut exit);
             }) {
                 Ok(handle) => handle,
                 Err(error) => {
-                    *self
-                        .handles
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = handles;
-                    let pool = Arc::clone(self);
-                    let _ = tokio::task::spawn_blocking(move || pool.abort_and_join()).await;
+                    drop(exit_tx);
+                    *self.handles.lock().unwrap_or_else(PoisonError::into_inner) = handles;
+                    self.note_failure(error.description());
+                    let _ = self.stop_async(ShutdownMode::Abort, None).await;
                     return Err(error);
                 }
             };
-            slots.push(WorkerSlot {
-                conn_tx,
-                cmd_tx,
-                port_tx,
-                active,
-            });
+            slots.push(WorkerSlot { cmd_tx, port_tx });
             handles.push(handle);
             ready_rxs.push((worker_id, ready_rx));
         }
+        drop(exit_tx);
         let _ = self.workers.set(slots);
-        *self
-            .handles
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = handles;
-        let mut first_error = None;
+        *self.handles.lock().unwrap_or_else(PoisonError::into_inner) = handles;
+
+        let mut ready_futs = FuturesUnordered::new();
         for (worker_id, ready_rx) in ready_rxs {
-            let result = match ready_rx.await {
-                Ok(result) => result,
-                Err(_) => Err(kj::failed!(
-                    "worker thread {worker_id} exited before finishing initialization"
-                )),
-            };
-            if let Err(error) = result
-                && first_error.is_none()
-            {
-                first_error = Some(error);
-            }
+            ready_futs.push(async move {
+                match ready_rx.await {
+                    Ok(result) => result,
+                    Err(_) => Err(kj::failed!(
+                        "worker thread {worker_id} exited before finishing initialization"
+                    )),
+                }
+            });
         }
-        if let Some(error) = first_error {
-            let pool = Arc::clone(self);
-            let _ = tokio::task::spawn_blocking(move || pool.abort_and_join()).await;
-            return Err(error);
+        while let Some(result) = ready_futs.next().await {
+            if let Err(error) = result {
+                self.note_failure(error.description());
+                let _ = self.stop_async(ShutdownMode::Abort, None).await;
+                return Err(error);
+            }
         }
         Ok(())
-    }
-
-    fn dispatch_connection(&self, socket_index: usize, mut accepted: StdAccepted) -> Result<()> {
-        if self.shutting_down.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let Some(workers) = self.workers.get() else {
-            return Err(kj::failed!("multithreaded worker pool is not started"));
-        };
-        let mut candidates: Vec<(usize, usize)> = workers
-            .iter()
-            .enumerate()
-            .filter(|(_, slot)| !slot.conn_tx.is_closed())
-            .map(|(idx, slot)| (slot.active.load(Ordering::Acquire), idx))
-            .collect();
-        if candidates.is_empty() {
-            return Err(kj::disconnected!("all worker threads have exited"));
-        }
-        candidates.sort_unstable_by_key(|&(load, _)| load);
-
-        let mut any_full = false;
-        for (_, idx) in candidates {
-            let slot = &workers[idx];
-            let active = ActiveGuard::acquire(&slot.active);
-            match slot.conn_tx.try_send(PendingConnection {
-                socket_index,
-                accepted,
-                active,
-            }) {
-                Ok(()) => return Ok(()),
-                Err(mpsc::error::TrySendError::Full(pending)) => {
-                    accepted = pending.accepted;
-                    any_full = true;
-                }
-                Err(mpsc::error::TrySendError::Closed(pending)) => {
-                    accepted = pending.accepted;
-                }
-            }
-        }
-        if any_full {
-            Err(kj::overloaded!(
-                "all worker connection dispatch queues are full"
-            ))
-        } else {
-            Err(kj::disconnected!("all worker threads have exited"))
-        }
     }
 
     fn open_loop_port(
@@ -636,9 +840,11 @@ impl WorkerPool {
         })
     }
 
-    /// Hands off every running clustered Durable Object across all `N` worker threads in parallel,
-    /// returning whether every worker stopped all its objects before `deadlines.release`.
-    pub async fn hand_off_all(&self, deadlines: Deadlines) -> bool {
+    /// Hands off every running clustered Durable Object across all `N` worker threads in parallel.
+    ///
+    /// Shares `slots` across every worker thread and returns whether every worker stopped all its
+    /// objects before `deadlines.release`.
+    pub async fn hand_off_all(&self, deadlines: Deadlines, slots: &Arc<Semaphore>) -> bool {
         let Some(workers) = self.workers.get() else {
             return true;
         };
@@ -646,10 +852,15 @@ impl WorkerPool {
             .iter()
             .map(|slot| {
                 let tx = slot.cmd_tx.clone();
+                let slots = Arc::clone(slots);
                 async move {
                     let (reply, rx) = oneshot::channel();
                     if tx
-                        .send(WorkerCommand::HandOff { deadlines, reply })
+                        .send(WorkerCommand::HandOff {
+                            deadlines,
+                            slots,
+                            reply,
+                        })
                         .await
                         .is_err()
                     {
@@ -682,70 +893,123 @@ impl WorkerPool {
         self.drain_tx.send_replace(Some(ShutdownMode::Abort));
     }
 
-    /// Signals every worker thread to shut down (bounding remaining command, container cleanup,
-    /// and thread joins to `deadline` when provided).
-    ///
-    /// Reserves [`WORKER_JOIN_GRACE`] ahead of `deadline` for worker thread teardown and applies
-    /// [`WORKER_JOIN_GRACE`] as a floor on the join deadline so healthy worker threads still finish
-    /// V8/KJ/SQLite teardown even when `deadline` has already elapsed.
-    pub fn shutdown_until(&self, deadline: Option<tokio::time::Instant>) {
-        let Some(stop) = deadline else {
-            self.shutdown_with_deadlines(None, None);
-            return;
-        };
-        let now_tokio = tokio::time::Instant::now();
-        let now_std = std::time::Instant::now();
-        let worker_deadline = stop.checked_sub(WORKER_JOIN_GRACE).unwrap_or(now_tokio);
-        let join_deadline = stop.into_std().max(now_std + WORKER_JOIN_GRACE);
-        self.shutdown_with_deadlines(Some(worker_deadline), Some(join_deadline));
-    }
-
-    /// Aborts in-flight connections immediately and joins all worker threads without waiting on
-    /// graceful command or container grace periods (used by `MultithreadRuntime::drop` on early
-    /// error or `--watch` cancellation).
-    pub fn abort_and_join(&self) {
-        self.abort_connections();
-        self.shutdown_with_deadlines(
-            Some(tokio::time::Instant::now()),
-            Some(std::time::Instant::now() + WORKER_ABORT_JOIN_GRACE),
-        );
-    }
-
-    fn shutdown_with_deadlines(
+    fn begin_stop(
         &self,
-        worker_deadline: Option<tokio::time::Instant>,
-        join_deadline: Option<std::time::Instant>,
-    ) {
+        mode: ShutdownMode,
+        stop_deadline: Option<tokio::time::Instant>,
+    ) -> Instant {
+        let (worker_deadline, coordinator_until) = match mode {
+            ShutdownMode::Graceful | ShutdownMode::GracefulUntil(_) => (
+                stop_deadline.map(|stop| stop.checked_sub(WORKER_JOIN_GRACE).unwrap_or(stop)),
+                stop_deadline,
+            ),
+            ShutdownMode::Abort => {
+                self.abort_connections();
+                (Some(tokio::time::Instant::now()), None)
+            }
+        };
         self.shutting_down.store(true, Ordering::Release);
         self.shutdown_tx
             .send_replace(ShutdownSignal::Shutdown(worker_deadline));
+        self.stop_deadline
+            .get_or_init(Instant::now(), coordinator_until, self.stop_timeout)
+    }
+
+    fn join_if_idle(&self) -> bool {
         let _guard = self
             .shutdown_lock
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let handles = std::mem::take(
-            &mut *self
-                .handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for handle in handles {
-            match join_deadline {
-                Some(until) => {
-                    while !handle.is_finished() && std::time::Instant::now() < until {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    if handle.is_finished() {
-                        let _ = handle.join();
-                    } else {
-                        tracing::warn!("leaving wedged worker thread behind at shutdown deadline");
-                    }
-                }
-                None => {
-                    let _ = handle.join();
-                }
-            }
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.running.is_idle() {
+            return false;
         }
+        let handles =
+            std::mem::take(&mut *self.handles.lock().unwrap_or_else(PoisonError::into_inner));
+        for handle in handles {
+            let _ = handle.join();
+        }
+        true
+    }
+
+    fn handle_wedged(&self) {
+        let noted = self
+            .failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let noted = noted.or_else(|| {
+            self.failure_after_drain()
+                .err()
+                .map(|e| e.description().to_owned())
+        });
+        (self.on_wedged)(noted.as_deref(), self.stop_timeout);
+    }
+
+    /// Tells every worker thread to stop and awaits their exit asynchronously via [`Notify`] up to
+    /// the sticky stop deadline (`max(now, stop_deadline) + WORKER_STOP_TIMEOUT` on graceful stop,
+    /// or `now + WORKER_STOP_TIMEOUT` on abort).
+    ///
+    /// Returns the first failure reported by a worker thread after supervision ended, if any. If
+    /// any worker thread fails to exit before the deadline, invokes `on_wedged` (`ffi::cli_exit(1)`
+    /// in production) so static destructors and V8 teardown never race a live worker thread.
+    pub async fn stop_async(
+        &self,
+        mode: ShutdownMode,
+        stop_deadline: Option<tokio::time::Instant>,
+    ) -> Result<()> {
+        let deadline = self.begin_stop(mode, stop_deadline);
+        self.running.all_ended_by_async(deadline).await;
+        if self.join_if_idle() {
+            self.failure_after_drain()
+        } else {
+            self.handle_wedged();
+            Err(kj::failed!(
+                "a worker thread did not stop within {} s of being told to",
+                self.stop_timeout.as_secs()
+            ))
+        }
+    }
+
+    /// Synchronously aborts connections, tells every worker thread to stop, and waits via
+    /// [`Condvar`] up to the sticky stop deadline.
+    ///
+    /// Used by `MultithreadRuntime::drop` on early error or `--watch` cancellation. Invokes
+    /// `on_wedged` (`ffi::cli_exit(1)` in production) if any worker thread fails to exit in time.
+    pub fn stop_sync(&self) {
+        let deadline = self.begin_stop(ShutdownMode::Abort, None);
+        if self.running.all_ended_by(deadline) && self.join_if_idle() {
+            return;
+        }
+        self.handle_wedged();
+    }
+}
+
+#[cfg(test)]
+impl WorkerPool {
+    /// Spawns one synthetic worker thread tracked by [`Running`] and [`ExitReport`] that waits for
+    /// `ShutdownSignal::Shutdown` and then runs `on_drain` before exiting cleanly.
+    pub(super) fn spawn_test_worker(&self, on_drain: impl FnOnce() + Send + 'static) {
+        let (exit_tx, exit_rx) = mpsc::channel(1);
+        *self.exits.lock().unwrap_or_else(PoisonError::into_inner) = Some(exit_rx);
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let exit = ExitReport::new(0, exit_tx, Arc::clone(&self.running));
+        let handle = std::thread::spawn(move || {
+            let mut exit = exit;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("tokio runtime");
+            rt.block_on(async {
+                let _ = shutdown_rx
+                    .wait_for(|signal| matches!(signal, ShutdownSignal::Shutdown(_)))
+                    .await;
+            });
+            on_drain();
+            exit.result = Some(Ok(()));
+        });
+        self.handles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(handle);
     }
 }
 
@@ -806,7 +1070,6 @@ fn build_local_sockets(
 }
 
 struct WorkerChannels {
-    conns: mpsc::Receiver<PendingConnection>,
     cmds: mpsc::Receiver<WorkerCommand>,
     ports: mpsc::Receiver<(ffi::LoopOrigin, LoopbackStream)>,
     drain: watch::Receiver<Option<ShutdownMode>>,
@@ -817,51 +1080,35 @@ struct WorkerThreadArgs {
     config: Arc<ThreadConfig>,
     worker_id: usize,
     worker_count: usize,
+    shares: Vec<(usize, StreamShare)>,
     channels: WorkerChannels,
     drained: DrainedGuard,
 }
 
-/// Records an unexpected worker exit (including a panic) on the pool so the coordinator fails the
-/// server instead of continuing with a dead Durable Object shard.
-struct WorkerExitGuard {
-    pool: Arc<WorkerPool>,
-    worker_id: usize,
-}
-
-impl Drop for WorkerExitGuard {
-    fn drop(&mut self) {
-        self.pool.record_worker_failure(format!(
-            "worker thread {} exited unexpectedly",
-            self.worker_id
-        ));
-    }
-}
-
 fn send_ready(slot: &Mutex<Option<oneshot::Sender<Result<()>>>>, result: Result<()>) {
-    let tx = slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    let tx = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
     if let Some(tx) = tx {
         let _ = tx.send(result);
     }
 }
 
-fn run_worker_thread(args: WorkerThreadArgs, ready: oneshot::Sender<Result<()>>) {
+fn run_worker_thread(
+    args: WorkerThreadArgs,
+    ready: oneshot::Sender<Result<()>>,
+    exit: &mut ExitReport,
+) {
     let worker_id = args.worker_id;
-    let pool = Arc::clone(&args.config.pool);
-    let _exit_guard = WorkerExitGuard {
-        pool: Arc::clone(&pool),
-        worker_id,
-    };
     let ready = Arc::new(Mutex::new(Some(ready)));
-    if let Err(error) = run_worker_thread_inner(args, Arc::clone(&ready)) {
-        let message = format!("worker thread {worker_id} failed: {}", error.description());
-        tracing::error!("{message}");
-        pool.record_worker_failure(message);
-        send_ready(&ready, Err(error));
+    let result = run_worker_thread_inner(args, Arc::clone(&ready));
+    if let Err(error) = &result {
+        send_ready(&ready, Err(error.clone()));
+        exit.failed(error);
+        tracing::error!("worker thread {worker_id} failed: {}", error.description());
     }
+    exit.result = Some(result);
 }
+
+type ShareAccept = (usize, Rc<StreamShare>, Result<Accepted>);
 
 struct WorkerState {
     factory: Rc<Factory>,
@@ -870,6 +1117,9 @@ struct WorkerState {
     sockets: Rc<Vec<LocalSocket>>,
     settings: Rc<kj_hyper::server::ServerSettings>,
     http_shutdown: Rc<Shutdown>,
+    shares: Vec<(usize, Rc<StreamShare>)>,
+    accept_futs: FuturesUnordered<LocalBoxFuture<'static, ShareAccept>>,
+    stop_serving: watch::Sender<bool>,
     in_flight_conns: FuturesUnordered<LocalBoxFuture<'static, ()>>,
     in_flight_cmds: FuturesUnordered<LocalBoxFuture<'static, ()>>,
     loop_ports: FuturesUnordered<LocalBoxFuture<'static, ()>>,
@@ -877,20 +1127,23 @@ struct WorkerState {
     last_drain_mode: Option<ShutdownMode>,
     conn_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     drained: DrainedGuard,
+    test_compiler_id: Option<usize>,
 }
 
 impl WorkerState {
-    fn spawn_connection(&self, work: PendingConnection) {
+    fn arm_accept(&self, socket_index: usize, share: Rc<StreamShare>) {
+        self.accept_futs.push(Box::pin(async move {
+            let result = share.accept().await;
+            (socket_index, share, result)
+        }));
+    }
+
+    fn spawn_connection(&self, socket_index: usize, accepted: Accepted) {
         let context = Rc::clone(&self.context);
         let sockets = Rc::clone(&self.sockets);
         let settings = Rc::clone(&self.settings);
         let shutdown = Rc::clone(&self.http_shutdown);
         self.in_flight_conns.push(Box::pin(async move {
-            let PendingConnection {
-                socket_index,
-                accepted,
-                active,
-            } = work;
             serve_connection(
                 &context,
                 &sockets,
@@ -900,28 +1153,37 @@ impl WorkerState {
                 accepted,
             )
             .await;
-            drop(active);
         }));
     }
 
-    fn begin_conn_drain(
-        &mut self,
-        mode: ShutdownMode,
-        conn_rx: &mut mpsc::Receiver<PendingConnection>,
-    ) {
+    fn begin_conn_drain(&mut self, mode: ShutdownMode) {
         self.last_drain_mode = Some(mode);
         if !self.conns_draining {
             self.conns_draining = true;
-            conn_rx.close();
-            if !matches!(mode, ShutdownMode::Abort) {
-                while let Ok(work) = conn_rx.try_recv() {
-                    self.spawn_connection(work);
+            if let Some(worker_id) = self.test_compiler_id {
+                tracing::warn!("lazy drain {worker_id}");
+            }
+            self.accept_futs.clear();
+            if matches!(mode, ShutdownMode::Abort) {
+                for (_, share) in &self.shares {
+                    share.close();
+                }
+            } else {
+                let mut queued = Vec::new();
+                for &(socket_index, ref share) in &self.shares {
+                    for accepted in share.close_and_drain() {
+                        queued.push((socket_index, accepted));
+                    }
+                }
+                for (socket_index, accepted) in queued {
+                    self.spawn_connection(socket_index, accepted);
                 }
             }
             self.http_shutdown.shutdown();
         }
         match mode {
             ShutdownMode::Abort => {
+                ffi::factory_stop_compiler(self.factory.raw());
                 self.in_flight_conns.clear();
                 self.conn_deadline = None;
                 self.drained.signal();
@@ -942,16 +1204,38 @@ impl WorkerState {
         }
     }
 
-    fn spawn_loop_port(&self, origin: ffi::LoopOrigin, stream: LoopbackStream) {
-        let factory = Rc::clone(&self.factory);
-        self.loop_ports.push(Box::pin(async move {
-            let kj_stream = Dialed::from(stream).into_kj();
-            if let Err(error) =
-                ffi::factory_accept_loop_port(factory.raw(), kj_stream, origin).await
-            {
-                listen::log_connection_error("inter-thread loop RPC session failed", &error.into());
+    fn drop_remaining_connections(&mut self) {
+        if !self.conns_draining {
+            self.conns_draining = true;
+            self.accept_futs.clear();
+            for (_, share) in &self.shares {
+                share.close();
             }
-        }));
+            self.http_shutdown.shutdown();
+        }
+        self.in_flight_conns.clear();
+        self.conn_deadline = None;
+        self.drained.signal();
+    }
+
+    fn spawn_loop_port(&self, origin: ffi::LoopOrigin, stream: LoopbackStream) {
+        if *self.stop_serving.borrow() {
+            return;
+        }
+        let factory = Rc::clone(&self.factory);
+        let stop = self.stop_serving.subscribe();
+        self.loop_ports.push(Box::pin(serve_loop_port(
+            factory,
+            stream,
+            origin,
+            stop,
+            "inter-thread loop RPC session failed",
+        )));
+    }
+
+    fn stop_serving(&mut self) {
+        let _ = self.stop_serving.send_replace(true);
+        self.loop_ports.clear();
     }
 
     fn dispatch_command(&self, cmd: WorkerCommand) {
@@ -999,13 +1283,17 @@ impl WorkerState {
                 };
                 self.in_flight_cmds.push(Box::pin(async move {
                     let result = match identity.to_handle() {
-                        Ok(id) => namespace.local_evict_for_test(id, hibernate).await,
+                        Ok(id) => namespace.local_evict_for_test(&id, hibernate).await,
                         Err(error) => Err(error),
                     };
                     let _ = reply.send(result);
                 }));
             }
-            WorkerCommand::HandOff { deadlines, reply } => {
+            WorkerCommand::HandOff {
+                deadlines,
+                slots,
+                reply,
+            } => {
                 let namespaces: Vec<_> = self
                     .server
                     .services()
@@ -1015,7 +1303,7 @@ impl WorkerState {
                     .filter(|ns| ns.cluster().is_some())
                     .collect();
                 self.in_flight_cmds.push(Box::pin(async move {
-                    let stopped = crate::actor::hand_off_all(&namespaces, deadlines).await;
+                    let stopped = crate::actor::hand_off_all(&namespaces, deadlines, &slots).await;
                     let _ = reply.send(stopped);
                 }));
             }
@@ -1066,7 +1354,7 @@ enum WorkerEvent {
     ConnDone,
     CmdDone,
     PortDone,
-    Connection(Option<PendingConnection>),
+    Connection(ShareAccept),
     Command(Option<WorkerCommand>),
     LoopPort(Option<(ffi::LoopOrigin, LoopbackStream)>),
 }
@@ -1139,10 +1427,10 @@ async fn next_worker_event(state: &mut WorkerState, channels: &mut WorkerChannel
     );
     let mut recv_conn = std::pin::pin!(
         async {
-            if state.conns_draining {
-                std::future::pending().await
+            if !state.conns_draining && !state.accept_futs.is_empty() {
+                state.accept_futs.select_next_some().await
             } else {
-                channels.conns.recv().await
+                std::future::pending().await
             }
         }
         .fuse()
@@ -1169,8 +1457,9 @@ async fn drive_worker_loop(
     loop {
         match next_worker_event(state, channels).await {
             WorkerEvent::Shutdown(deadline) => return deadline,
-            WorkerEvent::DrainConns(mode) => state.begin_conn_drain(mode, &mut channels.conns),
+            WorkerEvent::DrainConns(mode) => state.begin_conn_drain(mode),
             WorkerEvent::ConnDeadline => {
+                ffi::factory_stop_compiler(state.factory.raw());
                 state.in_flight_conns.clear();
                 state.conn_deadline = None;
                 state.drained.signal();
@@ -1181,11 +1470,14 @@ async fn drive_worker_loop(
                     state.drained.signal();
                 }
             }
-            WorkerEvent::CmdDone | WorkerEvent::PortDone => {}
-            WorkerEvent::Connection(Some(work)) => state.spawn_connection(work),
-            WorkerEvent::Connection(None) => {
-                state.begin_conn_drain(ShutdownMode::Graceful, &mut channels.conns);
+            WorkerEvent::Connection((index, share, Ok(accepted))) => {
+                state.arm_accept(index, share);
+                state.spawn_connection(index, accepted);
             }
+            // The coordinator observes the same fatal error and aborts the run.
+            WorkerEvent::Connection((_, _, Err(_)))
+            | WorkerEvent::CmdDone
+            | WorkerEvent::PortDone => {}
             WorkerEvent::LoopPort(Some((origin, stream))) => state.spawn_loop_port(origin, stream),
             WorkerEvent::Command(Some(cmd)) => state.dispatch_command(cmd),
             WorkerEvent::Command(None) | WorkerEvent::LoopPort(None) => {
@@ -1247,6 +1539,7 @@ fn run_worker_thread_inner(
         config,
         worker_id,
         worker_count,
+        shares,
         mut channels,
         drained,
     } = args;
@@ -1278,8 +1571,6 @@ fn run_worker_thread_inner(
                 shutdown_on_drain.shutdown();
             });
 
-            send_ready(&ready, Ok(()));
-
             let mut state = WorkerState {
                 factory: Rc::clone(&factory),
                 server: Rc::clone(&server),
@@ -1287,6 +1578,9 @@ fn run_worker_thread_inner(
                 sockets,
                 settings,
                 http_shutdown,
+                shares: Vec::with_capacity(shares.len()),
+                accept_futs: FuturesUnordered::new(),
+                stop_serving: watch::channel(false).0,
                 in_flight_conns: FuturesUnordered::new(),
                 in_flight_cmds: FuturesUnordered::new(),
                 loop_ports: FuturesUnordered::new(),
@@ -1294,12 +1588,23 @@ fn run_worker_thread_inner(
                 last_drain_mode: None,
                 conn_deadline: None,
                 drained,
+                test_compiler_id: config.test_compiler.then_some(worker_id),
             };
 
-            let shutdown_deadline = drive_worker_loop(&mut state, &mut channels).await;
+            for (index, share) in shares {
+                let share = Rc::new(share);
+                state.arm_accept(index, Rc::clone(&share));
+                state.shares.push((index, share));
+            }
+            send_ready(&ready, Ok(()));
 
-            state.in_flight_conns.clear();
-            state.drained.signal();
+            let shutdown_deadline = drive_worker_loop(&mut state, &mut channels).await;
+            if matches!(*channels.drain.borrow(), Some(ShutdownMode::Abort)) {
+                // Abort can bypass the drain event because `next_worker_event` favors `shutdown`.
+                ffi::factory_stop_compiler(factory.raw());
+            }
+            // Shutdown can win the race with the connection drain signal.
+            state.drop_remaining_connections();
             let deadline = shutdown_deadline
                 .unwrap_or_else(|| tokio::time::Instant::now() + WORKER_SHUTDOWN_GRACE);
             drain_worker_commands(
@@ -1309,10 +1614,13 @@ fn run_worker_thread_inner(
                 deadline,
             )
             .await;
+            state.stop_serving();
+            ffi::factory_stop_compiler(factory.raw());
             drop(state);
             sessions.clear();
+            factory.sleep(Duration::ZERO).await;
             crate::run::stop_containers(&server, Some(deadline)).await;
-            server.abort_all_actors(None);
+            server.shutdown_all_actors(Some(&kj::disconnected!("Server shutting down.")));
             if config.pool.is_shutting_down()
                 && let Some(watch) = loop_watch
             {
@@ -1348,18 +1656,11 @@ async fn serve_connection(
     settings: &Rc<kj_hyper::server::ServerSettings>,
     shutdown: &Rc<Shutdown>,
     socket_index: usize,
-    accepted: StdAccepted,
+    accepted: Accepted,
 ) {
     let Some(socket) = sockets.get(socket_index) else {
         tracing::error!("unknown socket index {socket_index}");
         return;
-    };
-    let accepted = match accepted.into_accepted() {
-        Ok(accepted) => accepted,
-        Err(error) => {
-            listen::log_connection_error("attaching connection to worker thread", &error);
-            return;
-        }
     };
     match socket {
         LocalSocket::Http(http) => {
@@ -1395,81 +1696,30 @@ async fn serve_connection(
     }
 }
 
-/// Runs an accept loop on the coordinator thread for one stream socket, handing every accepted
-/// connection to `pool` to run on the least-loaded worker thread.
-///
-/// Transient `Overloaded` errors from `accept()` (such as `EMFILE` / `ENFILE`) back off briefly
-/// and retry rather than crashing the server.
-pub async fn accept_to_pool(
-    listener: StreamListener,
-    socket_index: usize,
-    pool: Arc<WorkerPool>,
+/// Reports the first fatal accept error from any shared listener, even when every worker is
+/// busy. Draining takes priority over a concurrent failure.
+pub async fn supervise_acceptor(
+    fatals: Vec<watch::Receiver<Option<crate::Error>>>,
     mut draining: watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut drained = std::pin::pin!(
-        async move {
-            let _ = draining.wait_for(|d| *d).await;
-        }
-        .fuse()
-    );
+    let mut drained = std::pin::pin!(draining.wait_for(|draining| *draining).fuse());
+    let mut failures: FuturesUnordered<_> = fatals
+        .into_iter()
+        .map(|mut fatal| async move {
+            let _ = fatal.wait_for(Option::is_some).await;
+            fatal.borrow().clone()
+        })
+        .collect();
     loop {
-        let mut accepting = std::pin::pin!(listener.accept().fuse());
-        let accepted = match futures::select_biased! {
-            () = drained => break,
-            accepted = accepting => accepted,
-        } {
-            Ok(accepted) => accepted,
-            Err(error) if error.exception_type() == KjExceptionType::Overloaded => {
-                tracing::warn!(
-                    "accept() overloaded, backing off briefly: {}",
-                    error.description()
-                );
-                let mut backoff =
-                    std::pin::pin!(tokio::time::sleep(ACCEPT_OVERLOAD_BACKOFF).fuse());
-                futures::select_biased! {
-                    () = drained => break,
-                    () = backoff => continue,
+        futures::select_biased! {
+            _ = drained => return Ok(()),
+            failure = failures.select_next_some() => {
+                if let Some(error) = failure {
+                    return Err(error);
                 }
-            }
-            Err(error) => return Err(error),
-        };
-        match StdAccepted::from_accepted(accepted) {
-            Ok(accepted) => {
-                if let Err(error) = pool.dispatch_connection(socket_index, accepted) {
-                    match error.exception_type() {
-                        KjExceptionType::Overloaded => {
-                            tracing::warn!(
-                                "worker connection queues overloaded, backing off briefly: {}",
-                                error.description()
-                            );
-                            let mut backoff =
-                                std::pin::pin!(tokio::time::sleep(ACCEPT_OVERLOAD_BACKOFF).fuse());
-                            futures::select_biased! {
-                                () = drained => break,
-                                () = backoff => {}
-                            }
-                        }
-                        KjExceptionType::Disconnected => {
-                            if pool.is_shutting_down() {
-                                break;
-                            }
-                            return Err(error);
-                        }
-                        _ => {
-                            listen::log_connection_error(
-                                "dispatching connection to worker thread",
-                                &error,
-                            );
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                listen::log_connection_error("detaching accepted connection", &error);
             }
         }
     }
-    Ok(())
 }
 
 /// A stub's channel to a Durable Object running on another worker thread.

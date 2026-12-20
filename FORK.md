@@ -5,7 +5,8 @@ execution environment. Upstream is [`cloudflare/workerd`](https://github.com/clo
 Apache-2.0; the upstream `LICENSE` applies to everything here.
 
 We fork for one reason: `workerd serve` ships `NullIsolateLimitEnforcer` / `NullLimitEnforcer`,
-so a stock binary enforces no per-Worker CPU, memory or subrequest budget. Cloudflare's
+so a stock binary enforced no per-Worker CPU, memory or subrequest budget (upstream has since
+added `limits.memoryMb`; the fork keeps the rest). Cloudflare's
 production embedder implements those interfaces; the interfaces themselves are upstream and
 public. Our patches implement them for the standalone server and expose them in the config.
 
@@ -44,8 +45,8 @@ optionally with a `tag` input):
    - **conflict** — pushes a branch holding upstream's tree, opens a PR that shows the
      conflict, comments the conflicting paths, and labels it `sync-conflict`.
 
-When a newer release's clean sync PR opens, older clean sync PRs are closed as superseded;
-`sync-conflict` PRs are left open in case someone is resolving one.
+When a newer release's sync PR opens, older sync PRs (clean or `sync-conflict`) are closed as
+superseded and their branches deleted: a conflict resolution is redone against the newest release.
 
 `.gitattributes` marks `.github/workflows/**` and `.github/actions/**` as `merge=ours`, and the
 sync job restores both trees from `of` after the merge (dropping files upstream added). That
@@ -169,8 +170,8 @@ a `GITHUB_TOKEN` push is accepted at all.
 
 | Patch | Files | Purpose |
 | --- | --- | --- |
-| `limits` (W2) | `src/workerd/server/of-limits.{h,c++}`, `thread-*` helpers in the same file, `workerd.capnp`, `worker.rs`, `bridge.rs`, `loader.rs`, `config.rs`, `run.rs`, `worker-factory.c++`, `io/limit-enforcer.h`, `io/io-context.c++`, `io/worker-interface.{h,c++}` | Per-Worker CPU / memory / subrequest / outbound-connection limits with Cloudflare's error semantics, plus Cloudflare's fixed 1 second startup CPU budget (each startup entry point runs under the same thread-CPU watchdog; an overrun fails startup with the exceeded-CPU exception instead of hanging the process). `memoryMb` counts V8's external memory (ArrayBuffer/WebAssembly backing stores) as well as the JS heap, checked at each turn boundary, and aborts the request with the memory-limit error; SQLite/DO storage stays outside the budget. Dynamically loaded Workers honor `WorkerCode.limits` and `getEntrypoint()`/`getDurableObjectClass()` `options.limits` (the documented lower-of-the-two merge), capped by the loading Worker's `limits` group. `limits.outboundConnections` (@24) preserves Cloudflare's "the request past the cap waits" behavior: `LimitEnforcer::newOutboundConnection()` hands out a lease that `IoContext::getSubrequest()` attaches to the client, so the slot is held until the caller drops it (normally when the response body is read) and the next request takes it over |
-| `loader-quotas` | `workerd.capnp`, `bindings.rs`, `loader.rs`, `config.rs`, `bindings-test.rs` | `workerLoader.maxWorkers`: bounds the live dynamic workers one loader may hold (loading, loaded or serving, named or not); `get()`/`load()` past the bound fail until a worker's handles are released. `maxWorkers` is a fork field number (@29) — upstream may not reuse it. The quota error carries a `jsg.Error:` prefix so it tunnels to tenant JS instead of surfacing as a sanitized `internal error` |
+| `limits` (W2) | `src/workerd/server/of-limits.{h,c++}`, `thread-*` helpers in the same file, `workerd.capnp`, `worker.rs`, `bridge.rs`, `loader.rs`, `config.rs`, `run.rs`, `worker-factory.c++`, `io/limit-enforcer.h`, `io/io-context.c++`, `io/worker-interface.{h,c++}` | Per-Worker CPU / subrequest / outbound-connection limits with Cloudflare's error semantics, plus Cloudflare's fixed 1 second startup CPU budget (each startup entry point runs under the same thread-CPU watchdog; an overrun fails startup with the exceeded-CPU exception instead of hanging the process). Memory is upstream's: `Worker.limits.memoryMb` and `WorkerLoader.limits.memoryMb` (at most 3584 MiB) go to `SingleTenantIsolateLimitEnforcer`, which terminates the over-limit Worker's isolate and recycles only that Worker; the fork's `OfLimitEnforcer` / `OfIsolateLimitEnforcer` wrap upstream's enforcers and add the other dimensions (`limits` ordinals follow upstream: `memoryMb @0`, then the fork's `cpuMs @1`, `subRequests @2`, `outboundConnections @3`). Dynamically loaded Workers honor `WorkerCode.limits` and `getEntrypoint()`/`getDurableObjectClass()` `options.limits` (the documented lower-of-the-two merge), capped by the loading Worker's `limits` group. `limits.outboundConnections` preserves Cloudflare's "the request past the cap waits" behavior: `LimitEnforcer::newOutboundConnection()` hands out a lease that `IoContext::getSubrequest()` attaches to the client, so the slot is held until the caller drops it (normally when the response body is read) and the next request takes it over |
+| `loader-quotas` | `workerd.capnp`, `bindings.rs`, `loader.rs`, `config.rs`, `bindings-test.rs` | `workerLoader.maxWorkers`: bounds the live dynamic workers one loader may hold (loading, loaded or serving, named or not); `get()`/`load()` past the bound fail until a worker's handles are released. `maxWorkers` is a fork field number (@30, after upstream's `limits @29`). The quota error carries a `jsg.Error:` prefix so it tunnels to tenant JS instead of surfacing as a sanitized `internal error` |
 | `bind-fatal` | `src/workerd/server/server/listen/mod.rs` | A socket that fails to bind kills the process, even under `--watch`. Upstream's tolerant `Reporter` serves with `sockets[i] = None`, so a `--watch` re-exec that hits stale binds stays alive serving nothing; OF's swap-unix flow relies on the image dying so the supervisor can preclear and relaunch. Pure config errors (no address, `--socket-fd` on UDP) stay tolerant — they are fixable by editing the watched config. Removal: upstream makes listener bind failures fatal again or grows a flag with that meaning |
 
 Anything that changes public behaviour must also be reflected in Vibeploy's

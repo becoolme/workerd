@@ -37,6 +37,15 @@
 // - Decoding a stale fixed-length `SharedArrayBuffer` retained across
 //   `WebAssembly.Memory.grow()` uses the buffer's JS `byteLength` (both with
 //   and without options), rather than C++ JSG's grown backing-store length.
+//
+// C++ BEHAVIOUR COPIED ON PURPOSE
+//
+// - Without text_decoder_replace_surrogates, a streaming (non-flush) UTF-16LE
+//   chunk that takes the fast path (even length, nothing pending from an
+//   earlier chunk) replaces lone surrogates with U+FFFD, or throws when
+//   fatal, if its last code unit has bit 0x400 clear, and passes them
+//   through otherwise. A chunk that follows pending state always replaces
+//   them, as in C++. See icu_is_surrogate_lead() in text_decoder.rs.
 
 import type { RuntimeClassHelpers } from './runtime-class';
 import type { SerializationHelpers } from './serialization';
@@ -101,18 +110,12 @@ const kUtf8Id = utf8Id;
 const kResolvedNames: Map<number, string> = new SafeMap();
 kResolvedNames.set(kUtf8Id, 'utf-8');
 
-const kNullCtorOptions =
-  'Cannot initialize ConstructorOptions with required members from an ' +
-  'undefined or null value.';
 const kInvalidCtorOptions =
   "Failed to construct 'TextDecoder': constructor parameter 2 is not of " +
   "type 'ConstructorOptions'.";
 const kInvalidDecodeInput =
   "Failed to execute 'decode' on 'TextDecoder': parameter 1 is not of " +
   "type 'BufferSource or ArrayBuffer or ArrayBufferView'.";
-const kNullDecodeOptions =
-  'Cannot initialize DecodeOptions with required members from an ' +
-  'undefined or null value.';
 const kInvalidDecodeOptions =
   "Failed to execute 'decode' on 'TextDecoder': parameter 2 is not of " +
   "type 'DecodeOptions'.";
@@ -155,12 +158,10 @@ class TextDecoder {
     // before validating the label.
     const rawLabel = label === undefined ? undefined : `${label}`;
 
+    // Web IDL converts null, like undefined, to an empty dictionary.
     let fatal = false;
     let ignoreBOM = false;
-    if (options !== undefined) {
-      if (options === null) {
-        throw new TypeErrorCtor(kNullCtorOptions);
-      }
+    if (options !== undefined && options !== null) {
       if (typeof options !== 'object' && typeof options !== 'function') {
         throw new TypeErrorCtor(kInvalidCtorOptions);
       }
@@ -255,10 +256,7 @@ class TextDecoder {
     }
 
     let stream = false;
-    if (options !== undefined) {
-      if (options === null) {
-        throw new TypeErrorCtor(kNullDecodeOptions);
-      }
+    if (options !== undefined && options !== null) {
       if (typeof options !== 'object' && typeof options !== 'function') {
         throw new TypeErrorCtor(kInvalidDecodeOptions);
       }

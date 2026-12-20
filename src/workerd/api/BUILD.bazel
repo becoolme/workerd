@@ -18,6 +18,7 @@ filegroup(
         "bootstrap-utils.c++",
         "cache.c++",
         "container.c++",
+        "entrypoints-bootstrap.c++",
         "event-target-bootstrap.c++",
         "events.c++",
         "export-loopback.c++",
@@ -51,7 +52,6 @@ filegroup(
         "tracing.c++",
         "unsafe.c++",
         "url-bridge.c++",
-        "url-standard.c++",
         "web-socket.c++",
         "worker-rpc.c++",
     ] + glob(
@@ -83,6 +83,7 @@ filegroup(
         "cache.h",
         "cache-context-ref.h",
         "container.h",
+        "entrypoints-bootstrap.h",
         "event-target-bootstrap.h",
         "events.h",
         "export-loopback.h",
@@ -108,6 +109,7 @@ filegroup(
         "request-io.h",
         "restore.h",
         "scheduled.h",
+        "scheduler-bootstrap.h",
         "service-stub.h",
         "service-target.h",
         "snapshot.h",
@@ -119,7 +121,6 @@ filegroup(
         "tracing.h",
         "unsafe.h",
         "url-bridge.h",
-        "url-standard.h",
         "web-socket.h",
         "worker-rpc.h",
     ] + glob(
@@ -352,8 +353,10 @@ wd_cc_library(
     hdrs = ["compression.h"],
     visibility = ["//visibility:public"],
     deps = [
+        "//src/rust/compression-codec",
         "//src/workerd/io:features",
         "//src/workerd/jsg",
+        "//src/workerd/util:autogate",
         "//src/workerd/util:ring-buffer",
         "@capnp-cpp//src/kj/compat:kj-brotli",
         "@capnp-cpp//src/kj/compat:kj-gzip",
@@ -477,8 +480,6 @@ wd_cc_library(
         ":streams",
         ":streams-compression",
         ":streams-encoding",
-        ":urlpattern",
-        ":urlpattern-standard",
         ":worker-loader",
         "//src/workerd/jsg:rtti",
     ],
@@ -670,7 +671,6 @@ wd_cc_library(
     implementation_deps = [":util"],
     visibility = ["//visibility:public"],
     deps = [
-        "//src/workerd/io:compatibility-date_capnp",
         "//src/workerd/jsg",
         "@capnp-cpp//src/kj",
         "@capnp-cpp//src/kj/compat:kj-http",
@@ -699,31 +699,6 @@ wd_cc_library(
     visibility = ["//visibility:public"],
     deps = [
         "//src/workerd/jsg",
-        "@capnp-cpp//src/kj",
-    ],
-)
-
-wd_cc_library(
-    name = "urlpattern",
-    srcs = ["urlpattern.c++"],
-    hdrs = ["urlpattern.h"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":url",
-        "//src/workerd/jsg",
-        "@capnp-cpp//src/kj",
-    ],
-)
-
-wd_cc_library(
-    name = "urlpattern-standard",
-    srcs = ["urlpattern-standard.c++"],
-    hdrs = ["urlpattern-standard.h"],
-    visibility = ["//visibility:public"],
-    deps = [
-        ":urlpattern-regex",
-        "//src/workerd/jsg",
-        "@ada-url",
         "@capnp-cpp//src/kj",
     ],
 )
@@ -1108,10 +1083,12 @@ kj_test(
 
 kj_test(
     src = "sockets-test.c++",
+    shard_count = 2,
     deps = [
         "//src/workerd/io",
         "//src/workerd/io:worker-interface",
-        "//src/workerd/tests:test-fixture",
+        "//src/workerd/tests:test-fixture-expose-gc",
+        "@capnp-cpp//src/capnp:capnp-rpc",
     ],
 )
 
@@ -1131,8 +1108,6 @@ kj_test(
         ":html-rewriter",
         ":rtti",
         ":streams",
-        ":urlpattern",
-        ":urlpattern-standard",
         "//src/rust/jsg-cpp:ffi",
         "//src/workerd/io",
         "//src/workerd/jsg:rtti",
@@ -1213,6 +1188,9 @@ kj_test(
 
 kj_test(
     src = "jsrpc-call-plan-test.c++",
+    # Most cases start one or two TestFixture isolates; running them all in one process can exceed
+    # the 15s medium-test timeout in debug builds with all autogates enabled.
+    shard_count = 4,
     deps = [
         "//src/workerd/io",
         "//src/workerd/io:worker-interface",
@@ -1249,6 +1227,15 @@ kj_test(
         "//src/workerd/io",
         "//src/workerd/io:worker-interface",
         "//src/workerd/util:stream-utils",
+    ],
+)
+
+kj_test(
+    src = "jsrpc-transient-target-reentry-test.c++",
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/io:worker-interface",
+        "//src/workerd/tests:test-fixture",
     ],
 )
 

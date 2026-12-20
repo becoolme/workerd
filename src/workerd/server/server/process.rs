@@ -139,6 +139,7 @@ pub fn command_options(
         predictable: false,
         gc_stress: false,
         bench_mode: false,
+        v8_background_threads: crate::multithread::default_v8_background_threads(),
     };
     if let Some(test) = test {
         // Info logging so that uncaught exceptions are displayed.
@@ -164,6 +165,7 @@ pub fn command_options(
 #[must_use]
 pub fn serve_factory_options(options: &ServeOrTestOptions) -> ffi::FactoryOptions {
     ffi::FactoryOptions {
+        console_mode: ffi::ConsoleMode::STDOUT,
         async_trace_stacks: options.async_trace_stacks.into(),
         async_trace_promises: options.async_trace_promises,
         experimental: options.experimental,
@@ -180,6 +182,7 @@ pub fn serve_factory_options(options: &ServeOrTestOptions) -> ffi::FactoryOption
         startup_snapshots: true,
         python_preload: true,
         share_process_state: false,
+        multithreaded: false,
     }
 }
 

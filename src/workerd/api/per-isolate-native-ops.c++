@@ -5,18 +5,24 @@
 #include "per-isolate-native-ops.h"
 
 #include <workerd/api/abort-bootstrap.h>
+#include <workerd/api/basics.h>
 #include <workerd/api/bootstrap-utils.h>
+#include <workerd/api/cache.h>
 #include <workerd/api/compression.h>
+#include <workerd/api/crypto/crypto.h>
 #include <workerd/api/crypto/digest-bootstrap.h>
 #include <workerd/api/encoding.h>
+#include <workerd/api/entrypoints-bootstrap.h>
 #include <workerd/api/event-target-bootstrap.h>
 #include <workerd/api/filesystem-bootstrap.h>
 #include <workerd/api/global-scope.h>
 #include <workerd/api/navigator-bootstrap.h>
 #include <workerd/api/performance-bootstrap.h>
 #include <workerd/api/request-io.h>
+#include <workerd/api/scheduler-bootstrap.h>
 #include <workerd/api/url-bootstrap.h>
 #include <workerd/api/urlpattern-bootstrap.h>
+#include <workerd/io/features.h>
 #include <workerd/io/io-context.h>
 #include <workerd/jsg/jsg.h>
 #include <workerd/jsg/jsvalue.h>
@@ -152,6 +158,17 @@ static void AddAbortAlgorithm(const v8::FunctionCallbackInfo<v8::Value>& args) {
   });
 }
 
+// scheduler.wait() once the TypeScript layer has converted its arguments (see
+// scheduler-bootstrap.h). Plain method: it allocates and can throw.
+static void SchedulerWait(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
+    auto& js = jsg::Lock::from(args.GetIsolate());
+    JSG_REQUIRE(args[0]->IsNumber(), TypeError, "wait() expects a number");
+    return v8::Local<v8::Value>(api::schedulerWaitForBootstrap(
+        js, args[0].As<v8::Number>()->Value(), jsg::JsValue(args[1])));
+  });
+}
+
 // The EventTarget seam (see event-target-bootstrap.h). Plain methods: they allocate, can throw,
 // and some call back into JavaScript.
 static void SetListenerCountHook(const v8::FunctionCallbackInfo<v8::Value>& args) {
@@ -229,6 +246,21 @@ static void CreateTrustedErrorEvent(const v8::FunctionCallbackInfo<v8::Value>& a
     auto& js = jsg::Lock::from(args.GetIsolate());
     return v8::Local<v8::Value>(
         api::EventTargetBootstrap::createTrustedErrorEvent(js, jsg::JsValue(args[0])));
+  });
+}
+
+// The checks of the TypeScript entrypoint base classes' `ctx` (see entrypoints-bootstrap.h).
+static void IsDurableObjectState(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
+    auto& js = jsg::Lock::from(args.GetIsolate());
+    return js.boolean(api::EntrypointsBootstrap::isDurableObjectState(js, jsg::JsValue(args[0])));
+  });
+}
+
+static void IsExecutionContext(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
+    auto& js = jsg::Lock::from(args.GetIsolate());
+    return js.boolean(api::EntrypointsBootstrap::isExecutionContext(js, jsg::JsValue(args[0])));
   });
 }
 
@@ -414,6 +446,21 @@ static void QueueReaction(const v8::FunctionCallbackInfo<v8::Value>& args) {
   });
 }
 
+static api::ServiceWorkerGlobalScope& currentGlobalScope(jsg::Lock& js) {
+  auto context = js.v8Context();
+  return jsg::extractInternalPointer<api::ServiceWorkerGlobalScope, true>(
+      js.v8Isolate, context, context->Global(), jsg::kNonResourceWrappableTagRange);
+}
+
+static void ReportError(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
+    auto& js = jsg::Lock::from(args.GetIsolate());
+    auto& global = currentGlobalScope(js);
+    global.reportError(js, jsg::JsValue(args[0]));
+    return v8::Local<v8::Value>(js.undefined());
+  });
+}
+
 // Logs the string argument as a warning about the Worker's code, through
 // IoContext::logWarningOnce(), which logs each message once per isolate. Outside a request it logs
 // nothing, as the C++ streams implementation's warnings do. Throws a TypeError for a non-string.
@@ -436,12 +483,6 @@ static void LogWarningOnce(const v8::FunctionCallbackInfo<v8::Value>& args) {
 // whichever global set it, and both draw ids from the same generator. The bootstrap checks the
 // receiver and converts the arguments, with JSG's messages, before it calls an op, which still
 // checks what it uses. Plain methods: they allocate and can throw.
-
-static api::ServiceWorkerGlobalScope& currentGlobalScope(jsg::Lock& js) {
-  auto context = js.v8Context();
-  return jsg::extractInternalPointer<api::ServiceWorkerGlobalScope, true>(
-      js.v8Isolate, context, context->Global(), jsg::kNonResourceWrappableTagRange);
-}
 
 static jsg::JsFunction requireFunction(jsg::JsValue value, kj::StringPtr op) {
   return JSG_REQUIRE_NONNULL(
@@ -558,16 +599,14 @@ static void SetImmediate(const v8::FunctionCallbackInfo<v8::Value>& args) {
   });
 }
 
-// clearImmediate(value): clears `value` and returns true if it is an Immediate, or returns false
-// for anything else, which the bootstrap then treats as JSG does.
+// clearImmediate(value): clears `value` if it is an Immediate, and ignores anything else.
 static void ClearImmediate(const v8::FunctionCallbackInfo<v8::Value>& args) {
   jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
     auto& js = jsg::Lock::from(args.GetIsolate());
     KJ_IF_SOME(immediate, immediateHandler(js).tryUnwrap(js, args[0])) {
       currentGlobalScope(js).clearImmediate(kj::mv(immediate));
-      return js.boolean(true);
     }
-    return js.boolean(false);
+    return v8::Local<v8::Value>(js.undefined());
   });
 }
 
@@ -593,16 +632,6 @@ static void Utf8Length(const v8::FunctionCallbackInfo<v8::Value>& args) {
     auto str = JSG_REQUIRE_NONNULL(
         jsg::JsValue(args[0]).tryCast<jsg::JsString>(), TypeError, "utf8Length() expects a string");
     return js.num(static_cast<double>(str.utf8Length(js)));
-  });
-}
-
-// TextEncoder.encode() for the TypeScript TextEncoderStream: see api::encodeUtf8Chunk.
-static void EncodeUtf8(const v8::FunctionCallbackInfo<v8::Value>& args) {
-  jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
-    auto& js = jsg::Lock::from(args.GetIsolate());
-    auto str = JSG_REQUIRE_NONNULL(
-        jsg::JsValue(args[0]).tryCast<jsg::JsString>(), TypeError, "encodeUtf8() expects a string");
-    return api::encodeUtf8Chunk(js, str);
   });
 }
 
@@ -670,6 +699,87 @@ static void PerformanceNow(const v8::FunctionCallbackInfo<v8::Value>& args) {
     auto& js = jsg::Lock::from(args.GetIsolate());
     return js.num(
         api::performanceNowForBootstrap(js, args.This(), unpackTagRange(jsg::callbackData(args))));
+  });
+}
+
+// TODO(soon): Temporary until the TS conversion of the types is completed.
+template <typename T>
+static void GlobalGetInstance(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
+    auto& js = jsg::Lock::from(args.GetIsolate());
+    return js.allocWrapped<T>();
+  });
+}
+
+static void GlobalGetPerformance(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
+    auto& js = jsg::Lock::from(args.GetIsolate());
+    return js.allocWrapped<api::Performance>(Worker::Isolate::from(js).getLimitEnforcer());
+  });
+}
+
+// With the new module registry, a require() at evaluation depth 0 drains the microtask queue, so
+// resolving a module the first time user code reads `Buffer` or `process` during a request would
+// run the Worker's pending microtasks inside the read. The modules these resolve are synchronous
+// built-ins that settle without a drain, so they are resolved as if nested in a module evaluation:
+// this enters `scope` for the caller's duration.
+static void enterNodeGlobalResolution(
+    jsg::Lock& js, kj::Maybe<jsg::Lock::ModuleEvaluationScope>& scope) {
+  if (isNewModuleRegistryEnabled(FeatureFlags::get(js))) {
+    scope.emplace(js);
+  }
+}
+
+// nativeOps('globals').getBuffer(): the value of the `Buffer` global under nodejs_compat_v2, which
+// is node:buffer's Buffer, or undefined without a module registry. Each call resolves the module,
+// which loads it on the first. The global is a lazy data property (src/per_isolate/node-globals.ts),
+// which keeps the result.
+static void GlobalGetBuffer(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
+    auto& js = jsg::Lock::from(args.GetIsolate());
+    kj::Maybe<jsg::Lock::ModuleEvaluationScope> scope;
+    enterNodeGlobalResolution(js, scope);
+    KJ_IF_SOME(module, js.resolveModule("node:buffer"_kj)) {
+      // When requireReturnsDefaultExport is enabled, resolveModule() returns the default export.
+      // Otherwise it returns the module namespace.
+      jsg::JsObject obj = module;
+      if (module.has(js, "default"_kj)) {
+        obj = JSG_REQUIRE_NONNULL(module.get(js, "default"_kj).tryCast<jsg::JsObject>(), TypeError,
+            "Invalid node:buffer implementation");
+      }
+      auto buffer = obj.get(js, "Buffer"_kj);
+      JSG_REQUIRE(buffer.isFunction(), TypeError, "Invalid node:buffer implementation");
+      return buffer;
+    }
+    // No module registry is installed, so there is no node:buffer.
+    return js.v8Undefined();
+  });
+}
+
+// nativeOps('globals').getProcess(): the value of the `process` global under nodejs_compat_v2,
+// which is the process object, or undefined without a module registry. Each call resolves the
+// module, which loads it on the first. The global is a lazy data property
+// (src/per_isolate/node-globals.ts), which keeps the result.
+static void GlobalGetProcess(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
+    auto& js = jsg::Lock::from(args.GetIsolate());
+    // The process object's own module rather than node:process, whose named exports include the
+    // stdio streams and so force them to be built. enable_nodejs_process_v2 selects which.
+    kj::StringPtr specifier = FeatureFlags::get(js).getEnableNodeJsProcessV2()
+        ? "node-internal:public_process"_kj
+        : "node-internal:legacy_process"_kj;
+    kj::Maybe<jsg::Lock::ModuleEvaluationScope> scope;
+    enterNodeGlobalResolution(js, scope);
+    KJ_IF_SOME(module, js.resolveInternalModule(specifier)) {
+      // When requireReturnsDefaultExport is enabled, resolveInternalModule() returns the default
+      // export. Otherwise it returns the module namespace.
+      auto process =
+          module.has(js, "default"_kj) ? module.get(js, "default"_kj) : jsg::JsValue(module);
+      JSG_REQUIRE(process.isObject(), TypeError, "Invalid node:process implementation");
+      return process;
+    }
+    // No module registry is installed, so there is no process module.
+    return js.v8Undefined();
   });
 }
 
@@ -770,16 +880,18 @@ void initializeDigest(jsg::Lock& js, jsg::JsObject ops) {
 // nativeOps('encoding'): UTF-8 and base64.
 void initializeEncoding(jsg::Lock& js, jsg::JsObject ops) {
   setNativeOp(js, ops, "utf8Length"_kj, Utf8Length);
-  setNativeOp(js, ops, "encodeUtf8"_kj, EncodeUtf8);
   setNativeOp(js, ops, "base64"_kj, Base64);
   setOp(js, ops, "TextDecoderUtil"_kj,
       util::Autogate::isEnabled(util::AutogateKey::TS_TEXT_DECODER)
           ? v8::Local<v8::Value>(api::getTextDecoderUtil(js))
           : js.v8Undefined());
-  setOp(js, ops, "TextEncoderUtil"_kj,
-      util::Autogate::isEnabled(util::AutogateKey::TS_TEXT_ENCODER)
-          ? v8::Local<v8::Value>(api::getTextEncoderUtil(js))
-          : js.v8Undefined());
+  setOp(js, ops, "TextEncoderUtil"_kj, v8::Local<v8::Value>(api::getTextEncoderUtil(js)));
+}
+
+// nativeOps('entrypoints'): entrypoints-bootstrap.h.
+void initializeEntrypoints(jsg::Lock& js, jsg::JsObject ops) {
+  setNativeOp(js, ops, "isDurableObjectState"_kj, IsDurableObjectState);
+  setNativeOp(js, ops, "isExecutionContext"_kj, IsExecutionContext);
 }
 
 // nativeOps('events'): event-target-bootstrap.h.
@@ -826,6 +938,11 @@ void initializePerformance(jsg::Lock& js, jsg::JsObject ops) {
       getFastReceiverMethod(
           js, RequirePerformance, &fast_require_performance_, performanceTemplate));
   setNativeOp(js, ops, "getPerformancePrototype"_kj, GetPerformancePrototype);
+}
+
+// nativeOps('scheduler'): scheduler-bootstrap.h.
+void initializeScheduler(jsg::Lock& js, jsg::JsObject ops) {
+  setNativeOp(js, ops, "wait"_kj, SchedulerWait);
 }
 
 // nativeOps('serialization'): structured cloning (jsg/ser.h).
@@ -891,6 +1008,21 @@ void initializeUtil(jsg::Lock& js, jsg::JsObject ops) {
   setNativeOp(js, ops, "getApiSymbol"_kj, GetApiSymbol);
   setNativeOp(js, ops, "getPrivateSymbol"_kj, GetPrivateSymbol);
   setNativeOp(js, ops, "queueReaction"_kj, QueueReaction);
+  setNativeOp(js, ops, "reportError"_kj, ReportError);
+}
+
+// nativeOps('globals'): methods supporting access to internally
+// implemented globals
+void initializeGlobals(jsg::Lock& js, jsg::JsObject ops) {
+  // TODO(soon): Remove these once these are migrated to TS
+  setNativeOp(js, ops, "getCrypto"_kj, GlobalGetInstance<api::Crypto>);
+  setNativeOp(js, ops, "getCaches"_kj, GlobalGetInstance<api::CacheStorage>);
+  setNativeOp(js, ops, "getScheduler"_kj, GlobalGetInstance<api::Scheduler>);
+  setNativeOp(js, ops, "getCloudflare"_kj, GlobalGetInstance<api::Cloudflare>);
+  setNativeOp(js, ops, "getNavigator"_kj, GlobalGetInstance<api::Navigator>);
+  setNativeOp(js, ops, "getPerformance"_kj, GlobalGetPerformance);
+  setNativeOp(js, ops, "getBuffer"_kj, GlobalGetBuffer);
+  setNativeOp(js, ops, "getProcess"_kj, GlobalGetProcess);
 }
 
 constexpr NativeOps NATIVE_OPS[] = {
@@ -898,12 +1030,15 @@ constexpr NativeOps NATIVE_OPS[] = {
   {"compression"_kj, &initializeCompression},
   {"digest"_kj, &initializeDigest},
   {"encoding"_kj, &initializeEncoding},
+  {"entrypoints"_kj, &initializeEntrypoints},
   {"events"_kj, &initializeEvents},
   {"filesystem"_kj, &initializeFilesystem},
+  {"globals"_kj, &initializeGlobals},
   {"io"_kj, &initializeIo},
   {"mime"_kj, &initializeMime},
   {"navigator"_kj, &initializeNavigator},
   {"performance"_kj, &initializePerformance},
+  {"scheduler"_kj, &initializeScheduler},
   {"serialization"_kj, &initializeSerialization},
   {"streams"_kj, &initializeStreams},
   {"timers"_kj, &initializeTimers},

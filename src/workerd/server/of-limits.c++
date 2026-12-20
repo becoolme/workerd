@@ -129,28 +129,9 @@ void releaseThreadHandle(uint64_t) {}
 // =======================================================================================
 // Limits and stable exceptions
 
-uint64_t ofMemoryLimitBytes(uint32_t memoryMb) {
-  return static_cast<uint64_t>(memoryMb) << 20;
-}
-
-bool ofMemoryBudgetExceeded(uint32_t memoryMb, uint64_t heapBytes, uint64_t externalBytes) {
-  if (memoryMb == 0) return false;
-  auto budget = ofMemoryLimitBytes(memoryMb);
-  if (heapBytes > budget) return true;
-  // Written so the sum cannot overflow: `budget - heapBytes` is the headroom left for external
-  // memory.
-  return externalBytes > budget - heapBytes;
-}
-
 kj::Exception ofCpuLimitException() {
   auto e = JSG_KJ_EXCEPTION(OVERLOADED, Error, "Worker exceeded CPU time limit.");
   e.setDetail(CPU_LIMIT_DETAIL_ID, kj::heapArray<kj::byte>(0));
-  return e;
-}
-
-kj::Exception ofMemoryLimitException() {
-  auto e = JSG_KJ_EXCEPTION(OVERLOADED, Error, "Worker has exceeded memory limit.");
-  e.setDetail(MEMORY_LIMIT_DETAIL_ID, kj::heapArray<kj::byte>(0));
   return e;
 }
 
@@ -261,30 +242,18 @@ void OfInvocationLimitState::markCpuExceeded(bool requestTermination) {
   }
 }
 
-void OfInvocationLimitState::markMemoryExceeded(bool requestTermination) {
-  if (memoryExceededFlag.exchange(true, std::memory_order_relaxed)) return;
-  if (requestTermination) {
-    isolateState->noteLimitTermination();
-    isolateState->terminateIsolate();
-  }
-}
-
 kj::Maybe<EventOutcome> OfInvocationLimitState::getLimitsExceeded() const {
-  // A run that exceeds both is reported as memory: the heap limit is the more terminal one.
-  if (memoryExceeded()) return EventOutcome::EXCEEDED_MEMORY;
   if (cpuExceeded()) return EventOutcome::EXCEEDED_CPU;
   return kj::none;
 }
 
 kj::Maybe<kj::Exception> OfInvocationLimitState::getException() const {
-  if (memoryExceeded()) return ofMemoryLimitException();
   if (cpuExceeded()) return ofCpuLimitException();
   return kj::none;
 }
 
 void OfInvocationLimitState::reset() {
   cpuExceededFlag.store(false, std::memory_order_relaxed);
-  memoryExceededFlag.store(false, std::memory_order_relaxed);
 }
 
 // =======================================================================================
@@ -335,29 +304,6 @@ void OfIsolateLimitState::cancelPendingLimitTerminations() {
       // Safe here only because the caller is between JS turns: no JS is executing.
       v8Isolate->CancelTerminateExecution();
     }
-  }
-}
-
-void OfIsolateLimitState::setCurrentInvocation(OfInvocationLimitState& invocation) {
-  currentInvocation.store(&invocation, std::memory_order_relaxed);
-}
-
-void OfIsolateLimitState::clearCurrentInvocation(OfInvocationLimitState& invocation) {
-  OfInvocationLimitState* expected = &invocation;
-  currentInvocation.compare_exchange_strong(
-      expected, nullptr, std::memory_order_relaxed, std::memory_order_relaxed);
-}
-
-void OfIsolateLimitState::condemnMemory(v8::Isolate* isolate) {
-  heapLimitHit.store(true, std::memory_order_relaxed);
-  // The heap callback runs on the allocating JS thread, so the current invocation is the one to
-  // blame. Without one (startup, GC from another thread) only the isolate flag is set.
-  if (auto* invocation = currentInvocation.load(std::memory_order_relaxed)) {
-    invocation->markMemoryExceeded(false);
-  }
-  noteLimitTermination();
-  if (isolate != nullptr) {
-    isolate->TerminateExecution();
   }
 }
 
@@ -467,13 +413,32 @@ kj::Maybe<kj::Own<OfOutboundConnections>> newOutboundConnections(uint32_t limit)
 
 }  // namespace
 
-OfLimitEnforcer::OfLimitEnforcer(
-    OfWorkerLimits limits, kj::Own<OfIsolateLimitState> isolateState)
+OfLimitEnforcer::OfLimitEnforcer(OfWorkerLimits limits,
+    kj::Own<OfIsolateLimitState> isolateState,
+    kj::Maybe<kj::Own<LimitEnforcer>> inner)
     : limits(limits),
       isolateState(kj::mv(isolateState)),
       invocation(kj::atomicRefcounted<OfInvocationLimitState>(
           kj::atomicAddRef(*this->isolateState))),
+      inner(kj::mv(inner)),
       outboundConnections(newOutboundConnections(limits.outboundConnections)) {}
+
+namespace {
+
+// Holds upstream's JS scope (if any) alongside the OF one; members unwind in reverse order, so the
+// OF scope closes first.
+struct CombinedScope {
+  kj::Own<void> innerScope;
+  kj::Own<void> ofScope;
+};
+
+kj::Own<void> combineScopes(kj::Own<void> innerScope, kj::Own<void> ofScope) {
+  if (innerScope.get() == nullptr) return ofScope;
+  if (ofScope.get() == nullptr) return innerScope;
+  return kj::heap<CombinedScope>(CombinedScope{kj::mv(innerScope), kj::mv(ofScope)});
+}
+
+}  // namespace
 
 kj::Duration OfLimitEnforcer::cpuBudget() const {
   return static_cast<int64_t>(limits.cpuMs) * kj::MILLISECONDS;
@@ -501,6 +466,16 @@ class OfLimitEnforcer::JsScope final {
 };
 
 kj::Own<void> OfLimitEnforcer::enterJs(jsg::Lock& lock, IoContext& context) {
+  auto ofScope = enterOfJs();
+  // Upstream's enforcer goes last: it may request V8 termination for a condemned isolate, which
+  // the OF scope's cancellation of stale terminations must not undo.
+  KJ_IF_SOME(i, inner) {
+    return combineScopes(i->enterJs(lock, context), kj::mv(ofScope));
+  }
+  return ofScope;
+}
+
+kj::Own<void> OfLimitEnforcer::enterOfJs() {
   throwIfExceeded();
 
   if (jsScopeDepth > 0) {
@@ -519,26 +494,6 @@ kj::Own<void> OfLimitEnforcer::enterJs(jsg::Lock& lock, IoContext& context) {
   // samples can be cancelled safely.
   isolateState->cancelPendingLimitTerminations();
 
-  if (limits.memoryMb != 0) {
-    // V8's heap constraint and its near-heap-limit callback only see the JavaScript heap; the
-    // isolate's external memory (ArrayBuffer/WebAssembly backing stores, and the adjustment workerd
-    // applies to subrequests) can pass the budget on its own, so account for it here.
-    //
-    // Over the budget, mark the invocation (so the outcome and logs say memory) and abort the
-    // request rather than throwing: `enterJs()` is also entered by the turn that finishes
-    // delivering a response, where an exception would abort the delivery and leave the client
-    // hanging. `IoContext::abort()` is the path the runtime's own hang detection uses, and
-    // `IoContext::onAbort()` rejects with this exception, so the request fails cleanly.
-    v8::HeapStatistics stats;
-    lock.v8Isolate->GetHeapStatistics(&stats);
-    if (ofMemoryBudgetExceeded(
-            limits.memoryMb, stats.total_heap_size(), stats.external_memory())) {
-      invocation->markMemoryExceeded(false);
-      context.abort(ofMemoryLimitException());
-    }
-    isolateState->clearHeapLimit();
-  }
-  isolateState->setCurrentInvocation(*invocation);
   jsScopeDepth = 1;
 
   if (limits.cpuMs != 0) {
@@ -549,7 +504,6 @@ kj::Own<void> OfLimitEnforcer::enterJs(jsg::Lock& lock, IoContext& context) {
         // The budget was already spent by earlier turns of this invocation. Nothing is running,
         // so do not request termination; just fail the turn.
         jsScopeDepth = 0;
-        isolateState->clearCurrentInvocation(*invocation);
         invocation->markCpuExceeded(false);
         kj::throwRecoverableException(ofCpuLimitException());
       }
@@ -558,14 +512,12 @@ kj::Own<void> OfLimitEnforcer::enterJs(jsg::Lock& lock, IoContext& context) {
           kj::atomicAddRef(*invocation), start, remaining);
       if (!registered.valid) {
         jsScopeDepth = 0;
-        isolateState->clearCurrentInvocation(*invocation);
         jsStart = kj::none;
         JSG_FAIL_REQUIRE(Error, "CPU limits are not supported on this platform.");
       }
       token = registered;
     } else {
       jsScopeDepth = 0;
-      isolateState->clearCurrentInvocation(*invocation);
       JSG_FAIL_REQUIRE(Error, "CPU limits are not supported on this platform.");
     }
   }
@@ -581,7 +533,6 @@ void OfLimitEnforcer::endJs() {
     OfLimitWatchdog::instance().finishTurn(t);
     token = kj::none;
   }
-  isolateState->clearCurrentInvocation(*invocation);
 
   KJ_IF_SOME(start, jsStart) {
     KJ_IF_SOME(end, OfLimitWatchdog::currentThreadCpu()) {
@@ -604,7 +555,9 @@ void OfLimitEnforcer::topUpActor() {
   subrequestsUsed = 0;
   aeEventsUsed = 0;
   invocation->reset();
-  isolateState->clearHeapLimit();
+  KJ_IF_SOME(i, inner) {
+    i->topUpActor();
+  }
   // The outbound-connection slots are deliberately not touched: they describe connections that are
   // open right now, not a budget that a new event refills. A lease kept by a client from an earlier
   // event still holds its slot, and frees it when the client goes away.
@@ -620,6 +573,9 @@ void OfLimitEnforcer::newSubrequest(bool isInHouse) {
     JSG_FAIL_REQUIRE(Error, "Too many subrequests.");
   }
   ++subrequestsUsed;
+  KJ_IF_SOME(i, inner) {
+    i->newSubrequest(isInHouse);
+  }
 }
 
 kj::Maybe<kj::Promise<kj::Own<void>>> OfLimitEnforcer::newOutboundConnection(bool isInHouse) {
@@ -661,17 +617,36 @@ size_t OfLimitEnforcer::getBufferingLimit() {
 }
 
 kj::Maybe<EventOutcome> OfLimitEnforcer::getLimitsExceeded() {
+  // A run that exceeds both is reported as memory: the heap limit is the more terminal one.
+  KJ_IF_SOME(i, inner) {
+    KJ_IF_SOME(outcome, i->getLimitsExceeded()) {
+      return outcome;
+    }
+  }
   return invocation->getLimitsExceeded();
 }
 
 kj::Promise<void> OfLimitEnforcer::onLimitsExceeded() {
-  // Enforcement is V8 termination: once the watchdog calls TerminateExecution(), the running turn
-  // throws immediately, so there is nothing to wait for here. (An invocation that is not running
-  // JS cannot consume CPU.)
+  // CPU enforcement is V8 termination: once the watchdog calls TerminateExecution(), the running
+  // turn throws immediately, so there is nothing to wait for here. (An invocation that is not
+  // running JS cannot consume CPU.) Upstream's memory condemnation does resolve a promise.
+  KJ_IF_SOME(i, inner) {
+    return i->onLimitsExceeded();
+  }
   return kj::NEVER_DONE;
 }
 
+size_t OfLimitEnforcer::getSqliteMemoryUsage() const {
+  KJ_IF_SOME(i, inner) {
+    return i->getSqliteMemoryUsage();
+  }
+  return 0;
+}
+
 void OfLimitEnforcer::requireLimitsNotExceeded() {
+  KJ_IF_SOME(i, inner) {
+    i->requireLimitsNotExceeded();
+  }
   KJ_IF_SOME(e, invocation->getException()) {
     isolateState->consumeLimitTermination();
     kj::throwRecoverableException(kj::mv(e));
@@ -688,60 +663,21 @@ void OfLimitEnforcer::requireLimitsNotExceeded() {
 // OfIsolateLimitEnforcer
 
 OfIsolateLimitEnforcer::OfIsolateLimitEnforcer(
-    uint32_t memoryMb, kj::Own<OfIsolateLimitState> state)
-    : memoryMb(memoryMb),
+    kj::Own<IsolateLimitEnforcer> inner, kj::Own<OfIsolateLimitState> state)
+    : inner(kj::mv(inner)),
       state(kj::mv(state)) {}
 
 v8::Isolate::CreateParams OfIsolateLimitEnforcer::getCreateParams() {
-  v8::Isolate::CreateParams params;
-  if (memoryMb != 0) {
-    // Size the young generation consistently with the old one so the whole JS heap, not just the
-    // old generation, tracks the configured budget.
-    v8::ResourceConstraints constraints;
-    constraints.ConfigureDefaultsFromHeapSize(0, ofMemoryLimitBytes(memoryMb));
-    params.constraints = constraints;
-  }
-  return params;
-}
-
-size_t OfIsolateLimitEnforcer::onNearHeapLimit(
-    void* data, size_t currentHeapLimit, size_t) {
-  auto& self = *static_cast<OfIsolateLimitEnforcer*>(data);
-  self.state->condemnMemory(self.isolate);
-
-  // V8 requires the callback to return a limit. Return one fixed ceiling — the configured budget
-  // plus bounded emergency headroom — rather than growing by headroom on every call, so repeated
-  // OOMs cannot creep the budget upward. If V8 is already at that ceiling, returning the current
-  // limit tells it to abort; termination should have unwound the isolate by then.
-  const size_t budget = ofMemoryLimitBytes(self.memoryMb);
-  size_t headroom = budget / 8;
-  headroom = std::max(headroom, static_cast<size_t>(1024 * 1024));
-  headroom = std::min(headroom, static_cast<size_t>(16 * 1024 * 1024));
-  const size_t ceiling =
-      budget > std::numeric_limits<size_t>::max() - headroom ? budget : budget + headroom;
-  if (currentHeapLimit < ceiling) {
-    return ceiling;
-  }
-  return currentHeapLimit;
+  return inner->getCreateParams();
 }
 
 void OfIsolateLimitEnforcer::customizeIsolate(v8::Isolate* isolate) {
-  this->isolate = isolate;
   state->setIsolateLiveness(jsg::IsolateBase::from(isolate).getIsolateLiveness());
-  if (memoryMb != 0) {
-    isolate->AddNearHeapLimitCallback(&onNearHeapLimit, this);
-  }
+  inner->customizeIsolate(isolate);
 }
 
 ActorCacheSharedLruOptions OfIsolateLimitEnforcer::getActorCacheLruOptions() {
-  // Durable Object cache sizing is not part of the Worker's heap budget; keep the standalone
-  // defaults so a limited Worker behaves like an unlimited one here.
-  return {.softLimit = 16 * (1ull << 20),
-    .hardLimit = 128 * (1ull << 20),
-    .staleTimeout = 30 * kj::SECONDS,
-    .dirtyListByteLimit = 8 * (1ull << 20),
-    .maxKeysPerRpc = 128,
-    .neverFlush = true};
+  return inner->getActorCacheLruOptions();
 }
 
 namespace {
@@ -820,39 +756,41 @@ kj::Own<void> OfIsolateLimitEnforcer::enterStartupScope(
   KJ_UNREACHABLE;
 }
 
+// Upstream's startup scope (its lazy-start guard and memory check) opens first and closes last, so
+// a memory condemnation during startup overrides the CPU scope's measured time.
 kj::Own<void> OfIsolateLimitEnforcer::enterStartupJs(
-    jsg::Lock&, kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const {
-  return enterStartupScope(limitErrorOrTime);
+    jsg::Lock& lock, kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const {
+  auto innerScope = inner->enterStartupJs(lock, limitErrorOrTime);
+  return combineScopes(kj::mv(innerScope), enterStartupScope(limitErrorOrTime));
 }
 
 kj::Own<void> OfIsolateLimitEnforcer::enterStartupPython(
-    jsg::Lock&, kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const {
-  return enterStartupScope(limitErrorOrTime);
+    jsg::Lock& lock, kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const {
+  auto innerScope = inner->enterStartupPython(lock, limitErrorOrTime);
+  return combineScopes(kj::mv(innerScope), enterStartupScope(limitErrorOrTime));
 }
 
 kj::Own<void> OfIsolateLimitEnforcer::enterDynamicImportJs(
-    jsg::Lock&, kj::OneOf<kj::Exception, kj::Duration>&) const {
-  return {};
+    jsg::Lock& lock, kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const {
+  return inner->enterDynamicImportJs(lock, limitErrorOrTime);
 }
 
 kj::Own<void> OfIsolateLimitEnforcer::enterLoggingJs(
-    jsg::Lock&, kj::OneOf<kj::Exception, kj::Duration>&) const {
-  return {};
+    jsg::Lock& lock, kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const {
+  return inner->enterLoggingJs(lock, limitErrorOrTime);
 }
 
 kj::Own<void> OfIsolateLimitEnforcer::enterInspectorJs(
-    jsg::Lock&, kj::OneOf<kj::Exception, kj::Duration>&) const {
-  return {};
+    jsg::Lock& lock, kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const {
+  return inner->enterInspectorJs(lock, limitErrorOrTime);
 }
 
-bool OfIsolateLimitEnforcer::exitJs(jsg::Lock&) const {
-  // Heap enforcement happens in getCreateParams() and the near-heap-limit callback. Nothing here
-  // condemns the isolate permanently: the standalone server has no isolate replacement hook.
-  return false;
+bool OfIsolateLimitEnforcer::exitJs(jsg::Lock& lock) const {
+  return inner->exitJs(lock);
 }
 
 bool OfIsolateLimitEnforcer::hasExcessivelyExceededHeapLimit() const {
-  return state->hasExcessivelyExceededHeapLimit();
+  return inner->hasExcessivelyExceededHeapLimit();
 }
 
 }  // namespace workerd

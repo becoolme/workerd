@@ -5,7 +5,9 @@
 //! `workerd serve`, `workerd test` and `workerd bench`: bind the sockets, build the service
 //! graph, listen, and either wait for the drain signal or run the tests or benchmarks.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::future::Future;
 use std::io::Write;
 use std::pin::Pin;
@@ -46,14 +48,19 @@ use crate::config::Factory;
 use crate::config::Overrides;
 use crate::config::Reporter;
 use crate::config::Server;
+use crate::config::WorkerConfigs;
 use crate::config::capnp_error;
 use crate::config::text;
+use crate::isolate_cache::IsolateLimits;
 use crate::listen;
 use crate::listen::BoundSocket;
 use crate::listen::HttpSocket;
 use crate::listen::ListenContext;
 use crate::listen::StreamListener;
 use crate::listen::TcpTls;
+use crate::listen::stream::Acceptor;
+use crate::listen::stream::AcceptorPhase;
+use crate::listen::stream::SharedStream;
 use crate::log;
 use crate::multithread::AlarmHub;
 use crate::multithread::AlarmReceivers;
@@ -67,13 +74,34 @@ use crate::multithread::SocketSpec;
 use crate::multithread::TcpSpec;
 use crate::multithread::ThreadConfig;
 use crate::multithread::WorkerPool;
-use crate::multithread::default_thread_cap;
+use crate::multithread::refuse_obstacles;
 use crate::services::network::tls_options;
 use crate::services::rewriter::HttpRewriter;
 use crate::worker::WorkerService;
 
 /// Where `serve` prints a line for a person.
 pub type Announce = Box<dyn Fn(&str)>;
+
+type PreReloadHook = Box<dyn FnOnce()>;
+
+/// Coordinator-side callback run right before `--watch` replaces the process with `exec`.
+///
+/// Used in `--multithreaded` mode to flush buffered alarm schedules into `metadata.sqlite`
+/// synchronously without waiting on worker threads (which may be wedged during development).
+#[derive(Clone, Default)]
+pub(crate) struct PreReload(Rc<RefCell<Option<PreReloadHook>>>);
+
+impl PreReload {
+    pub(crate) fn set(&self, hook: impl FnOnce() + 'static) {
+        *self.0.borrow_mut() = Some(Box::new(hook));
+    }
+
+    pub(crate) fn run(&self) {
+        if let Some(hook) = self.0.borrow_mut().take() {
+            hook();
+        }
+    }
+}
 
 /// The command line's choices for a run.
 #[derive(Default)]
@@ -109,6 +137,12 @@ pub struct RunOptions {
     /// threads with replicated Workers and hash-shard each Durable Object namespace across bounded
     /// shard threads. Populated by `entry::serve`.
     pub multithread_host: Option<MultithreadHost>,
+    /// When `true` and `multithread_host` is `None` (because `--multithreaded` auto-sized to 1
+    /// loop on a small container), still enforce `--multithreaded` startup and runtime
+    /// restrictions so scaling a container up cannot break a previously working `--multithreaded`
+    /// deployment, and retain lazy isolate compilation and memory-scaled LRU eviction on the
+    /// single serving loop.
+    pub lazy_single_thread: bool,
 }
 
 /// The control channel (`--control-fd`), written line by line; a failed write is logged. The
@@ -159,11 +193,16 @@ type Listeners = FuturesUnordered<LocalBoxFuture<'static, Result<()>>>;
 
 /// Everything set up before either command diverges: the graph, the listeners, the drain
 /// signal.
+///
+/// Field order is drop order: `drain` and `listeners` drop before `multithread` so
+/// `supervise_workers` restores the worker exit receiver before `MultithreadRuntime::drop` runs
+/// `stop_sync()`, and `server` drops last so the coordinator factory and namespaces stay alive
+/// until worker threads have stopped and buffered alarms have been flushed.
 struct Running {
-    server: Rc<Server>,
+    drain: Rc<watch::Sender<bool>>,
     listeners: Listeners,
-    drain: watch::Sender<bool>,
     multithread: Option<MultithreadRuntime>,
+    server: Rc<Server>,
 }
 
 /// Binds the sockets, starts the inspector, builds the service graph, and starts the listeners.
@@ -180,6 +219,25 @@ fn report_unmatched_socket_overrides(options: &RunOptions, report: &Reporter) {
     }
 }
 
+/// Validates `--multithreaded` prerequisites before binding sockets or building services.
+/// Returns `true` when the server should refuse to start.
+fn check_multithread(
+    factory: &Factory,
+    config: config::Reader<'_>,
+    options: &RunOptions,
+    report: &Reporter,
+) -> Result<bool> {
+    if options.multithread_host.is_none() && !options.lazy_single_thread {
+        return Ok(false);
+    }
+    if options.inspector.is_some() {
+        report.error("--multithreaded cannot be used with --inspector-addr.");
+        return Ok(true);
+    }
+    refuse_obstacles(factory, config, report)?;
+    Ok(report.refuses())
+}
+
 /// Config errors go to `report`; there is nothing to run (`None`) if it refuses to serve with
 /// them. `for_test` exempts the `TEST_TMPDIR` directory override from the unmatched-override
 /// check.
@@ -188,23 +246,30 @@ async fn start(
     mut options: RunOptions,
     report: Reporter,
     for_test: bool,
+    pre_reload: Option<PreReload>,
 ) -> Result<Option<Running>> {
     let message = factory.config()?;
     let config = message.get_root::<config::Reader>().map_err(capnp_error)?;
-    let mut control = Control(options.control.take(), options.announce.take());
+    if check_multithread(&factory, config, &options, &report)? {
+        return Ok(None);
+    }
 
+    let (drain, draining) = watch::channel(false);
+    let drain = Rc::new(drain);
+    let has_control_fd = options.control.is_some();
+    let (multithread_role, mut multithread_setup) =
+        prepare_multithread(&factory, &mut options, Rc::clone(&drain), pre_reload)?.unzip();
+    let mut control = Control(options.control.take(), options.announce.take());
     let bound = listen::bind_sockets(
         config,
         &mut options.socket_addresses,
         &mut options.socket_fds,
         factory.loopback(),
         &report,
+        multithread_setup.as_mut().map(|setup| &mut setup.acceptor),
     )
     .await?;
     report_unmatched_socket_overrides(&options, &report);
-
-    let (multithread_role, multithread_setup) =
-        prepare_multithread(&mut options, &bound.inbound, &report)?.unzip();
 
     // The inspector starts before any isolate exists, so that every isolate registers with it.
     if let Some(address) = &options.inspector {
@@ -214,41 +279,39 @@ async fn start(
         control.listen_inspector(port);
     }
 
-    // The cluster port is bound before the services, like the sockets: its address goes in the
-    // lease record.
-    let cluster_port = if config.has_cluster() {
-        let conf = config.get_cluster().map_err(capnp_error)?;
-        let (address, advertise) = (&options.cluster_address, &options.cluster_advertise);
-        Some(cluster::bind(conf, address.as_deref(), advertise.as_deref()).await?)
-    } else {
-        None
-    };
-
+    let cluster_port = bind_cluster(config, &options).await?;
     let cluster_init = cluster_port
         .as_ref()
         .map(|(_, address)| ClusterInit::Coordinator {
             address: address.clone(),
         });
-    let server = Server::start(
+    let worker_configs = if multithread_role.is_some() {
+        WorkerConfigs::Coordinator(bound.inbound)
+    } else {
+        single_thread_worker_configs(&factory, &options, has_control_fd, bound.inbound)
+    };
+    let server = Box::pin(Server::start(
         Rc::clone(&factory),
         &options.overrides,
         report,
-        bound.inbound,
+        worker_configs,
         cluster_init,
         multithread_role,
-    )
+        &HashSet::new(),
+    ))
     .await?;
     report_unmatched_overrides(&server, &options.overrides, config, for_test)?;
 
-    let (drain, draining) = watch::channel(false);
     let context = Rc::new(ListenContext {
         factory: Rc::clone(&factory),
         draining,
     });
+    // Binding order is reverse drop order: on an early `?`, `listeners` drops before `multithread`
+    // (closing accept sockets and listener futures before `stop_sync()`), and `server` drops last.
     let Some(StartedListeners {
-        listening,
-        mut listeners,
         multithread,
+        mut listeners,
+        listening,
     }) = start_socket_listeners(
         &factory,
         &context,
@@ -293,11 +356,25 @@ async fn start(
     }
 
     Ok(Some(Running {
-        server,
-        listeners,
         drain,
+        listeners,
         multithread,
+        server,
     }))
+}
+
+/// Bind before building services so the joining node can publish its address in the lease.
+async fn bind_cluster(
+    config: config::Reader<'_>,
+    options: &RunOptions,
+) -> Result<Option<(tokio::net::TcpListener, String)>> {
+    if !config.has_cluster() {
+        return Ok(None);
+    }
+    let conf = config.get_cluster().map_err(capnp_error)?;
+    let address = options.cluster_address.as_deref();
+    let advertise = options.cluster_advertise.as_deref();
+    cluster::bind(conf, address, advertise).await.map(Some)
 }
 
 /// Runs this instance's part in the cluster: the peer port, the peer listing, and compaction. They
@@ -364,15 +441,15 @@ enum BuiltSocket {
     Udp(LocalBoxFuture<'static, Result<()>>),
     Http {
         listener: StreamListener,
-        spec: HttpSpec,
-        rewriter: HttpRewriter,
-        channel: Rc<dyn Channel>,
+        socket: Rc<HttpSocket>,
     },
     Tcp {
         listener: StreamListener,
         spec: TcpSpec,
         channel: Rc<dyn Channel>,
     },
+    SharedHttp(SharedStream, HttpSpec),
+    SharedTcp(SharedStream, TcpSpec),
 }
 
 struct CollectedSockets {
@@ -414,43 +491,114 @@ fn collect_sockets(
 }
 
 struct MultithreadSetup {
+    acceptor: Acceptor,
+    acceptor_phase: watch::Sender<AcceptorPhase>,
+    draining: Rc<watch::Sender<bool>>,
+    test_compiler: bool,
+    isolate_limits: IsolateLimits,
     host: MultithreadHost,
     pool: Arc<WorkerPool>,
     alarm_hub: Arc<AlarmHub>,
     alarm_rx: AlarmReceivers,
     coordinator_sessions: Rc<LoopSessions>,
     overrides: Overrides,
-    inbound: HashMap<String, Vec<crate::bridge::ffi::InboundListener>>,
+    pre_reload: Option<PreReload>,
+}
+
+/// Parses a positive integer test override from `name` when `--control-fd` is active.
+fn control_fd_positive_env<T>(has_control_fd: bool, name: &str) -> Option<T>
+where
+    T: std::str::FromStr + Default + PartialOrd,
+{
+    has_control_fd
+        .then(|| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse::<T>().ok())
+                .filter(|value| *value > T::default())
+        })
+        .flatten()
+}
+
+fn single_thread_worker_configs(
+    factory: &Factory,
+    options: &RunOptions,
+    has_control_fd: bool,
+    inbound: HashMap<String, Vec<ffi::InboundListener>>,
+) -> WorkerConfigs<'static> {
+    if options.lazy_single_thread {
+        debug_assert!(
+            options.inspector.is_none(),
+            "check_multithread rejects --inspector-addr when lazy_single_thread is set"
+        );
+        factory.set_isolate_limits(isolate_limits_with_test_overrides(
+            has_control_fd,
+            IsolateLimits::for_single_thread(),
+        ));
+        WorkerConfigs::Coordinator(inbound)
+    } else {
+        WorkerConfigs::Eager(inbound)
+    }
+}
+
+fn isolate_limits_with_test_overrides(
+    has_control_fd: bool,
+    mut limits: IsolateLimits,
+) -> IsolateLimits {
+    if let Some(cap) = control_fd_positive_env(has_control_fd, "WORKERD_TEST_MAX_ISOLATES_PER_LOOP")
+    {
+        limits.max_isolates = Some(cap);
+    }
+    if let Some(interval_ms) =
+        control_fd_positive_env(has_control_fd, "WORKERD_TEST_SWEEP_INTERVAL_MS")
+    {
+        limits.sweep_interval = Duration::from_millis(interval_ms);
+    }
+    limits
 }
 
 fn prepare_multithread(
+    factory: &Factory,
     options: &mut RunOptions,
-    inbound: &HashMap<String, Vec<crate::bridge::ffi::InboundListener>>,
-    report: &Reporter,
+    draining: Rc<watch::Sender<bool>>,
+    pre_reload: Option<PreReload>,
 ) -> Result<Option<(MultithreadRole, MultithreadSetup)>> {
     let Some(host) = options.multithread_host.take() else {
         return Ok(None);
     };
-    if options.inspector.is_some() {
-        let message = "--multithreaded cannot be used with --inspector-addr.";
-        report.error(message);
-        return Err(kj::failed!("{message}"));
-    }
-    let pool = WorkerPool::new(default_thread_cap());
+    debug_assert!(
+        host.worker_count >= 2,
+        "multithread host requires at least 2 worker threads"
+    );
+    let pool = WorkerPool::new(host.worker_count);
+    let (acceptor_phase, phase) = watch::channel(AcceptorPhase::Starting);
+    let acceptor = Acceptor::start(phase, pool.worker_count())?;
     let (alarm_hub, alarm_rx) = AlarmHub::new();
     let coordinator_sessions = Rc::new(LoopSessions::new());
     let role = MultithreadRole::Coordinator {
         pool: Arc::clone(&pool),
         sessions: Rc::clone(&coordinator_sessions),
     };
+    let has_control_fd = options.control.is_some();
+    let isolate_limits = isolate_limits_with_test_overrides(
+        has_control_fd,
+        IsolateLimits::for_multithread(host.worker_count),
+    );
+    factory.set_isolate_limits(isolate_limits);
     let setup = MultithreadSetup {
+        acceptor,
+        acceptor_phase,
+        draining,
+        test_compiler: has_control_fd
+            && std::env::var("WORKERD_TEST_LAZY_COMPILE").as_deref() == Ok("1"),
+        isolate_limits,
         host,
         pool,
         alarm_hub,
         alarm_rx,
         coordinator_sessions,
         overrides: options.overrides.clone(),
-        inbound: inbound.clone(),
+        pre_reload,
     };
     Ok(Some((role, setup)))
 }
@@ -461,26 +609,17 @@ struct StartedListeners {
     multithread: Option<MultithreadRuntime>,
 }
 
-fn start_single_threaded_listeners(
+/// Starts the coordinator's listeners and collects the sockets served on the worker pool.
+fn start_local_listeners(
     context: &Rc<ListenContext>,
     built: Vec<BuiltSocket>,
     listeners: &Listeners,
-) {
+) -> Vec<(SocketSpec, SharedStream)> {
+    let mut shared = Vec::new();
     for socket in built {
         match socket {
             BuiltSocket::Udp(listener) => listeners.push(listener),
-            BuiltSocket::Http {
-                listener,
-                spec,
-                rewriter,
-                channel,
-            } => {
-                let socket = Rc::new(HttpSocket {
-                    channel,
-                    rewriter: Rc::new(rewriter),
-                    physical_protocol: spec.physical_protocol,
-                    tls: spec.tls,
-                });
+            BuiltSocket::Http { listener, socket } => {
                 listeners.push(Box::pin(listen::listen_http(
                     Rc::clone(context),
                     listener,
@@ -500,8 +639,11 @@ fn start_single_threaded_listeners(
                     spec.authority,
                 )));
             }
+            BuiltSocket::SharedHttp(stream, spec) => shared.push((SocketSpec::Http(spec), stream)),
+            BuiltSocket::SharedTcp(stream, spec) => shared.push((SocketSpec::Tcp(spec), stream)),
         }
     }
+    shared
 }
 
 async fn start_socket_listeners(
@@ -519,8 +661,8 @@ async fn start_socket_listeners(
         return Ok(None);
     }
     let listeners = Listeners::new();
+    let shared = start_local_listeners(context, built, &listeners);
     let Some(setup) = multithread_setup else {
-        start_single_threaded_listeners(context, built, &listeners);
         return Ok(Some(StartedListeners {
             listening,
             listeners,
@@ -528,59 +670,78 @@ async fn start_socket_listeners(
         }));
     };
 
-    let mut specs = Vec::new();
-    let mut acceptors = Vec::new();
-    for socket in built {
-        match socket {
-            BuiltSocket::Udp(listener) => listeners.push(listener),
-            BuiltSocket::Http { listener, spec, .. } => {
-                let index = specs.len();
-                specs.push(SocketSpec::Http(spec));
-                acceptors.push((listener, index));
-            }
-            BuiltSocket::Tcp { listener, spec, .. } => {
-                let index = specs.len();
-                specs.push(SocketSpec::Tcp(spec));
-                acceptors.push((listener, index));
-            }
+    let mut worker_shares: Vec<_> = (0..setup.pool.worker_count())
+        .map(|_| Vec::with_capacity(shared.len()))
+        .collect();
+    let mut specs = Vec::with_capacity(shared.len());
+    let mut fatals = Vec::with_capacity(shared.len());
+    for (index, (spec, stream)) in shared.into_iter().enumerate() {
+        specs.push(spec);
+        fatals.push(stream.fatal);
+        for (worker, share) in worker_shares.iter_mut().zip(stream.shares) {
+            worker.push((index, share));
         }
     }
-    factory.spawn_detached(crate::multithread::pump_alarms(
+    let alarm_drain = setup.alarm_rx.drain_handle();
+    let (stop_serving, stop_serving_rx) = watch::channel(false);
+    if let Some(pre_reload) = setup.pre_reload {
+        let drain_server = Rc::downgrade(server);
+        let drain_handle = alarm_drain.clone();
+        let drain_stop = stop_serving.clone();
+        pre_reload.set(move || {
+            let _ = drain_stop.send_replace(true);
+            drain_handle.drain(&drain_server);
+        });
+    }
+    let pump_task = factory.spawn(crate::multithread::pump_alarms(
         Rc::downgrade(server),
         setup.alarm_rx,
+        stop_serving_rx,
     ));
     let thread_config = Arc::new(ThreadConfig {
+        test_compiler: setup.test_compiler,
+        isolate_limits: setup.isolate_limits,
         host: setup.host,
         overrides: setup.overrides,
         deployments: server.report().deployments().clone(),
         broken_services: server.report().broken_services(),
-        inbound: setup.inbound,
+        workers: server
+            .workers()
+            .map(|(name, worker)| (name.to_owned(), worker.metadata()))
+            .collect(),
         sockets: specs,
         draining: context.draining.clone(),
         pool: Arc::clone(&setup.pool),
         alarm_hub: setup.alarm_hub,
         cluster: server.cluster().map(|node| node.shared()),
     });
-    setup.pool.start(&thread_config).await?;
+    // Own the threads and acceptor before waiting for readiness so cancelling startup joins them.
+    let runtime = MultithreadRuntime::new(
+        setup.pool,
+        setup.coordinator_sessions,
+        setup.acceptor,
+        setup.acceptor_phase,
+        setup.draining,
+        Rc::downgrade(factory),
+        Rc::downgrade(server),
+        alarm_drain,
+        stop_serving,
+        pump_task,
+    );
+    runtime.pool.start(&thread_config, worker_shares).await?;
     listeners.push(Box::pin(
-        Arc::clone(&setup.pool).supervise_workers(context.draining.clone()),
+        Arc::clone(&runtime.pool).supervise_workers(context.draining.clone()),
     ));
-    for (stream_listener, socket_index) in acceptors {
-        listeners.push(Box::pin(crate::multithread::accept_to_pool(
-            stream_listener,
-            socket_index,
-            Arc::clone(&setup.pool),
+    if !fatals.is_empty() {
+        listeners.push(Box::pin(crate::multithread::supervise_acceptor(
+            fatals,
             context.draining.clone(),
         )));
     }
     Ok(Some(StartedListeners {
         listening,
         listeners,
-        multithread: Some(MultithreadRuntime::new(
-            setup.pool,
-            setup.coordinator_sessions,
-            Rc::downgrade(factory),
-        )),
+        multithread: Some(runtime),
     }))
 }
 
@@ -602,8 +763,7 @@ fn tcp_tls_from_config(tcp: socket::tcp::Reader<'_>, name: &str) -> Result<Optio
     }))
 }
 
-/// Builds the neutral socket descriptor or UDP listener for one bound socket, or `None` for an
-/// unknown socket type (reported).
+/// Builds a local listener or the settings each worker needs to serve a shared socket.
 fn build_socket(
     context: &Rc<ListenContext>,
     sock: socket::Reader<'_>,
@@ -614,69 +774,84 @@ fn build_socket(
     server: &Server,
 ) -> Result<Option<BuiltSocket>> {
     let name = text(sock.get_name())?;
-    let tls = |options: workerd_capnp::tls_options::Reader<'_>| {
-        kj_hyper::tls::server_config(&tls_options(options)?)
-    };
-    Ok(Some(match (sock.which(), bound) {
-        (Ok(socket::Which::Http(options)), BoundSocket::Stream(listener)) => BuiltSocket::Http {
-            listener,
-            spec: HttpSpec {
-                designator,
-                config_index,
-                physical_protocol: "http",
-                tls: None,
-            },
-            rewriter: HttpRewriter::new(options.map_err(capnp_error)?)?,
-            channel,
-        },
-        (Ok(socket::Which::Https(https)), BoundSocket::Stream(listener)) => {
-            let tls = tls(https.get_tls_options().map_err(capnp_error)?)?;
-            BuiltSocket::Http {
-                listener,
-                spec: HttpSpec {
-                    designator,
-                    config_index,
-                    physical_protocol: "https",
-                    tls: Some(tls),
-                },
-                rewriter: HttpRewriter::new(https.get_options().map_err(capnp_error)?)?,
-                channel,
-            }
+    let wrong_kind = || kj::failed!("socket \"{name}\" was bound as the wrong kind");
+    let (options, physical_protocol, tls) = match sock.which() {
+        Ok(socket::Which::Http(options)) => (options.map_err(capnp_error)?, "http", None),
+        Ok(socket::Which::Https(https)) => {
+            let options = tls_options(https.get_tls_options().map_err(capnp_error)?)?;
+            let tls = kj_hyper::tls::server_config(&options)?;
+            (
+                https.get_options().map_err(capnp_error)?,
+                "https",
+                Some(tls),
+            )
         }
-        (Ok(socket::Which::Tcp(tcp)), BoundSocket::Stream(listener)) => {
+        Ok(socket::Which::Tcp(tcp)) => {
             let tls = tcp_tls_from_config(tcp, &name)?;
-            // The authority handed to the connect() handler is the endpoint as bound, so it is
-            // truthful for a configured port of 0.
-            let authority = format!("{}:{}", listen::host_of_address(address), listener.port()?);
-            BuiltSocket::Tcp {
-                listener,
-                spec: TcpSpec {
-                    designator,
-                    tls,
-                    authority,
+            // Use the bound port for the connect() authority even when configured with port 0.
+            let authority = format!(
+                "{}:{}",
+                listen::host_of_address(address),
+                listen::bound_port(&bound)?
+            );
+            let spec = TcpSpec {
+                designator,
+                tls,
+                authority,
+            };
+            return Ok(Some(match bound {
+                BoundSocket::Stream(listener) => BuiltSocket::Tcp {
+                    listener,
+                    spec,
+                    channel,
                 },
-                channel,
-            }
+                BoundSocket::Shared(stream) => BuiltSocket::SharedTcp(stream, spec),
+                BoundSocket::Datagram(_) => return Err(wrong_kind()),
+            }));
         }
-        (Ok(socket::Which::Udp(udp)), BoundSocket::Datagram(socket)) => {
-            BuiltSocket::Udp(Box::pin(listen::udp::listen_udp(
+        Ok(socket::Which::Udp(udp)) => {
+            let BoundSocket::Datagram(socket) = bound else {
+                return Err(wrong_kind());
+            };
+            let listener = listen::udp::listen_udp(
                 Rc::clone(context),
                 socket,
                 channel,
                 address.to_owned(),
                 Duration::from_millis(udp.get_idle_timeout_ms().into()),
                 udp.get_max_pending_bytes() as usize,
-            )))
+            );
+            return Ok(Some(BuiltSocket::Udp(Box::pin(listener))));
         }
-        (Err(capnp::NotInSchema(_)), _) => {
+        Err(capnp::NotInSchema(_)) => {
             server.report().error(format!(
                 "Encountered unknown socket type in \"{name}\". Was the config compiled with a \
                  newer version of the schema?"
             ));
             return Ok(None);
         }
-        // bind_sockets binds a datagram socket for UDP and a stream listener otherwise.
-        _ => return Err(kj::failed!("socket \"{name}\" was bound as the wrong kind")),
+    };
+    let rewriter = HttpRewriter::new(options)?;
+    Ok(Some(match bound {
+        BoundSocket::Stream(listener) => BuiltSocket::Http {
+            listener,
+            socket: Rc::new(HttpSocket {
+                channel,
+                rewriter: Rc::new(rewriter),
+                physical_protocol,
+                tls,
+            }),
+        },
+        BoundSocket::Shared(stream) => BuiltSocket::SharedHttp(
+            stream,
+            HttpSpec {
+                designator,
+                config_index,
+                physical_protocol,
+                tls,
+            },
+        ),
+        BoundSocket::Datagram(_) => return Err(wrong_kind()),
     }))
 }
 
@@ -743,24 +918,38 @@ async fn serve_listeners(listeners: &mut Listeners) -> Result<()> {
 ///
 /// In a cluster, the instance first hands its Durable Objects off while it keeps serving, then
 /// leaves the cluster, and accepts requests for a grace period at least; the cluster's
-/// `stopTimeoutMs` bounds all of it, from the end of the shutdown delay.
+/// `stopTimeoutMs` bounds this from the end of the shutdown delay, apart from brief bounded
+/// deregister and peer-session flush windows that may extend past it on a late drain.
 pub async fn run(
     factory: Rc<Factory>,
     options: RunOptions,
     report: Reporter,
     drain: impl Stream<Item = ()>,
 ) -> Result<()> {
+    run_with_pre_reload(factory, options, report, drain, None).await
+}
+
+pub(crate) async fn run_with_pre_reload(
+    factory: Rc<Factory>,
+    options: RunOptions,
+    report: Reporter,
+    drain: impl Stream<Item = ()>,
+    pre_reload: Option<PreReload>,
+) -> Result<()> {
     let delay = if options.drain_at_once {
         Duration::ZERO
     } else {
         shutdown_delay(&factory)?
     };
+    // Binding order is reverse drop order: on cancellation or an early `?`, `draining` and
+    // `listeners` drop before `multithread` (so `supervise_workers` restores `pool.exits` before
+    // `MultithreadRuntime::drop` runs `stop_sync()`), and `server` drops last.
     let Some(Running {
         server,
+        multithread,
         mut listeners,
         drain: draining,
-        multithread,
-    }) = start(factory, options, report, false).await?
+    }) = start(factory, options, report, false, pre_reload).await?
     else {
         return Ok(());
     };
@@ -771,50 +960,64 @@ pub async fn run(
     tokio::task::yield_now().await;
     let mut drain = std::pin::pin!(drain);
     let pending = drain.next().now_or_never().is_some();
+    if !pending && let Some(mt) = multithread.as_ref() {
+        mt.begin_serving();
+    }
     // From here on the lease thread watches the event loop. The cluster port answers ready
     // until the instance is told to drain or this returns.
     let ready = server.cluster().map(ClusterNode::ready);
     let drain = std::pin::pin!(drain_due(server.factory(), delay, pending, ready, drain));
-    let mut serving = std::pin::pin!(serve_listeners(&mut listeners).fuse());
     let mut stop = None;
     // Draining stops the accept loops; the listeners then end once their connections have.
-    let serve_result = match futures::future::select(serving.as_mut(), drain).await {
-        Either::Left((result, _)) => result,
-        Either::Right(((), _)) => {
-            async {
-                // DevTools sessions go first: a request paused in the debugger would not finish, and
-                // a session's isolate must not outlive the server.
-                ffi::factory_stop_inspector(server.factory().raw()).await?;
-                if let Some(node) = server.cluster() {
-                    stop = Some(
-                        drain_cluster(&server, node, multithread.as_ref(), serving.as_mut())
-                            .await?,
-                    );
+    let serve_result = {
+        let mut serving = std::pin::pin!(serve_listeners(&mut listeners).fuse());
+        match futures::future::select(serving.as_mut(), drain).await {
+            Either::Left((result, _)) => result,
+            Either::Right(((), _)) => {
+                async {
+                    // DevTools sessions go first: a request paused in the debugger would not finish,
+                    // and a session's isolate must not outlive the server.
+                    ffi::factory_stop_inspector(server.factory().raw()).await?;
+                    if let Some(node) = server.cluster() {
+                        stop = Some(
+                            drain_cluster(&server, node, multithread.as_ref(), serving.as_mut())
+                                .await?,
+                        );
+                    }
+                    if let Some(mt) = multithread.as_ref() {
+                        mt.begin_draining();
+                    } else {
+                        draining.send_replace(true);
+                    }
+                    if let Some((node, deadlines)) = &stop {
+                        finish_cluster_connections(
+                            node,
+                            *deadlines,
+                            multithread.as_ref(),
+                            serving.as_mut(),
+                        )
+                        .await
+                    } else {
+                        serving.await
+                    }
                 }
-                draining.send_replace(true);
-                if let Some((node, deadlines)) = &stop {
-                    finish_cluster_connections(
-                        node,
-                        *deadlines,
-                        multithread.as_ref(),
-                        serving.as_mut(),
-                    )
-                    .await
-                } else {
-                    serving.await
-                }
+                .await
             }
-            .await
         }
     };
+    // Drop any remaining listener futures (such as a timed-out or cancelled `supervise_workers`)
+    // before shutting down the worker pool so `RestoreExits` restores the worker exit receiver for
+    // `MultithreadRuntime::shutdown`.
+    drop(listeners);
 
     let deadlines = stop
         .as_ref()
         .map(|(_, deadlines)| *deadlines)
         .or_else(|| server.cluster().and_then(|node| node.shared().deadlines()));
     let stop_deadline = deadlines.map(|deadlines| deadlines.stop);
-    if let Some(multithread) = multithread {
-        draining.send_replace(true);
+    let stopped = if let Some(multithread) = multithread {
+        multithread.begin_draining();
+        multithread.noting(&serve_result);
         let mode = if serve_result.is_ok() {
             deadlines.map_or(ShutdownMode::Graceful, |deadlines| {
                 ShutdownMode::GracefulUntil(deadlines.connections)
@@ -824,11 +1027,51 @@ pub async fn run(
         };
         multithread
             .shutdown(server.factory(), mode, stop_deadline)
-            .await;
-    }
-    serve_result?;
+            .await
+    } else {
+        ffi::factory_stop_compiler(server.factory().raw());
+        Ok(())
+    };
+    serve_result.and(stopped)?;
     stop_containers(&server, stop_deadline).await;
     Ok(())
+}
+
+/// Best-effort minimum window for `deregister` once all Durable Objects are stopped and
+/// `deadlines.leave` has passed. Granted from `now` even if stopping ran past `deadlines.stop`,
+/// so deregistration never times out immediately with zero time to expire the node's record.
+const DEREGISTER_MIN_WAIT: Duration = Duration::from_millis(500);
+
+/// Best-effort flush window for `ClusterNode::stop_peer_sessions` after `deadlines.connections`
+/// expires. Granted from `now` even if a late drain already overran `deadlines.stop`, so peer
+/// requests woken as handoffs ended get a turn to answer `moved` and close their sessions cleanly
+/// instead of failing as `Peer disconnected.`. Matches `PEER_CLOSE_TIMEOUT` (1 s) in
+/// `factory/worker-factory-rpc.c++`, which bounds how long a closing peer session waits for the
+/// peer to read `Abort` and close its side.
+const PEER_SESSION_FLUSH: Duration = Duration::from_secs(1);
+
+/// Best-effort deadline for `Cluster::deregister` once all Durable Objects are stopped and
+/// `deadlines.leave` has passed: `deadlines.connections`, or `DEREGISTER_MIN_WAIT` from `now` if
+/// later, so a late drain past `deadlines.stop` still gets a bounded window to deregister.
+fn deregister_deadline(
+    now: tokio::time::Instant,
+    deadlines: cluster::Deadlines,
+) -> tokio::time::Instant {
+    deadlines.connections.max(now + DEREGISTER_MIN_WAIT)
+}
+
+/// Waits until `deadlines.leave` has passed, returning `false` if `deadlines.leave` is after
+/// `deadlines.connections` (and not yet reached) so a node with active cache read leases does not
+/// wait past `connections` or deregister early.
+async fn wait_until_leave_due(deadlines: cluster::Deadlines) -> bool {
+    if tokio::time::Instant::now() >= deadlines.leave {
+        return true;
+    }
+    if deadlines.leave > deadlines.connections {
+        return false;
+    }
+    tokio::time::sleep_until(deadlines.leave).await;
+    true
 }
 
 /// Hands off clustered Durable Objects while the server keeps serving, deregisters from the
@@ -851,7 +1094,10 @@ where
     let deadlines = node.start_draining();
     let handoff = std::pin::pin!(async {
         if let Some(multithread) = multithread {
-            multithread.pool.hand_off_all(deadlines).await
+            multithread
+                .pool
+                .hand_off_all(deadlines, node.handoff_slots())
+                .await
         } else {
             let workers = server
                 .services()
@@ -861,7 +1107,7 @@ where
                 .map(|(_, ns)| ns)
                 .filter(|ns| ns.cluster().is_some())
                 .collect();
-            actor::hand_off_all(&namespaces, deadlines).await
+            actor::hand_off_all(&namespaces, deadlines, node.handoff_slots()).await
         }
     });
     let stopped = match futures::future::select(serving.as_mut(), handoff).await {
@@ -879,14 +1125,22 @@ where
     // member: peers take over every object it did not hand off once its lease
     // expires, after this process exited.
     if stopped {
-        let deregister = async {
-            tokio::time::sleep_until(deadlines.leave).await;
-            node.cluster.deregister().await
-        };
-        match tokio::time::timeout_at(deadlines.connections, deregister).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!("leaving the cluster: {e}"),
-            Err(_) => tracing::warn!("leaving the cluster timed out"),
+        if wait_until_leave_due(deadlines).await {
+            // All Durable Objects are already stopped: even if stopping them ran past
+            // `connections` or `stop`, give deregistration a bounded best-effort window to expire
+            // the node's record so peers take over its unreleased objects at once rather than
+            // waiting out the lease.
+            let leave_by = deregister_deadline(tokio::time::Instant::now(), deadlines);
+            match tokio::time::timeout_at(leave_by, node.cluster.deregister()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!("leaving the cluster: {e}"),
+                Err(_) => tracing::warn!("leaving the cluster timed out"),
+            }
+        } else {
+            tracing::warn!(
+                "skipping cluster deregistration: the connections deadline came before the \
+                 leave deadline"
+            );
         }
     } else {
         tracing::warn!(
@@ -911,7 +1165,7 @@ async fn finish_cluster_connections<F>(
 where
     F: std::future::Future<Output = Result<()>> + futures::future::FusedFuture,
 {
-    let finished = async {
+    let wait_connections = async {
         if !serving.is_terminated() {
             serving.as_mut().await?;
         }
@@ -925,7 +1179,20 @@ where
         }
         Ok::<_, crate::Error>(())
     };
-    let finished = tokio::time::timeout_at(deadlines.connections, finished);
+    finish_cluster_connections_with(deadlines, wait_connections, || node.stop_peer_sessions()).await
+}
+
+async fn finish_cluster_connections_with<C, F, Fut>(
+    deadlines: cluster::Deadlines,
+    wait_connections: C,
+    flush_peer_sessions: F,
+) -> Result<()>
+where
+    C: std::future::Future<Output = Result<()>>,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let finished = tokio::time::timeout_at(deadlines.connections, wait_connections);
     if let Ok(result) = finished.await {
         result?;
     } else {
@@ -933,6 +1200,16 @@ where
             "stopping with requests in flight at the connections deadline: they end \
              as the process exits"
         );
+        // Peer requests woken as handoffs ended have not run on their objects and only need a
+        // turn to answer `moved` and close their sessions cleanly; otherwise exiting drops the
+        // peer sockets and peers treat the disconnect as after delivery.
+        let flush = tokio::time::timeout(PEER_SESSION_FLUSH, flush_peer_sessions());
+        if flush.await.is_err() {
+            tracing::warn!(
+                "stopping with peer sessions still open after the flush deadline: they end \
+                 as the process exits"
+            );
+        }
     }
     Ok(())
 }
@@ -1020,7 +1297,7 @@ async fn start_local(
         glob::Pattern::new(pattern).map_err(|e| kj::failed!("{handler} filter \"{pattern}\": {e}"))
     };
     let (services, entrypoints) = (glob(service_pattern)?, glob(entrypoint_pattern)?);
-    let Some(running) = start(factory, options, report, true).await? else {
+    let Some(running) = Box::pin(start(factory, options, report, true, None)).await? else {
         return Ok(None);
     };
 
@@ -1184,3 +1461,7 @@ pub async fn bench(
         .await?;
     Ok(Some(results))
 }
+
+#[cfg(test)]
+#[path = "run-test.rs"]
+mod tests;

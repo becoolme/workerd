@@ -37,6 +37,7 @@ import { diffstr, diff, buildMessage } from 'node-internal:internal_diffs';
 import {
   isDeepEqual,
   isDeepStrictEqual,
+  isPartialArrayBufferView,
   propertyIsEnumerable,
 } from 'node-internal:internal_comparisons';
 
@@ -51,9 +52,27 @@ import {
 
 import { inspect } from 'node-internal:internal_inspect';
 
-import { isPromise, isWeakMap, isWeakSet } from 'node-internal:internal_types';
+import internalUtil from 'node-internal:util';
+
+import {
+  isAnyArrayBuffer,
+  isArrayBufferView,
+  isDate,
+  isMap,
+  isNativeError,
+  isPromise,
+  isRegExp,
+  isSet,
+  isWeakMap,
+  isWeakSet,
+} from 'node-internal:internal_types';
 
 import { validateOneOf } from 'node-internal:validators';
+
+// With the flag, the module-level equal, notEqual, deepEqual and notDeepEqual
+// are the loose assertions, as in Node. Without it they are strict.
+const kLooseEquality =
+  !!Cloudflare.compatibilityFlags['node_assert_loose_equality'];
 
 const kOptions = Symbol('options');
 
@@ -256,6 +275,10 @@ export function equal(
   expected: unknown,
   message?: string | Error
 ) {
+  if (kLooseEquality) {
+    // Forward arguments so the loose check sees the real argument count.
+    return Reflect.apply(looseEqual, undefined, arguments);
+  }
   return strictEqual(actual, expected, message);
 }
 
@@ -264,6 +287,9 @@ export function notEqual(
   expected: unknown,
   message?: string | Error
 ) {
+  if (kLooseEquality) {
+    return Reflect.apply(looseNotEqual, undefined, arguments);
+  }
   return notStrictEqual(actual, expected, message);
 }
 
@@ -351,6 +377,9 @@ export function deepEqual(
   expected: unknown,
   message?: string | Error
 ) {
+  if (kLooseEquality) {
+    return Reflect.apply(looseDeepEqual, undefined, arguments);
+  }
   return deepStrictEqual(actual, expected, message);
 }
 
@@ -359,6 +388,9 @@ export function notDeepEqual(
   expected: unknown,
   message?: string | Error
 ) {
+  if (kLooseEquality) {
+    return Reflect.apply(looseNotDeepEqual, undefined, arguments);
+  }
   return notDeepStrictEqual(actual, expected, message);
 }
 
@@ -417,8 +449,8 @@ export function notDeepStrictEqual(
 }
 
 // Loose (==) comparisons used by Assert instances created with
-// `strict: false`. The module-level equal, notEqual, deepEqual and
-// notDeepEqual are always strict.
+// `strict: false`, and by the module-level equal, notEqual, deepEqual and
+// notDeepEqual under the node_assert_loose_equality flag.
 function looseEqual(
   this: unknown,
   actual: unknown,
@@ -501,6 +533,77 @@ function throwLooseAssertionError(
   throw createAssertionError({ message, actual, expected, operator, diff });
 }
 
+// Read through the intrinsic getter, since a view can have an own
+// Symbol.toStringTag. It returns undefined for a DataView.
+const TypedArrayPrototypeGetSymbolToStringTag = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  Symbol.toStringTag
+)!.get!;
+
+// The enumerable string keys of a view, without building a string for every
+// index.
+function viewNonIndexKeys(view: ArrayBufferView): string[] {
+  return internalUtil
+    .getOwnNonIndexProperties(view, internalUtil.ONLY_ENUMERABLE)
+    .filter((key) => typeof key === 'string');
+}
+
+const kPartialBrandChecks: ((value: unknown) => boolean)[] = [
+  Array.isArray,
+  isArrayBufferView,
+  isAnyArrayBuffer,
+  isSet,
+  isMap,
+  isDate,
+  isRegExp,
+  isPromise,
+  isWeakMap,
+  isWeakSet,
+];
+
+// Returns the keys of `expected` that isPartialDeepStrictEqual() still has to
+// compare, or undefined when `actual` can't match it. Node.js's partial mode
+// compares type tags and brands, not prototypes, so values built from
+// different prototypes can match. The brands are checked too, since an
+// inherited Symbol.toStringTag gives an object that only inherits from, say, a
+// Set the same tag as a real Set.
+function partialExpectedKeys(
+  actual: object,
+  expected: object
+): string[] | undefined {
+  if (
+    kPartialBrandChecks.some((isBrand) => isBrand(actual) !== isBrand(expected))
+  ) {
+    return undefined;
+  }
+
+  if (isArrayBufferView(expected)) {
+    // The intrinsic tag lets a Buffer match a Uint8Array with the same bytes.
+    if (
+      TypedArrayPrototypeGetSymbolToStringTag.call(actual) !==
+        TypedArrayPrototypeGetSymbolToStringTag.call(expected) ||
+      !isPartialArrayBufferView(actual as ArrayBufferView, expected)
+    ) {
+      return undefined;
+    }
+    // The bytes are compared, so only the other keys are left.
+    return viewNonIndexKeys(expected);
+  }
+
+  if (
+    Object.prototype.toString.call(actual) !==
+      Object.prototype.toString.call(expected) ||
+    (isAnyArrayBuffer(expected) &&
+      !isPartialArrayBufferView(
+        new Uint8Array(actual as ArrayBuffer),
+        new Uint8Array(expected)
+      ))
+  ) {
+    return undefined;
+  }
+  return Object.keys(expected);
+}
+
 // Helper function to check if actual contains all properties from expected with deep strict equality
 function isPartialDeepStrictEqual(
   actual: unknown,
@@ -532,25 +635,25 @@ function isPartialDeepStrictEqual(
   }
 
   try {
-    // Handle Date objects
-    if (expected instanceof Date) {
-      return actual instanceof Date && actual.getTime() === expected.getTime();
+    // Brand checks rather than instanceof: an object that only inherits from
+    // a Date, Set or Map has none of their internal slots, so their methods
+    // throw on it. Such objects are compared as plain objects below.
+    if (isDate(expected)) {
+      return isDate(actual) && Object.is(actual.getTime(), expected.getTime());
     }
 
-    // Handle RegExp objects
-    if (expected instanceof RegExp) {
+    if (isRegExp(expected)) {
       return (
-        actual instanceof RegExp &&
+        isRegExp(actual) &&
         actual.source === expected.source &&
         actual.flags === expected.flags &&
         actual.lastIndex === expected.lastIndex
       );
     }
 
-    // Handle Error objects
-    if (expected instanceof Error) {
+    if (isNativeError(expected) || expected instanceof Error) {
       return (
-        actual instanceof Error &&
+        (isNativeError(actual) || actual instanceof Error) &&
         actual.name === expected.name &&
         actual.message === expected.message
       );
@@ -577,9 +680,8 @@ function isPartialDeepStrictEqual(
       return true;
     }
 
-    // Handle Sets
-    if (expected instanceof Set) {
-      if (!(actual instanceof Set)) {
+    if (isSet(expected)) {
+      if (!isSet(actual)) {
         return false;
       }
 
@@ -599,9 +701,8 @@ function isPartialDeepStrictEqual(
       return true;
     }
 
-    // Handle Maps
-    if (expected instanceof Map) {
-      if (!(actual instanceof Map)) {
+    if (isMap(expected)) {
+      if (!isMap(actual)) {
         return false;
       }
 
@@ -630,13 +731,10 @@ function isPartialDeepStrictEqual(
       return actual === expected;
     }
 
-    // Check prototypes are the same (required for deepStrictEqual behavior)
-    if (Object.getPrototypeOf(actual) !== Object.getPrototypeOf(expected)) {
+    const expectedKeys = partialExpectedKeys(actual, expected);
+    if (expectedKeys === undefined) {
       return false;
     }
-
-    // Handle regular objects
-    const expectedKeys = Object.keys(expected);
 
     for (const key of expectedKeys) {
       if (!(key in actual)) {

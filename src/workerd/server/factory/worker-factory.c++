@@ -62,6 +62,24 @@ static kj::Own<kj::HttpHeaderTable> buildHeaderTable(
 }
 
 // =======================================================================================
+// EncodedConfig
+
+EncodedConfig::EncodedConfig(::rust::Vec<uint64_t> words): words(kj::mv(words)) {}
+EncodedConfig::~EncodedConfig() noexcept = default;
+
+kj::ArrayPtr<const capnp::word> EncodedConfig::asWords() const {
+  return workerd::server::asWords(words.as<Kj>());
+}
+
+::rust::Slice<const uint8_t> EncodedConfig::asBytes() const {
+  return words.as<Kj>().asBytes().as<Rust>();
+}
+
+kj::Arc<EncodedConfig> encoded_config_new(::rust::Vec<uint64_t> config) {
+  return kj::arc<EncodedConfig>(kj::mv(config));
+}
+
+// =======================================================================================
 // WorkerFactory
 
 WorkerFactory::Impl::Impl(WorkerFactory& factory,
@@ -72,7 +90,7 @@ WorkerFactory::Impl::Impl(WorkerFactory& factory,
     kj::EntropySource& entropySource,
     kj::Filesystem& fs,
     kj::Own<Options> options,
-    ::rust::Vec<uint64_t> config)
+    kj::Arc<const EncodedConfig> config)
     : v8System(v8System),
       timer(timer),
       monotonicClock(monotonicClock),
@@ -81,7 +99,7 @@ WorkerFactory::Impl::Impl(WorkerFactory& factory,
       fs(fs),
       options(kj::mv(options)),
       configMessage(kj::mv(config)),
-      configReader(asWords(configMessage.as<Kj>()), CONFIG_READER_OPTIONS),
+      configReader(configMessage->asWords(), CONFIG_READER_OPTIONS),
       config(configReader.getRoot<config::Config>()),
       httpOverCapnpFactory(
           byteStreamFactory, headerTableBuilder, capnp::HttpOverCapnpFactory::LEVEL_2),
@@ -90,6 +108,9 @@ WorkerFactory::Impl::Impl(WorkerFactory& factory,
       headerTable(buildHeaderTable(headerTableBuilder, this->config)),
       ownedMemoryCacheProvider(this->options->memoryCacheProvider == kj::none
               ? kj::Maybe(kj::heap<api::MemoryCacheProvider>())
+              : kj::none),
+      ownedBundledProcessState(this->options->bundledProcessState == kj::none
+              ? kj::Maybe(kj::heap<BundledProcessState>())
               : kj::none),
       channelTokenHandler(factory,
           this->config.hasCluster() ? kj::Maybe<kj::StringPtr>(this->config.getCluster().getKey())
@@ -127,7 +148,7 @@ WorkerFactory::WorkerFactory(jsg::V8System& v8System,
     kj::EntropySource& entropySource,
     kj::Filesystem& fs,
     kj::Own<Options> options,
-    ::rust::Vec<uint64_t> config)
+    kj::Arc<const EncodedConfig> config)
     : impl(kj::heap<Impl>(*this,
           v8System,
           timer,
@@ -138,7 +159,10 @@ WorkerFactory::WorkerFactory(jsg::V8System& v8System,
           kj::mv(options),
           kj::mv(config))) {}
 
-WorkerFactory::~WorkerFactory() noexcept(false) = default;
+WorkerFactory::~WorkerFactory() noexcept(false) {
+  // The compiler borrows the factory's immutable config, options and process resources.
+  joinLazyCompiler(*this);
+}
 
 void factory_spawn(const WorkerFactory& factory, ::rust::Box<SpawnedTask> task) {
   auto& impl = factory.getImpl();
@@ -169,6 +193,7 @@ uint64_t factory_timer_now(const WorkerFactory& factory) {
 kj::Promise<void> factory_sleep(const WorkerFactory& factory, uint64_t nanos) {
   return factory.getImpl().timer.afterDelay(nanos * kj::NANOSECONDS);
 }
+
 WorkerFactory::Impl& WorkerFactory::getImpl() const {
   return *impl;
 }
@@ -202,7 +227,7 @@ kj::Rc<IoChannelFactory::ActorChannel> WorkerFactory::resolveActor(kj::StringPtr
 }
 
 ::rust::Slice<const uint8_t> factory_config(const WorkerFactory& factory) {
-  return factory.getImpl().configMessage.as<Kj>().asBytes().as<Rust>();
+  return factory.getImpl().configMessage->asBytes();
 }
 const kj::HttpHeaderTable& factory_header_table(const WorkerFactory& factory) {
   return *factory.getImpl().headerTable;
@@ -323,6 +348,62 @@ kj::Own<IsolateObserver> newIsolateObserver(const WorkerFactory::Options& option
   }
   return kj::atomicRefcounted<IsolateObserver>();
 }
+
+// Wraps an isolate's observer during lazy startup so shutdown can interrupt JS executing under an
+// isolate lock outside `enterStartupJs()` (such as Proxy traps during export inspection).
+// `Worker::Isolate::Impl::Lock` invokes `locked()` immediately after taking the V8 lock and
+// `reportGc()` immediately before releasing it, so dropping the guard scope in `reportGc()`
+// ensures any pending V8 termination is cancelled before the lock is released. Async trace hooks
+// (`getAsyncTraceConfig` / `addAsyncTraceSinks`) are forwarded to `inner`; once startup ends
+// (`!guard->holds()`), `tryCreateLockTiming()` returns `kj::none` with no per-lock allocation.
+class GuardedIsolateObserver final: public IsolateObserver {
+ public:
+  GuardedIsolateObserver(kj::Arc<StartupGuard> guard, kj::Own<IsolateObserver> inner)
+      : guard(kj::mv(guard)),
+        inner(kj::mv(inner)) {}
+
+  kj::Maybe<AsyncTraceConfig> getAsyncTraceConfig() const override {
+    return inner->getAsyncTraceConfig();
+  }
+  void addAsyncTraceSinks(AsyncTraceSinks& sinks,
+      kj::StringPtr worker,
+      kj::Maybe<kj::StringPtr> actorId) const override {
+    inner->addAsyncTraceSinks(sinks, worker, actorId);
+  }
+
+  // Called once the isolate is created, before anything locks it but its creation.
+  void createdIsolate(v8::Isolate* isolate) {
+    this->isolate = isolate;
+  }
+
+  kj::Maybe<kj::Own<LockTiming>> tryCreateLockTiming(
+      kj::OneOf<SpanParent, kj::Maybe<RequestObserver&>>) const override {
+    if (isolate == nullptr || !guard->holds()) return kj::none;
+    return kj::heap<GuardedLock>(*guard, isolate);
+  }
+
+ private:
+  class GuardedLock final: public LockTiming {
+   public:
+    GuardedLock(const StartupGuard& guard, v8::Isolate* isolate): guard(guard), isolate(isolate) {}
+
+    void locked() override {
+      lock = guard.locked(isolate);
+    }
+    void reportGc(kj::Duration, uint) override {
+      lock = kj::none;
+    }
+
+   private:
+    const StartupGuard& guard;
+    v8::Isolate* isolate;
+    kj::Maybe<kj::Own<void>> lock;
+  };
+
+  kj::Arc<StartupGuard> guard;
+  kj::Own<IsolateObserver> inner;
+  v8::Isolate* isolate = nullptr;
+};
 
 // Records a request's outcome on its tracer, wrapping the WorkerInterface to observe failures.
 class RequestObserverWithTracer final: public RequestObserver, public WorkerInterface {
@@ -1113,6 +1194,11 @@ kj::Maybe<kj::Rc<WorkerTracer>> makeWorkerTracer(CompiledWorker::Impl& worker,
   return kj::mv(tracer);
 }
 
+kj::Own<SingleTenantLimitEnforcer> makeLimitEnforcer(CompiledWorker::Impl& worker) {
+  return kj::heap<SingleTenantLimitEnforcer>(
+      worker.getWorker().getIsolate(), worker.termination.clone());
+}
+
 kj::Own<WorkerInterface> createEntrypoint(CompiledWorker::Impl& worker,
     IoChannelFactory::SubrequestMetadata metadata,
     kj::Maybe<kj::StringPtr> entrypointName,
@@ -1144,22 +1230,18 @@ kj::Own<WorkerInterface> createEntrypoint(CompiledWorker::Impl& worker,
 
   auto ioChannelFactory = kj::rc<RustIoChannelFactory>(kj::addRef(worker), kj::mv(channels),
       accessInfo.map([](kj::Own<AccessInfo>& info) { return kj::addRef(*info); }));
-  // An unlimited Worker keeps the null enforcer byte-for-byte. A limited one gets a fresh
-  // per-invocation enforcer: CPU and subrequest budgets are per request, and the isolate state it
-  // shares with the isolate enforcer carries the heap-limit verdict. A `getEntrypoint()` /
-  // `getDurableObjectClass()` options' limits lower the Worker's own for this invocation — the
+  // Upstream's enforcer carries the memory limit. A Worker with OF limits wraps it in a fresh
+  // per-invocation OF enforcer: CPU and subrequest budgets are per request. A `getEntrypoint()` /
+  // `getDurableObjectClass()` options' limits lower the Worker's own for this invocation -- the
   // documented "lower of the two" merge.
-  kj::Own<LimitEnforcer> limitEnforcer;
+  kj::Own<LimitEnforcer> limitEnforcer = makeLimitEnforcer(worker);
   auto limits = ofLowerOf(worker.limits,
       OfWorkerLimits{.cpuMs = entrypointLimits.cpu_ms,
-        .memoryMb = entrypointLimits.memory_mb,
         .subRequests = entrypointLimits.sub_requests,
         .outboundConnections = entrypointLimits.outbound_connections});
   if (limits.any()) {
-    limitEnforcer = kj::refcounted<OfLimitEnforcer>(
-        limits, kj::atomicAddRef(*KJ_ASSERT_NONNULL(worker.isolateLimits)));
-  } else {
-    limitEnforcer = kj::refcounted<NullLimitEnforcer>();
+    limitEnforcer = kj::refcounted<OfLimitEnforcer>(limits,
+        kj::atomicAddRef(*KJ_ASSERT_NONNULL(worker.isolateLimits)), kj::mv(limitEnforcer));
   }
   return newWorkerEntrypoint(threadContext, kj::atomicAddRef(worker.getWorker()),
       entrypointName.clone(), kj::mv(props), kj::mv(actor), kj::mv(limitEnforcer), {},
@@ -1215,9 +1297,9 @@ kj::Own<IoContext_IncomingRequest> worker_new_incoming_request(
     const CompiledWorker& worker, ::rust::Box<ChannelFactory> channels) {
   TRACE_EVENT("workerd", "worker_new_incoming_request()");
   auto& impl = worker.getImpl();
-  auto context = kj::refcounted<IoContext>(impl.factory.getImpl().threadContext,
-      kj::atomicAddRef(impl.getWorker()), kj::none, kj::refcounted<NullLimitEnforcer>());
   auto ioChannelFactory = kj::rc<RustIoChannelFactory>(kj::addRef(impl), kj::mv(channels));
+  auto context = kj::refcounted<IoContext>(impl.factory.getImpl().threadContext,
+      kj::atomicAddRef(impl.getWorker()), kj::none, makeLimitEnforcer(impl));
   return kj::heap<IoContext_IncomingRequest>(kj::mv(context), kj::mv(ioChannelFactory),
       kj::refcounted<RequestObserver>(), kj::none, kj::none);
 }
@@ -1453,9 +1535,9 @@ kj::Own<ActorIdHandle> actor_id_from_durable_string(::rust::Str uniqueKey, ::rus
 // =======================================================================================
 // CompiledWorker
 
-CompiledWorker::Impl::Impl(const WorkerFactory& factory, kj::String name)
-    : factory(factory),
-      name(kj::mv(name)),
+CompiledWorker::Impl::Impl(const WorkerFactory& factory, WorkerProgram&& program)
+    : WorkerProgram(kj::mv(program)),
+      factory(factory),
       timerChannel(factory.getImpl().timer, factory.getImpl().monotonicClock),
       waitUntilTasks(*this) {}
 
@@ -1665,89 +1747,159 @@ bool supportsStartupSnapshot(kj::StringPtr name,
   return false;
 }
 
-// `factory_new_worker()`, which records the timing of each phase in the worker's
-// `startupTiming`. The isolate gets an inspector, and is registered with it, only if `registrar` is
-// given. A dynamic worker's channels go into `channels`.
-kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFactory,
-    const WorkerSpec& spec,
-    kj::Maybe<uint32_t> configService,
-    kj::Maybe<kj::Own<DynamicSource>> dynamicSource,
-    ChannelTable& channels,
-    kj::Maybe<InspectorServiceIsolateRegistrar&> registrar) {
-  auto& factory = constFactory.getImpl();
-  auto name = kj::str(spec.name);
-  TRACE_EVENT("workerd", "factory_new_worker()", "name", name.cStr());
-  auto impl = kj::refcounted<CompiledWorker::Impl>(constFactory, kj::mv(name));
-  impl->isDynamic = dynamicSource != kj::none;
-  if (!impl->isDynamic) {
-    impl->limits = OfWorkerLimits{
-      .cpuMs = spec.limits.cpu_ms,
-      .memoryMb = spec.limits.memory_mb,
-      .subRequests = spec.limits.sub_requests,
-      .outboundConnections = spec.limits.outbound_connections,
-    };
+// Pyodide cannot run across the worker pool. An in-process inspector can pause a worker thread.
+kj::Maybe<kj::StringPtr> refusedInMultithreaded(CompatibilityFlags::Reader flags) {
+  if (flags.getPythonWorkers()) {
+    return "Python Workers are not supported with --multithreaded."_kj;
   }
-  // A dynamic Worker gets the isolate state too even while its own `code.limits` are all zero:
-  // `getEntrypoint(name, {limits})` may still put a per-invocation limit on it at request time,
-  // and CPU enforcement needs the state's isolate liveness. Its limits arrive with the source.
-  if (impl->limits.any() || impl->isDynamic) {
-    impl->isolateLimits = kj::atomicRefcounted<OfIsolateLimitState>();
+  if (flags.getEnableNodeJsInspectorLocalDev()) {
+    return "enable_nodejs_inspector_local_dev is not supported with --multithreaded."_kj;
   }
-  ErrorReporter errorReporter;
-  auto& options = *factory.options;
-  bool experimental = options.experimental;
+  return kj::none;
+}
 
-  // The code, its flags and its `env`, from the config or the dynamic source.
+struct LazyCompileInput {
+  kj::Arc<StartupGuard> guard;
+  kj::Own<kj::CrossThreadPromiseFulfiller<void>> terminationFulfiller;
+};
+
+// Inputs prepared for the synchronous compilation phase (`compileWorkerSync`).
+// `program` owns `configMessage`, `configReader`, `flagsArena`, and `dynamicSource`, which the
+// views below borrow; declared first so it is destroyed last.
+struct PreparedWorker {
+  kj::Own<WorkerProgram> program;
+  ErrorReporter errorReporter;
   CompatibilityFlags::Reader featureFlags;
   kj::Maybe<WorkerSource> source;
   kj::Maybe<kj::StringPtr> moduleFallback;
   capnp::List<config::Extension>::Reader extensions;
   kj::Function<void(jsg::Lock&, const Worker::Api&, v8::Local<v8::Object>)> compileBindings;
-  KJ_IF_SOME(index, configService) {
-    auto conf = factory.config.getServices()[index].getWorker();
-    extensions = factory.config.getExtensions();
-    impl->flagsArena = kj::heap<capnp::MallocMessageBuilder>();
-    featureFlags = compileFlags(options, conf, *impl->flagsArena, errorReporter);
-    source = WorkerdApi::extractSource(impl->name, conf, errorReporter);
-    if (conf.hasModuleFallback()) moduleFallback = conf.getModuleFallback();
-    compileBindings = [globals = spec.globals.as<KjCopy>()](
-                          jsg::Lock& lock, const Worker::Api& api, v8::Local<v8::Object> target) {
-      compileGlobals(lock, api, globals, target);
-    };
+  kj::Maybe<BundledProcessConfig> bundledProcess;
+  bool lazyEligible = false;
+};
+
+enum class CompileMode { EAGER, LAZY };
+
+bool isLazyEligible(const WorkerProgram& program,
+    CompatibilityFlags::Reader featureFlags,
+    kj::Maybe<kj::StringPtr> moduleFallback,
+    const WorkerSource& workerSource) {
+  // A module fallback can block on a network service, and preloading Python mutates
+  // the factory's bundle manager. Neither belongs on a stoppable compiler thread.
+  if (program.isDynamic || featureFlags.getPythonWorkers() || moduleFallback != kj::none) {
+    return false;
+  }
+  KJ_IF_SOME(modules, workerSource.variant.tryGet<WorkerSource::ModulesSource>()) {
+    if (modules.isPython) return false;
+  }
+  return true;
+}
+
+PreparedWorker prepareConfigWorker(
+    WorkerFactory::Impl& factory, const WorkerSpec& spec, uint32_t index, CompileMode mode) {
+  PreparedWorker prepared;
+  prepared.program = kj::heap<WorkerProgram>();
+  auto& impl = *prepared.program;
+  impl.name = kj::str(spec.name);
+  impl.isDynamic = false;
+  // OF fork: the Worker's CPU / subrequest / connection limits, from its `limits` group.
+  impl.limits = OfWorkerLimits{
+    .cpuMs = spec.limits.cpu_ms,
+    .subRequests = spec.limits.sub_requests,
+    .outboundConnections = spec.limits.outbound_connections,
+  };
+  if (impl.limits.any()) {
+    impl.isolateLimits = kj::atomicRefcounted<OfIsolateLimitState>();
+  }
+  auto& options = *factory.options;
+
+  config::Config::Reader config;
+  if (mode == CompileMode::LAZY) {
+    auto& message = impl.configMessage.emplace(factory.configMessage.addRef());
+    impl.configReader =
+        kj::heap<capnp::FlatArrayMessageReader>(message->asWords(), CONFIG_READER_OPTIONS);
+    config = impl.configReader->getRoot<config::Config>();
   } else {
-    auto fetched = co_await (*KJ_ASSERT_NONNULL(dynamicSource))();
-    co_await fetched.ensureAllResolved();
-    auto& dynamic = impl->dynamicSource.emplace(kj::mv(fetched));
-    if (!options.tailWorkers) {
-      dynamic.tails = nullptr;
-      dynamic.streamingTails = nullptr;
+    config = factory.config;
+  }
+  auto conf = config.getServices()[index].getWorker();
+  prepared.extensions = config.getExtensions();
+  impl.flagsArena = kj::heap<capnp::MallocMessageBuilder>();
+  prepared.featureFlags = compileFlags(options, conf, *impl.flagsArena, prepared.errorReporter);
+  if (options.multithreaded) {
+    KJ_IF_SOME(refused, refusedInMultithreaded(prepared.featureFlags)) {
+      // Defense in depth: callers that bypass config validation must not compile a refused Worker.
+      KJ_FAIL_REQUIRE(refused);
     }
-    indexDynamicChannels(dynamic, channels);
-    featureFlags = dynamic.compatibilityFlags;
-    source = kj::mv(dynamic.source);
-    // The Worker's own limits: the documented "lower of the two" merge of `code.limits` and the
-    // loading Worker's `limits` group, which `spec.limits` carries for a dynamic Worker. The
-    // JS-facing `ResourceLimits` has no memory dimension, so only the ceiling can bound the heap.
-    OfWorkerLimits code;
-    KJ_IF_SOME(l, dynamic.limits) {
-      code.cpuMs = l.cpuMs.orDefault(0);
-      code.subRequests = l.subRequests.orDefault(0);
+  }
+  // Expose `workerd:bundled` only to Workers that declare a bundled module.
+  bool needsBundledProcess = false;
+  if (conf.isModules()) {
+    for (auto module: conf.getModules()) {
+      if (module.isBundled()) {
+        needsBundledProcess = true;
+        break;
+      }
     }
-    impl->limits = ofLowerOf(code,
-        OfWorkerLimits{.cpuMs = spec.limits.cpu_ms,
-          .memoryMb = spec.limits.memory_mb,
-          .subRequests = spec.limits.sub_requests,
-          .outboundConnections = spec.limits.outbound_connections});
-    compileBindings = [&env = dynamic.env](
-                          jsg::Lock& js, const Worker::Api&, v8::Local<v8::Object> target) {
-      env.populateJsObject(js, jsg::JsObject(target));
+  }
+  if (needsBundledProcess) {
+    auto& state = factory.getBundledProcessState();
+    prepared.bundledProcess = BundledProcessConfig{
+      .processId = kj::str(state.getProcessId()),
+      .clockSkew = state.getClockSkew(impl.name),
     };
   }
-  auto& workerSource = KJ_ASSERT_NONNULL(source);
+  prepared.source = WorkerdApi::extractSource(impl.name, conf, prepared.errorReporter);
+  // Tests can exercise nondeterministic startup without spinning during validation.
+  if (mode == CompileMode::LAZY && factory.compilerTestId != kj::none) {
+    KJ_IF_SOME(modules,
+        KJ_ASSERT_NONNULL(prepared.source).variant.tryGet<WorkerSource::ModulesSource>()) {
+      for (auto& module: modules.modules) {
+        if (module.name == "lazy-test.js"_kj) modules.mainModule = module.name;
+      }
+    }
+  }
+  if (conf.hasModuleFallback()) prepared.moduleFallback = conf.getModuleFallback();
+  prepared.compileBindings = [globals = spec.globals.as<KjCopy>()](jsg::Lock& lock,
+                                 const Worker::Api& api, v8::Local<v8::Object> target) {
+    compileGlobals(lock, api, globals, target);
+  };
   // The server passes the header only under `--experimental`.
-  KJ_IF_SOME(header, spec.access_blob_header) impl->accessBlobHeader = kj::str(header);
+  KJ_IF_SOME(header, spec.access_blob_header) impl.accessBlobHeader = kj::str(header);
+  prepared.lazyEligible = isLazyEligible(
+      impl, prepared.featureFlags, prepared.moduleFallback, KJ_ASSERT_NONNULL(prepared.source));
+  return prepared;
+}
 
-  co_await preloadPython(factory, featureFlags);
+// Synchronous compilation phase after async source loading and Python preloading complete.
+// Kept out of the `compileWorker` coroutine (and marked `KJ_NOINLINE`) so the coroutine resume
+// function stays small and avoids optimizer issues on large coroutine bodies.
+KJ_NOINLINE kj::Own<WorkerProgram> compileWorkerSync(WorkerFactory::Impl& factory,
+    const WorkerSpec& spec,
+    PreparedWorker prepared,
+    kj::Maybe<InspectorServiceIsolateRegistrar&> registrar,
+    kj::Maybe<LazyCompileInput> lazy = kj::none) {
+  auto& impl = prepared.program;
+  TRACE_EVENT("workerd", "factory_new_worker()", "name", impl->name.cStr());
+  auto& errorReporter = prepared.errorReporter;
+  auto& options = *factory.options;
+  bool experimental = options.experimental;
+  auto featureFlags = prepared.featureFlags;
+  auto& workerSource = KJ_ASSERT_NONNULL(prepared.source);
+  auto moduleFallback = prepared.moduleFallback;
+  auto extensions = prepared.extensions;
+  auto& compileBindings = prepared.compileBindings;
+  auto& bundledProcess = prepared.bundledProcess;
+  bool lazyEligible = prepared.lazyEligible;
+
+  kj::Maybe<size_t> heapLimit;
+  if (spec.memory_limit_mb > 0) {
+    heapLimit = static_cast<size_t>(spec.memory_limit_mb) << 20;
+  }
+
+  static const api::pyodide::PythonConfig noPython{
+    .createSnapshot = false, .createBaselineSnapshot = false};
+  const auto& pythonConfig = lazy == kj::none ? options.pythonConfig : noPython;
   auto& timing = impl->startupTiming;
   auto startTime = bench_clock_now();
   // How long it has been since `start`.
@@ -1780,17 +1932,18 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
     using api::pyodide::ArtifactBundler;
     KJ_IF_SOME(exception, kj::runCatchingExceptions([&]() {
       newModuleRegistry = WorkerdApi::newWorkerdModuleRegistry(
-          workerSource.variant.tryGet<Worker::Script::ModulesSource>(), featureFlags,
-          options.pythonConfig, bundleBase, extensions, moduleFallback.clone(),
-          ArtifactBundler::makeDisabledBundler());
+          workerSource.variant.tryGet<Worker::Script::ModulesSource>(), featureFlags, pythonConfig,
+          bundleBase, extensions, moduleFallback.clone(), ArtifactBundler::makeDisabledBundler(),
+          jsg::modules::ModuleRegistry::Builder::Options::NONE,
+          bundledProcess.map([](const BundledProcessConfig& config) { return config.clone(); }));
     })) {
       // A registry that cannot be built from the source is a config error (duplicate module
       // names, Python modules without the flag). Report it and substitute an inert script and a
       // built-ins-only registry so that this error is the one reported; the worker never runs.
       errorReporter.addError(kj::str(exception.getDescription()));
       workerSource = WorkerSource(Worker::Script::ScriptSource{""_kj, impl->name, nullptr});
-      newModuleRegistry = WorkerdApi::newWorkerdModuleRegistry(kj::none, featureFlags,
-          options.pythonConfig, bundleBase, capnp::List<config::Extension>::Reader{}, kj::none,
+      newModuleRegistry = WorkerdApi::newWorkerdModuleRegistry(kj::none, featureFlags, pythonConfig,
+          bundleBase, capnp::List<config::Extension>::Reader{}, kj::none,
           ArtifactBundler::makeDisabledBundler());
     }
   }
@@ -1799,13 +1952,30 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
   // the enforcing enforcer; an unlimited one keeps the null enforcer unchanged.
   auto makeIsolate = [&](kj::StringPtr isolateName, Worker::Isolate::InspectorPolicy policy,
                          kj::Maybe<jsg::SnapshotConfig> snapshotConfig,
-                         kj::Maybe<kj::Own<OfIsolateLimitState>> limitState) {
+                         kj::Maybe<kj::Own<OfIsolateLimitState>> limitState,
+                         kj::Own<kj::CrossThreadPromiseFulfiller<void>> fulfiller = {}) {
+    auto isolateObserver = newIsolateObserver(options);
+    kj::Own<SingleTenantIsolateLimitEnforcer> singleTenantEnforcer;
+    kj::Maybe<GuardedIsolateObserver&> guardedObserver;
+    KJ_IF_SOME(lazyInput, lazy) {
+      singleTenantEnforcer = kj::refcounted<SingleTenantIsolateLimitEnforcer>(
+          heapLimit, kj::mv(fulfiller), lazyInput.guard.addRef());
+      auto observer = kj::atomicRefcounted<GuardedIsolateObserver>(
+          lazyInput.guard.addRef(), kj::mv(isolateObserver));
+      guardedObserver = *observer;
+      isolateObserver = kj::mv(observer);
+    } else {
+      singleTenantEnforcer =
+          kj::refcounted<SingleTenantIsolateLimitEnforcer>(heapLimit, kj::mv(fulfiller));
+    }
+    auto& enforcer = *singleTenantEnforcer;
+    // OF fork: a Worker with OF limits wraps upstream's enforcer, which keeps the heap limit.
     kj::Own<IsolateLimitEnforcer> limitEnforcer;
     KJ_IF_SOME(state, limitState) {
       limitEnforcer =
-          kj::refcounted<OfIsolateLimitEnforcer>(impl->limits.memoryMb, kj::mv(state));
+          kj::refcounted<OfIsolateLimitEnforcer>(kj::mv(singleTenantEnforcer), kj::mv(state));
     } else {
-      limitEnforcer = kj::refcounted<NullIsolateLimitEnforcer>();
+      limitEnforcer = kj::mv(singleTenantEnforcer);
     }
     auto listeners = KJ_MAP(listener, spec.inbound_listeners) {
       return Worker::Api::InboundListener{
@@ -1816,15 +1986,20 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
     };
     auto api = kj::heap<WorkerdApi>(factory.v8System, featureFlags, extensions,
         limitEnforcer->getCreateParams(), jsg::newIsolateGroup(),
-        kj::atomicRefcounted<JsgIsolateObserver>(), factory.getMemoryCacheProvider(),
-        options.pythonConfig, kj::mv(listeners), kj::mv(snapshotConfig));
+        kj::atomicRefcounted<JsgIsolateObserver>(), factory.getMemoryCacheProvider(), pythonConfig,
+        kj::mv(listeners), kj::mv(snapshotConfig), kj::none,
+        bundledProcess.map([](const BundledProcessConfig& config) { return config.clone(); }));
     Worker::LoggingOptions isolateLoggingOptions = options.loggingOptions;
     isolateLoggingOptions.consoleMode =
         workerSource.variant.is<WorkerSource::ScriptSource>() && !usingNewModuleRegistry
         ? Worker::ConsoleMode::INSPECTOR_ONLY
         : options.loggingOptions.consoleMode;
-    return kj::atomicRefcounted<Worker::Isolate>(kj::mv(api), newIsolateObserver(options),
+    auto isolate = kj::atomicRefcounted<Worker::Isolate>(kj::mv(api), kj::mv(isolateObserver),
         isolateName, kj::mv(limitEnforcer), policy, kj::mv(isolateLoggingOptions));
+    KJ_IF_SOME(observer, guardedObserver) {
+      observer.createdIsolate(&KJ_ASSERT_NONNULL(enforcer.getCustomized()));
+    }
+    return isolate;
   };
 
   // With the inspector enabled it is always fully trusted.
@@ -1845,12 +2020,8 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
   kj::Maybe<jsg::SnapshotConfig> snapshotConfig;
   // Not with a module fallback service either: the zygote has none, so a top level that tolerates
   // a failed import (`try { await import(x) } catch {}`) would bake the failure in.
-  // Not for a Worker with a memory limit either: the zygote and the snapshot it produces would be
-  // subject to the same heap budget, and deserializing a snapshot into a smaller heap can fail
-  // fatally. A limited Worker evaluates its top level in its own isolate instead, where the
-  // near-heap-limit callback can terminate it gracefully.
   if (options.startupSnapshots && util::Autogate::isEnabled(util::AutogateKey::STARTUP_SNAPSHOT) &&
-      !inspectorConfigured && moduleFallback == kj::none && impl->limits.memoryMb == 0 &&
+      !inspectorConfigured && moduleFallback == kj::none &&
       supportsStartupSnapshot(impl->name, featureFlags, workerSource, envGlobals)) {
     // The zygote reports into a reporter of its own: its failures must never surface as the
     // Worker's.
@@ -1859,9 +2030,8 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
         makeIsolate(kj::str(impl->name, "-snapshot"), Worker::Isolate::InspectorPolicy::DISALLOW,
             jsg::SnapshotConfig(
                 jsg::MutableSnapshot{.artifact = kj::atomicRefcounted<jsg::SnapshotArtifact>()}),
-            // The zygote evaluates the Worker's top level, so a limited Worker gives it the
-            // enforcing enforcer too and its startup CPU budget applies here (the heap budget is
-            // zero on this path by construction: snapshotting is skipped for a memory limit).
+            // The zygote evaluates the Worker's top level, so a Worker with OF limits gives it the
+            // OF enforcer too and its startup CPU budget applies here.
             impl->limits.any()
                 ? kj::Maybe<kj::Own<OfIsolateLimitState>>(kj::atomicRefcounted<OfIsolateLimitState>())
                 : kj::Maybe<kj::Own<OfIsolateLimitState>>(kj::none));
@@ -1904,12 +2074,24 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
       KJ_LOG(
           INFO, "startup snapshot skipped: the zygote Worker failed to start", impl->name, errors);
     }
+    KJ_IF_SOME(lazyInput, lazy) {
+      if (lazyInput.guard->isStopped()) kj::throwFatalException(compileStopped());
+    }
   }
 
   auto isolateStart = bench_clock_now();
+  kj::Own<kj::CrossThreadPromiseFulfiller<void>> fulfiller;
+  KJ_IF_SOME(lazyInput, lazy) {
+    fulfiller = kj::mv(lazyInput.terminationFulfiller);
+  } else if (heapLimit != kj::none) {
+    auto pair = kj::newPromiseAndCrossThreadFulfiller<void>();
+    impl->termination = kj::rc<kj::ForkedPromise<void>>(pair.promise.fork());
+    fulfiller = kj::mv(pair.fulfiller);
+  }
   auto isolate = makeIsolate(impl->name, inspectorPolicy, kj::mv(snapshotConfig),
       impl->isolateLimits.map(
-          [](kj::Own<OfIsolateLimitState>& state) { return kj::atomicAddRef(*state); }));
+          [](kj::Own<OfIsolateLimitState>& state) { return kj::atomicAddRef(*state); }),
+      kj::mv(fulfiller));
   timing.isolate = since(isolateStart);
   KJ_IF_SOME(r, registrar) {
     r.registerIsolate(impl->name, *isolate);
@@ -1988,13 +2170,82 @@ kj::Promise<kj::Own<CompiledWorker>> compileWorker(const WorkerFactory& constFac
     .errors = ErrorReporter::toRust(errorReporter.errors),
     .warnings = ErrorReporter::toRust(errorReporter.warnings),
     .persistent_self_tokens = featureFlags.getAllowIrrevocableStubStorage(),
+    .lazy_eligible = lazyEligible && errorReporter.errors.empty(),
     .main_module_url = toRustString(mainModuleUrl),
   };
   impl->worker = kj::mv(worker);
-  co_return kj::heap<CompiledWorker>(kj::mv(impl));
+  return kj::mv(impl);
+}
+
+// `factory_new_worker()`, which records the timing of each phase in the worker's
+// `startupTiming`. The isolate gets an inspector, and is registered with it, only if `registrar` is
+// given. A dynamic worker's channels go into `channels`.
+kj::Promise<kj::Own<WorkerProgram>> compileWorker(const WorkerFactory& constFactory,
+    const WorkerSpec& spec,
+    kj::Maybe<uint32_t> configService,
+    kj::Maybe<kj::Own<DynamicSource>> dynamicSource,
+    kj::Maybe<ChannelTable&> channels,
+    kj::Maybe<InspectorServiceIsolateRegistrar&> registrar) {
+  auto& factory = constFactory.getImpl();
+  auto& options = *factory.options;
+  PreparedWorker prepared;
+  KJ_IF_SOME(index, configService) {
+    prepared = prepareConfigWorker(factory, spec, index, CompileMode::EAGER);
+  } else {
+    prepared.program = kj::heap<WorkerProgram>();
+    auto& impl = *prepared.program;
+    impl.name = kj::str(spec.name);
+    impl.isDynamic = true;
+    auto fetched = co_await (*KJ_ASSERT_NONNULL(dynamicSource))();
+    if (options.multithreaded) {
+      KJ_IF_SOME(refused, refusedInMultithreaded(fetched.compatibilityFlags)) {
+        JSG_FAIL_REQUIRE(Error, refused);
+      }
+    }
+    co_await fetched.ensureAllResolved();
+    auto& dynamic = impl.dynamicSource.emplace(kj::mv(fetched));
+    if (!options.tailWorkers) {
+      dynamic.tails = nullptr;
+      dynamic.streamingTails = nullptr;
+    }
+    prepared.featureFlags = dynamic.compatibilityFlags;
+    indexDynamicChannels(dynamic, KJ_ASSERT_NONNULL(channels));
+    // OF fork: the Worker's own limits are the documented "lower of the two" merge of
+    // `code.limits` and the loading Worker's `limits` group, which `spec.limits` carries for a
+    // dynamic Worker. The memory ceiling is upstream's `spec.memory_limit_mb`.
+    OfWorkerLimits code;
+    KJ_IF_SOME(l, dynamic.limits) {
+      code.cpuMs = l.cpuMs.orDefault(0);
+      code.subRequests = l.subRequests.orDefault(0);
+    }
+    impl.limits = ofLowerOf(code,
+        OfWorkerLimits{.cpuMs = spec.limits.cpu_ms,
+          .subRequests = spec.limits.sub_requests,
+          .outboundConnections = spec.limits.outbound_connections});
+    // Always set for a dynamic Worker, even while its limits are all zero:
+    // `getEntrypoint(name, {limits})` may still put a per-invocation limit on it at request time,
+    // and CPU enforcement needs the state's isolate liveness.
+    impl.isolateLimits = kj::atomicRefcounted<OfIsolateLimitState>();
+    prepared.source = kj::mv(dynamic.source);
+    prepared.compileBindings = [&env = dynamic.env](jsg::Lock& js, const Worker::Api&,
+                                   v8::Local<v8::Object> target) {
+      env.populateJsObject(js, jsg::JsObject(target));
+    };
+    // The server passes the header only under `--experimental`.
+    KJ_IF_SOME(header, spec.access_blob_header) impl.accessBlobHeader = kj::str(header);
+  }
+  co_await preloadPython(factory, prepared.featureFlags);
+  co_return compileWorkerSync(factory, spec, kj::mv(prepared), registrar);
 }
 
 }  // namespace
+
+kj::Promise<kj::Own<CompiledWorker>> compileConfigWorker(
+    const WorkerFactory& factory, const WorkerSpec& spec, uint32_t configService) {
+  auto program = co_await compileWorker(factory, spec, configService, kj::none, kj::none, kj::none);
+  co_return kj::heap<CompiledWorker>(
+      kj::refcounted<CompiledWorker::Impl>(factory, kj::mv(*program)));
+}
 
 kj::Promise<kj::Own<CompiledWorker>> factory_new_worker(const WorkerFactory& factory,
     const WorkerSpec& spec,
@@ -2005,7 +2256,10 @@ kj::Promise<kj::Own<CompiledWorker>> factory_new_worker(const WorkerFactory& fac
       [](kj::Own<InspectorServiceIsolateRegistrar>& r) -> InspectorServiceIsolateRegistrar& {
     return *r;
   });
-  return compileWorker(factory, spec, configService, kj::mv(dynamicSource), channels, registrar);
+  auto program = co_await compileWorker(
+      factory, spec, configService, kj::mv(dynamicSource), channels, registrar);
+  co_return kj::heap<CompiledWorker>(
+      kj::refcounted<CompiledWorker::Impl>(factory, kj::mv(*program)));
 }
 
 // The copy has no inspector, even when the inspector is enabled. It couldn't be registered: it
@@ -2013,11 +2267,9 @@ kj::Promise<kj::Own<CompiledWorker>> factory_new_worker(const WorkerFactory& fac
 // nothing can connect to would only add to the time measured.
 kj::Promise<WorkerStartupTiming> factory_start_throwaway_worker(
     const WorkerFactory& factory, const WorkerSpec& spec, uint32_t configService) {
-  // The copy is a config worker, which adds no channels, and is never linked.
-  auto scratch = channel_table_new();
   auto compiled =
-      co_await compileWorker(factory, spec, configService, kj::none, *scratch, kj::none);
-  auto& impl = compiled->getImpl();
+      co_await compileWorker(factory, spec, configService, kj::none, kj::none, kj::none);
+  auto& impl = *compiled;
   // `worker_set_ctx_exports()` would drop the handle under the lock; nothing calls it for a copy.
   impl.getWorker().runInLockScope(Worker::Lock::TakeSynchronously(kj::none),
       [&](Worker::Lock&) { impl.ctxExportsHandle = kj::none; });
@@ -2051,27 +2303,100 @@ bool factory_assets_navigation_prefers_asset_serving(
   return flags.getAssetsSecFetchModeNavigateHeaderPrefersAssetServing();
 }
 
+::rust::String factory_refused_in_multithreaded(
+    const WorkerFactory& constFactory, uint32_t configService) {
+  auto& factory = constFactory.getImpl();
+  auto service = factory.config.getServices()[configService];
+  if (!service.isWorker()) return {};
+  capnp::MallocMessageBuilder arena;
+  // The compiler reports any unrelated flag errors when it builds the Worker.
+  ErrorReporter errorReporter;
+  auto flags = compileFlags(*factory.options, service.getWorker(), arena, errorReporter);
+  KJ_IF_SOME(refused, refusedInMultithreaded(flags)) {
+    return ::rust::String(refused.cStr());
+  }
+  return {};
+}
+
 WorkerInfo worker_info(const CompiledWorker& worker) {
   return worker.getImpl().info;
 }
 
-void worker_set_ctx_exports(const CompiledWorker& worker, ::rust::Slice<const uint64_t> globals) {
-  auto& impl = worker.getImpl();
+static void setCtxExports(WorkerProgram& impl, kj::ArrayPtr<const uint64_t> globals) {
   impl.getWorker().runInLockScope(
       Worker::Lock::TakeSynchronously(kj::none), [&](Worker::Lock& lock) {
+    // Always drop the handle under the isolate lock, even if compiling globals throws.
+    KJ_DEFER(impl.ctxExportsHandle = kj::none);
     KJ_IF_SOME(handle, impl.ctxExportsHandle) {
       JSG_WITHIN_CONTEXT_SCOPE(lock, lock.getContext(), [&](jsg::Lock& js) {
-        compileGlobals(
-            lock, impl.getWorker().getIsolate().getApi(), globals.as<Kj>(), handle.getHandle(js));
+        compileGlobals(lock, impl.getWorker().getIsolate().getApi(), globals, handle.getHandle(js));
       });
     }
-    // The handle is dropped now, under the lock.
-    impl.ctxExportsHandle = kj::none;
   });
+}
+
+bool worker_is_condemned(const CompiledWorker& worker) {
+  return worker.getImpl()
+      .getWorker()
+      .getIsolate()
+      .getLimitEnforcer()
+      .hasExcessivelyExceededHeapLimit();
+}
+
+bool worker_is_idle(const CompiledWorker& worker) {
+  auto& impl = worker.getImpl();
+  if (impl.isShared() || !impl.waitUntilTasks.isEmpty()) {
+    return false;
+  }
+  KJ_IF_SOME(w, impl.worker) {
+    if (w->isShared() || w->getScript().isShared() || w->getIsolate().isShared()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void worker_watch_termination(const CompiledWorker& worker, ::rust::Box<WorkerHandle> handle) {
+  auto& impl = worker.getImpl();
+  KJ_IF_SOME(promise, impl.termination) {
+    impl.terminationWatcher =
+        promise->addBranch().then([handle = kj::mv(handle)]() {
+      handle->condemn_isolate();
+    }).eagerlyEvaluate([](kj::Exception&& e) { KJ_LOG(ERROR, e); });
+  }
+}
+
+void worker_set_ctx_exports(const CompiledWorker& worker, ::rust::Slice<const uint64_t> globals) {
+  setCtxExports(worker.getImpl(), globals.as<Kj>());
+}
+
+kj::Own<WorkerProgram> compileLazyProgram(const WorkerFactory& constFactory,
+    const WorkerSpec& spec,
+    uint32_t configService,
+    kj::ArrayPtr<const uint64_t> ctxExports,
+    kj::Arc<StartupGuard> guard,
+    kj::Own<kj::CrossThreadPromiseFulfiller<void>> terminationFulfiller) {
+  auto& factory = constFactory.getImpl();
+  auto prepared = prepareConfigWorker(factory, spec, configService, CompileMode::LAZY);
+  KJ_REQUIRE(prepared.lazyEligible);
+  auto program = compileWorkerSync(factory, spec, kj::mv(prepared), kj::none,
+      LazyCompileInput{
+        .guard = guard.addRef(), .terminationFulfiller = kj::mv(terminationFulfiller)});
+  if (guard->isStopped() || !program->info.errors.empty()) {
+    if (program->ctxExportsHandle != kj::none) {
+      program->getWorker().runInLockScope(Worker::Lock::TakeSynchronously(kj::none),
+          [&](Worker::Lock&) { program->ctxExportsHandle = kj::none; });
+    }
+    if (guard->isStopped()) kj::throwFatalException(compileStopped());
+    KJ_FAIL_REQUIRE("Worker failed to start", kj::strArray(program->info.errors, "\n"));
+  }
+  setCtxExports(*program, ctxExports);
+  return kj::mv(program);
 }
 
 void worker_unlink(const CompiledWorker& worker) {
   auto& impl = worker.getImpl();
+  impl.terminationWatcher = kj::none;
   impl.waitUntilTasks.clear();
   KJ_IF_SOME(dynamic, impl.dynamicSource) {
     dynamic.tails = nullptr;

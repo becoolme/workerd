@@ -364,6 +364,13 @@ struct SerTestContext: public ContextGlobalObject {
         isolate->ThrowException(exception);
       }
     }
+    bool HasCustomHostObject(v8::Isolate*) override {
+      // A wrapper has no internal fields, which is what V8 takes for a host object by default.
+      return true;
+    }
+    v8::Maybe<bool> IsHostObject(v8::Isolate* isolate, v8::Local<v8::Object> object) override {
+      return v8::Just(jsg::Wrappable::tryGetWrapperTag(isolate, object) != kj::none);
+    }
     v8::Maybe<bool> WriteHostObject(v8::Isolate* isolate, v8::Local<v8::Object> object) override {
       return writeApiObject(isolate, ser, object, EnhancedErrorSerialization::NO);
     }
@@ -958,14 +965,15 @@ KJ_TEST("serialization of classes implemented in JavaScript") {
              "`${Object.getPrototypeOf(r) === Point.prototype} ${r.x} ${log}`",
       "string", "true 2 clone 1,deserialize 1");
 
-  // An instance whose mark is not a descriptor is not serializable.
+  // An instance whose mark is neither a descriptor nor a string is not serializable.
   expectEval("try { roundTrip(new Opaque()); } catch (e) { `${e.name}: ${e.message}` }", "string",
       "DataCloneError: Could not serialize object of type \"Opaque\". This type does not support "
       "serialization.");
+  // A string mark is the message.
   expectEval("const p = new Point(1);\n"
              "p[kMode] = 'yes';\n"
-             "try { roundTrip(p); } catch (e) { e.name }",
-      "string", "DataCloneError");
+             "try { roundTrip(p); } catch (e) { `${e.name}: ${e.message}` }",
+      "string", "DataCloneError: yes");
   // Nor is one whose descriptor lacks a clone function or a deserializeInfo string, or isn't
   // frozen, so that the serializer reads each descriptor once.
   // Nor is a descriptor that is a workerd API object, whose interceptors could run code.

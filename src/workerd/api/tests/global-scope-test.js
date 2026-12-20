@@ -27,12 +27,18 @@ export const cacheWithoutEmbedder = {
 
 export const timeoutClamping = {
   async test() {
-    // p2 should resolve, p1 should never resolve.
+    // Under enable_nodejs_global_timers, delays above 2 ** 31 - 1 overflow to
+    // 1 ms (matching Node.js), so 2 ** 31 - 1 is the largest delay that stays
+    // long. Without that flag, workerd clamps delays to 3153600000000 ms.
+    const nodeTimers =
+      Cloudflare.compatibilityFlags['enable_nodejs_global_timers'];
+    const longDelay = nodeTimers ? 2 ** 31 - 1 : 9223372036854775808;
 
+    // p2 should resolve, p1 should never resolve.
     const p1 = new Promise((resolve) => {
       setTimeout(() => {
         resolve('b');
-      }, 9223372036854775808); // Will be clamped to a max of 3153600000000
+      }, longDelay);
     });
 
     const p2 = new Promise((resolve) => {
@@ -97,6 +103,27 @@ export const intervalVarargs = {
 
     const results = await promise;
     deepStrictEqual(results, [1, 2, 3]);
+  },
+};
+
+// The per-isolate bootstrap installs these as lazy data properties of the
+// global, which reading the descriptor instantiates.
+export const globalInstanceDescriptors = {
+  test() {
+    for (const name of ['crypto', 'caches', 'scheduler', 'performance']) {
+      const { value, ...attributes } = Object.getOwnPropertyDescriptor(
+        globalThis,
+        name
+      );
+      strictEqual(typeof value, 'object', name);
+      deepStrictEqual(
+        attributes,
+        { writable: true, enumerable: true, configurable: true },
+        name
+      );
+    }
+    ok(caches instanceof CacheStorage);
+    ok(crypto instanceof Crypto);
   },
 };
 

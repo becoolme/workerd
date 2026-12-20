@@ -14,6 +14,7 @@
 
 #include <workerd/io/features.h>
 #include <workerd/io/io-context.h>
+#include <workerd/io/span-url-tags.h>
 #include <workerd/io/stored-value.h>
 #include <workerd/jsg/exception.h>
 #include <workerd/jsg/ser.h>
@@ -146,14 +147,6 @@ Body::ExtractedBody Body::extractBody(jsg::Lock& js, Initializer init) {
       auto contentType = MimeType::formDataWithBoundary(boundary);
       return ExtractedBody(
           js, JsReadableStream(js, formData->serialize(js, boundary)), kj::mv(contentType));
-    }
-    KJ_CASE_ONEOF(searchParams, jsg::Ref<URLSearchParams>) {
-      return ExtractedBody(js, JsReadableStream(js, kj::mv(searchParams)),
-          MimeType::formUrlEncodedWithCharset("UTF-8"_kj));
-    }
-    KJ_CASE_ONEOF(searchParams, jsg::Ref<url::URLSearchParams>) {
-      return ExtractedBody(js, JsReadableStream(js, kj::mv(searchParams)),
-          MimeType::formUrlEncodedWithCharset("UTF-8"_kj));
     }
     KJ_CASE_ONEOF(searchParams, JsUrlSearchParams) {
       return ExtractedBody(js, JsReadableStream(js, searchParams.serialize(js)),
@@ -1016,11 +1009,12 @@ void validateStatusText(jsg::Lock& js, kj::StringPtr statusText) {
   }
 
   // Disallow control characters (especially \r and \n) in statusText since it could allow
-  // header injection.
+  // header injection. A tab can't end the status line, and the reason-phrase production allows
+  // it, so it's accepted.
   //
   // TODO(cleanup): Once this is deployed, update open-source KJ HTTP to do this automatically.
   for (char c: statusText) {
-    if (static_cast<byte>(c) < 0x20u) {
+    if (static_cast<byte>(c) < 0x20u && c != '\t') {
       JSG_FAIL_REQUIRE(TypeError, "Invalid statusText");
     }
   }
@@ -1657,7 +1651,7 @@ PreparedFetchRequest prepareFetchRequest(Request& request,
     if (urlList.size() == 1) {
       // case: No redirect
       // The original URL also preserves legacy relative Durable Object requests.
-      ctx.setTag("url.full"_kjc, request.getUrl());
+      setUrlTags(ctx, request.getUrl());
     } else {
       // Use the dispatch URL so redirect userinfo is not added to telemetry. Fragments are
       // retained for tracing even though they are not transmitted.
@@ -1665,7 +1659,7 @@ PreparedFetchRequest prepareFetchRequest(Request& request,
       KJ_IF_SOME(fragment, urlList.back().fragment) {
         spanUrl = kj::str(spanUrl, '#', uriEncodeControlChars(fragment.asBytes()));
       }
-      ctx.setTag("url.full"_kjc, kj::mv(spanUrl));
+      setUrlTags(ctx, spanUrl);
     }
 
     KJ_IF_SOME(userAgent, headers.get(headerIds.userAgent)) {
@@ -2601,9 +2595,7 @@ kj::Maybe<jsg::Ref<JsRpcProperty>> Fetcher::getRpcMethodInternal(jsg::Lock& js, 
 
 jsg::Ref<JsRpcPromise> Fetcher::callRpcMethodInternal(
     jsg::Lock& js, kj::ArrayPtr<const char> name, kj::ArrayPtr<v8::Local<v8::Value>> args) {
-  auto method = JSG_REQUIRE_NONNULL(
-      getRpcMethodInternal(js, kj::str(name)), Error, "missing ", name, " method");
-  return method->callInternal(js, args);
+  return ServiceStub(JSG_THIS).callRpcMethodInternal(js, name, args);
 }
 
 void Fetcher::serialize(jsg::Lock& js, jsg::Serializer& serializer) {

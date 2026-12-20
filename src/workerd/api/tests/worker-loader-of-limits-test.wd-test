@@ -16,10 +16,6 @@ const unitTests :Workerd.Config = (
         ],
         durableObjectStorage = (inMemory = void),
         globalOutbound = (name = "worker-loader-of-limits-test", entrypoint = "echoOutbound"),
-        # The loading Worker's limits are the ceiling for every Worker it loads: a dynamic
-        # Worker's `code.limits` may tighten them but never exceed them. memoryMb is the
-        # ceiling dimension the JS-facing `ResourceLimits` cannot even express.
-        limits = (memoryMb = 96),
       )
     ),
   ],

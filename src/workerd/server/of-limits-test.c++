@@ -20,9 +20,7 @@ KJ_TEST("of limits: zero means unlimited") {
   KJ_EXPECT(OfWorkerLimits{.cpuMs = 5}.hasInvocationLimits());
   KJ_EXPECT(OfWorkerLimits{.subRequests = 5}.hasInvocationLimits());
   KJ_EXPECT(OfWorkerLimits{.outboundConnections = 5}.hasInvocationLimits());
-  KJ_EXPECT(OfWorkerLimits{.memoryMb = 5}.any());
   KJ_EXPECT(OfWorkerLimits{.outboundConnections = 5}.any());
-  KJ_EXPECT(!(OfWorkerLimits{.memoryMb = 5}.hasInvocationLimits()));
 }
 
 KJ_TEST("of limits: nested limits take the lower of the two") {
@@ -34,36 +32,6 @@ KJ_TEST("of limits: nested limits take the lower of the two") {
                 .outboundConnections == 4);
   KJ_EXPECT(ofLowerOf(OfWorkerLimits{.outboundConnections = 4}, withConnections)
                 .outboundConnections == 4);
-}
-
-KJ_TEST("of limits: memory budget bytes") {
-  KJ_EXPECT(ofMemoryLimitBytes(0) == 0);
-  KJ_EXPECT(ofMemoryLimitBytes(1) == 1024 * 1024);
-  KJ_EXPECT(ofMemoryLimitBytes(128) == 128ull * 1024 * 1024);
-  // The largest accepted config value (64 GiB) must not overflow.
-  KJ_EXPECT(ofMemoryLimitBytes(65'536) == 65'536ull * 1024 * 1024);
-}
-
-KJ_TEST("of limits: memory budget counts external memory") {
-  const uint64_t budget = ofMemoryLimitBytes(100);
-
-  // 0 is unlimited, whatever the isolate is holding.
-  KJ_EXPECT(!ofMemoryBudgetExceeded(0, budget * 10, budget * 10));
-
-  // The JavaScript heap alone can exceed the budget.
-  KJ_EXPECT(!ofMemoryBudgetExceeded(100, budget - 1024, 0));
-  KJ_EXPECT(ofMemoryBudgetExceeded(100, budget + 1, 0));
-
-  // So can V8's external memory (ArrayBuffer backing stores) with a small heap.
-  KJ_EXPECT(!ofMemoryBudgetExceeded(100, budget / 4, budget / 4));
-  KJ_EXPECT(ofMemoryBudgetExceeded(100, budget / 4, budget));
-
-  // The two are accounted together.
-  KJ_EXPECT(!ofMemoryBudgetExceeded(100, budget / 2, budget / 2));
-  KJ_EXPECT(ofMemoryBudgetExceeded(100, budget / 2, budget / 2 + 1));
-
-  // Extreme sizes must not overflow into a false negative.
-  KJ_EXPECT(ofMemoryBudgetExceeded(1, kj::maxValue, kj::maxValue));
 }
 
 KJ_TEST("of limits: subrequest budget") {
@@ -106,27 +74,6 @@ KJ_TEST("of limits: cpu violation maps to EXCEEDED_CPU") {
   KJ_IF_SOME(e, invocation->getException()) {
     KJ_EXPECT(e.getDescription().contains("Worker exceeded CPU time limit"));
     KJ_EXPECT(e.getDetail(CPU_LIMIT_DETAIL_ID) != kj::none);
-  } else {
-    KJ_FAIL_EXPECT("expected a limit exception");
-  }
-}
-
-KJ_TEST("of limits: memory violation maps to EXCEEDED_MEMORY") {
-  auto isolateState = kj::atomicRefcounted<OfIsolateLimitState>();
-  auto invocation = kj::atomicRefcounted<OfInvocationLimitState>(kj::atomicAddRef(*isolateState));
-
-  invocation->markMemoryExceeded(false);
-  KJ_EXPECT(isolateState->hasExcessivelyExceededHeapLimit() == false);
-
-  KJ_IF_SOME(outcome, invocation->getLimitsExceeded()) {
-    KJ_EXPECT(outcome == EventOutcome::EXCEEDED_MEMORY);
-  } else {
-    KJ_FAIL_EXPECT("expected an exceeded limit");
-  }
-
-  KJ_IF_SOME(e, invocation->getException()) {
-    KJ_EXPECT(e.getDescription().contains("Worker has exceeded memory limit"));
-    KJ_EXPECT(e.getDetail(MEMORY_LIMIT_DETAIL_ID) != kj::none);
   } else {
     KJ_FAIL_EXPECT("expected a limit exception");
   }

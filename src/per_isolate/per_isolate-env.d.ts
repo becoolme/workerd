@@ -165,7 +165,6 @@ interface NativeOpsByName {
     // lone surrogate counts the 3 bytes of U+FFFD), without encoding it.
     // Throws a TypeError for a non-string.
     utf8Length(str: string): number;
-    encodeUtf8(str: string): Uint8Array;
     // The global atob() (`decode` true) or btoa() (`decode` false) for an
     // argument already converted to a string: the result, or undefined where
     // the global throws an InvalidCharacterError. Throws a TypeError for a
@@ -192,18 +191,19 @@ interface NativeOpsByName {
     // The Rust TextEncoderUtil (src/rust/encoding/text_encoder.rs), whose
     // static methods are TextEncoder's encode() and encodeInto() without the
     // argument conversions. encodeInto() writes the code units read and bytes
-    // written to `counts`. Undefined unless the TS_TEXT_ENCODER autogate is
-    // on.
-    TextEncoderUtil:
-      | {
-          encode(input: string): Uint8Array;
-          encodeInto(
-            input: string,
-            dest: Uint8Array,
-            counts: Uint32Array
-          ): void;
-        }
-      | undefined;
+    // written to `counts`.
+    TextEncoderUtil: {
+      encode(input: string): Uint8Array<ArrayBuffer>;
+      encodeInto(input: string, dest: Uint8Array, counts: Uint32Array): void;
+    };
+  };
+
+  // entrypoints-bootstrap.h: the checks entrypoints.ts makes of a `ctx`.
+  entrypoints: {
+    // Whether `value` is a DurableObjectState.
+    isDurableObjectState(value: unknown): boolean;
+    // Whether `value` is an ExecutionContext, the C++ one or the Rust one.
+    isExecutionContext(value: unknown): boolean;
   };
 
   // The EventTarget seam (event-target-bootstrap.h). Bootstrap code reaches
@@ -287,6 +287,15 @@ interface NativeOpsByName {
     getPerformancePrototype(): object;
   };
 
+  // scheduler-bootstrap.h.
+  scheduler: {
+    // scheduler.wait() once its arguments are converted: the promise the C++
+    // Scheduler::wait() returns for `milliseconds` and `signal`. Throws a
+    // TypeError if `signal` is neither undefined nor an AbortSignal, and
+    // outside of a request. Consumed by scheduler.
+    wait(milliseconds: number, signal: unknown): Promise<void>;
+  };
+
   // Structured cloning (jsg/ser.h).
   serialization: {
     // Structured-clones a MessagePort message (CloneMessageData in
@@ -333,9 +342,9 @@ interface NativeOpsByName {
       callback: (...args: unknown[]) => unknown,
       args: unknown[]
     ): NativeImmediate;
-    // clearImmediate() of anything but null or undefined: false if `value` is
-    // not an Immediate.
-    clearImmediate(value: unknown): boolean;
+    // clearImmediate() of anything but null or undefined: ignores `value` if
+    // it is not an Immediate.
+    clearImmediate(value: unknown): void;
     queueMicrotask(callback: (...args: unknown[]) => unknown): void;
   };
 
@@ -419,6 +428,10 @@ interface NativeOpsByName {
     // Promise::Then(), so scheduling runs no user code (no species lookup). A
     // throw rejects the reaction's promise, reported as unhandled.
     queueReaction(fn: () => void): void;
+    // ServiceWorkerGlobalScope::reportError(): dispatches an ErrorEvent for
+    // `error` at the global, and logs `error` unless a listener cancels the
+    // event. A missing argument is undefined; the bootstrap rejects one first.
+    reportError(error: unknown): void;
   };
 
   // Warnings about the Worker's code.
@@ -427,6 +440,21 @@ interface NativeOpsByName {
     // request it logs nothing, as the C++ streams implementation's warnings
     // do. Throws a TypeError for a non-string.
     logWarningOnce(message: string): void;
+  };
+
+  globals: {
+    getCrypto(): object;
+    getCaches(): object;
+    getScheduler(): object;
+    getPerformance(): object;
+    getCloudflare(): object;
+    getNavigator(): object;
+    // The values of the `Buffer` and `process` globals under
+    // nodejs_compat_v2 (node-globals.ts): node:buffer's Buffer and the process
+    // object, or undefined without a module registry. Each call resolves the
+    // module.
+    getBuffer(): unknown;
+    getProcess(): unknown;
   };
 }
 

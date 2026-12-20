@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import http from 'node:http';
+import net from 'node:net';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +21,7 @@ assert.ok(env.WORKERD_BINARY, 'WORKERD_BINARY must be set');
 
 const WORKER_JS = `
 import { DurableObject } from "cloudflare:workers";
+import unsafe from "workerd:unsafe";
 
 let isolateId = null;
 function getIsolateId() {
@@ -27,6 +29,36 @@ function getIsolateId() {
     isolateId = crypto.randomUUID();
   }
   return isolateId;
+}
+
+// Each object holds its peer's stub and has active subrequests when the server shuts down.
+class ProtectedCounter extends DurableObject {
+  count = 0;
+  timer = setInterval(() => {}, 60000);
+  background = false;
+
+  fetch(request) {
+    if (new URL(request.url).pathname === "/hold") {
+      return new Promise(() => {});
+    }
+    if (!this.background) {
+      this.background = true;
+      this.ctx.waitUntil(this.peer.fetch("http://do/hold").catch(() => {}));
+      if (this.self) {
+        this.ctx.waitUntil(this.self.fetch("http://do/hold").catch(() => {}));
+      }
+    }
+    return Response.json({ count: ++this.count, isolateId: getIsolateId() });
+  }
+}
+
+export class Resident extends ProtectedCounter {
+  peer = this.env.LOCAL.get("local");
+  self = this.env.RESIDENT.get(this.ctx.id);
+}
+
+export class Local extends ProtectedCounter {
+  peer = this.env.RESIDENT.getByName("resident");
 }
 
 export class Counter extends DurableObject {
@@ -135,6 +167,38 @@ export default {
         await res.text();
       }
       return Response.json({ isolateId: getIsolateId() });
+    }
+
+    if (url.pathname === "/resident") {
+      const stub = url.searchParams.has("local")
+        ? env.LOCAL.get("local")
+        : env.RESIDENT.getByName("resident");
+      const barrier = url.searchParams.get("barrier");
+      if (barrier) await (await fetch(barrier)).text();
+      const state = await (await stub.fetch("http://do/")).json();
+      try {
+        await unsafe.evict(stub);
+      } catch (err) {
+        return Response.json({ ...state, caller: getIsolateId(), error: err.message });
+      }
+      throw new Error("evicted a protected namespace");
+    }
+
+    if (url.pathname === "/dynamic") {
+      const python = url.searchParams.has("python");
+      const worker = env.LOADER.get(python ? "python" : "inspector", () => ({
+        compatibilityDate: "2026-01-01",
+        allowExperimental: true,
+        compatibilityFlags: python ? ["python_workers"] :
+            ["nodejs_compat", "enable_nodejs_inspector_local_dev"],
+        mainModule: python ? "main.py" : "main.js",
+        modules: python ? { "main.py": "pass" } : { "main.js": "export default {}" },
+      }));
+      try {
+        return await worker.getEntrypoint().fetch(request);
+      } catch (err) {
+        return Response.json({ error: err.message });
+      }
     }
 
     if (url.pathname === "/do/inc") {
@@ -252,11 +316,17 @@ const config :Workerd.Config = (
           ( name = "worker.js", esModule = embed "worker.js" ),
         ],
         compatibilityDate = "2026-01-01",
+        compatibilityFlags = ["experimental", "unsafe_module"],
         durableObjectNamespaces = [
+          ( className = "Resident", uniqueKey = "resident", preventEviction = true ),
+          ( className = "Local", ephemeralLocal = void, preventEviction = true ),
           ( className = "Counter", uniqueKey = "counter-ns", enableSql = true ),
         ],
         durableObjectStorage = ( localDisk = "storage" ),
         bindings = [
+          ( name = "RESIDENT", durableObjectNamespace = "Resident" ),
+          ( name = "LOCAL", durableObjectNamespace = "Local" ),
+          ( name = "LOADER", workerLoader = () ),
           ( name = "COUNTER", durableObjectNamespace = "Counter" ),
           ( name = "CACHE", memoryCache = (
               id = "shared-cache",
@@ -279,8 +349,8 @@ const config :Workerd.Config = (
 `;
 }
 
-// A tiny HTTP server with a 2-party barrier (/barrier) and an alarm callback catcher (/alarm-cb).
-async function startHelperServer() {
+// A tiny HTTP server with an N-party barrier (/barrier) and an alarm callback catcher (/alarm-cb).
+async function startHelperServer(barrierSize = 2) {
   let barrierWaiters = [];
   let alarmResolve;
   const alarmFired = new Promise((resolve) => {
@@ -290,7 +360,7 @@ async function startHelperServer() {
   const server = http.createServer((req, res) => {
     if (req.url === '/barrier') {
       barrierWaiters.push(res);
-      if (barrierWaiters.length === 2) {
+      if (barrierWaiters.length === barrierSize) {
         const toRelease = barrierWaiters;
         barrierWaiters = [];
         for (const r of toRelease) {
@@ -327,7 +397,7 @@ async function startHelperServer() {
 
 // Performs an HTTP GET over a fresh TCP connection (Connection: close) so concurrent calls are
 // guaranteed to use distinct connections and exercise multiple stateless worker threads.
-function freshGetJson(port, path) {
+function freshGetJson(port, path, timeoutMs = 15_000) {
   return new Promise((resolve, reject) => {
     const req = http.get(
       {
@@ -356,7 +426,233 @@ function freshGetJson(port, path) {
         });
       }
     );
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error(`HTTP GET ${path} timed out after ${timeoutMs}ms`));
+    });
     req.on('error', reject);
+  });
+}
+
+// Decodes a complete HTTP/1.1 chunked body from `buf`, returning `null` if more data is needed.
+function tryDecodeChunkedBody(buf) {
+  const parts = [];
+  let offset = 0;
+  while (offset < buf.length) {
+    const lineEnd = buf.indexOf('\r\n', offset);
+    if (lineEnd === -1) return null;
+    const sizeText = buf
+      .subarray(offset, lineEnd)
+      .toString('ascii')
+      .split(';', 1)[0]
+      .trim();
+    if (!/^[0-9a-fA-F]+$/.test(sizeText)) {
+      return buf.toString('utf8');
+    }
+    const size = Number.parseInt(sizeText, 16);
+    offset = lineEnd + 2;
+    if (size === 0) {
+      if (buf.subarray(offset, offset + 2).toString('ascii') === '\r\n') {
+        return Buffer.concat(parts).toString('utf8');
+      }
+      const trailerEnd = buf.indexOf('\r\n\r\n', offset);
+      if (trailerEnd === -1) return null;
+      return Buffer.concat(parts).toString('utf8');
+    }
+    if (buf.length < offset + size + 2) return null;
+    parts.push(buf.subarray(offset, offset + size));
+    offset += size + 2;
+  }
+  return null;
+}
+
+// Sends one HTTP/1.1 keep-alive GET over an existing TCP socket and waits for a complete
+// 200 JSON response without `Connection: close`, bounded by `timeoutMs`.
+function sendKeepAliveGet(socket, port, path = '/isolate', timeoutMs = 15_000) {
+  return new Promise((resolve, reject) => {
+    if (socket.destroyed || socket.readableEnded || socket.writableEnded) {
+      const err = new Error(
+        `keep-alive socket already closed before GET ${path} ` +
+          `(destroyed=${socket.destroyed}, ` +
+          `readableEnded=${socket.readableEnded}, ` +
+          `writableEnded=${socket.writableEnded})`
+      );
+      socket.destroy();
+      reject(err);
+      return;
+    }
+
+    let buf = Buffer.alloc(0);
+    let settled = false;
+    let non200Head = null;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      socket.off('data', onData);
+      socket.off('error', fail);
+      socket.off('close', onClose);
+      socket.off('end', onEnd);
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      socket.destroy();
+      reject(err);
+    };
+
+    const failNon200 = (head, body) => {
+      const suffix = body ? `\n${body}` : '';
+      fail(
+        new Error(`unexpected keep-alive status for ${path}: ${head}${suffix}`)
+      );
+    };
+
+    const bufferedBody = () => {
+      const headerEnd = buf.indexOf('\r\n\r\n');
+      return headerEnd === -1
+        ? ''
+        : buf.subarray(headerEnd + 4).toString('utf8');
+    };
+
+    const timer = setTimeout(() => {
+      if (non200Head !== null) {
+        failNon200(non200Head, bufferedBody());
+        return;
+      }
+      fail(new Error(`keep-alive request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    const onClose = () => {
+      if (non200Head !== null) {
+        failNon200(non200Head, bufferedBody());
+        return;
+      }
+      fail(new Error('keep-alive socket closed before response completed'));
+    };
+
+    const onEnd = () => {
+      if (non200Head !== null) {
+        failNon200(non200Head, bufferedBody());
+        return;
+      }
+      fail(new Error('keep-alive socket ended before response completed'));
+    };
+
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const headerEnd = buf.indexOf('\r\n\r\n');
+      if (headerEnd === -1) return;
+      const head = buf.subarray(0, headerEnd).toString('utf8');
+      const statusMatch = head.match(/^HTTP\/1\.1 (\d+)/);
+      const lenMatch = head.match(/^content-length:\s*(\d+)/im);
+      if (!statusMatch || Number(statusMatch[1]) !== 200) {
+        non200Head = head;
+        const rawBody = buf.subarray(headerEnd + 4);
+        if (lenMatch) {
+          const expectedBodyLen = Number(lenMatch[1]);
+          if (rawBody.length < expectedBodyLen) return;
+          failNon200(
+            head,
+            rawBody.subarray(0, expectedBodyLen).toString('utf8')
+          );
+          return;
+        }
+        if (/^transfer-encoding:.*\bchunked\b/im.test(head)) {
+          const decoded = tryDecodeChunkedBody(rawBody);
+          if (decoded === null) return;
+          failNon200(head, decoded);
+          return;
+        }
+        if (/^connection:\s*close\b/im.test(head)) {
+          return;
+        }
+        failNon200(head, rawBody.toString('utf8'));
+        return;
+      }
+      if (/^connection:\s*close\b/im.test(head)) {
+        fail(new Error(`server closed keep-alive connection: ${head}`));
+        return;
+      }
+      if (!lenMatch) {
+        fail(new Error(`missing Content-Length header: ${head}`));
+        return;
+      }
+      const expectedTotal = headerEnd + 4 + Number(lenMatch[1]);
+      if (buf.length < expectedTotal) return;
+      const body = buf.subarray(headerEnd + 4, expectedTotal).toString('utf8');
+      let parsed;
+      try {
+        parsed = JSON.parse(body);
+      } catch (err) {
+        fail(err);
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve(parsed);
+    };
+
+    socket.on('error', fail);
+    socket.on('close', onClose);
+    socket.on('end', onEnd);
+    socket.on('data', onData);
+    socket.write(
+      `GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n`,
+      (err) => {
+        if (err) fail(err);
+      }
+    );
+  });
+}
+
+// Opens a raw HTTP/1.1 keep-alive TCP socket, completes one GET /isolate request so the server
+// has accepted and routed the connection onto a worker thread, and returns the live idle socket.
+function openIdleKeepAlive(
+  port,
+  { path = '/isolate', timeoutMs = 15_000, track = null } = {}
+) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port });
+    if (track) track.push(socket);
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      reject(err);
+    };
+
+    const timer = setTimeout(() => {
+      fail(new Error(`keep-alive connect timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    const onClose = () => {
+      fail(new Error('keep-alive socket closed before connecting'));
+    };
+
+    socket.once('error', fail);
+    socket.once('close', onClose);
+
+    socket.once('connect', () => {
+      clearTimeout(timer);
+      socket.off('error', fail);
+      socket.off('close', onClose);
+      sendKeepAliveGet(socket, port, path, timeoutMs).then(
+        (body) => {
+          settled = true;
+          // Ignore late errors after test cleanup destroys the socket.
+          socket.on('error', () => {});
+          resolve({ socket, body, lastActiveAt: Date.now() });
+        },
+        (err) => {
+          settled = true;
+          reject(err);
+        }
+      );
+    });
   });
 }
 
@@ -369,15 +665,22 @@ test('workerd serve --multithreaded replicates Workers and shards DOs across bou
   await writeFile(configPath, makeConfig(storageDir));
 
   const helper = await startHelperServer();
+  const minLoops = Math.min(64, Math.max(2, availableParallelism()));
   const harness = new WorkerdServerHarness({
     workerdBinary: env.WORKERD_BINARY,
     workerdConfig: configPath,
     listenPortNames: ['http'],
-    extraArgs: ['--multithreaded', '--experimental'],
+    extraArgs: [
+      '--multithreaded',
+      ...(availableParallelism() < 2 ? ['--loops=2'] : []),
+      '--experimental',
+    ],
     inspector: false,
+    captureStderr: true,
   });
 
   let stopped = false;
+  const keepAliveSockets = [];
   try {
     await harness.start();
     const port = await harness.getListenPort('http');
@@ -428,11 +731,8 @@ test('workerd serve --multithreaded replicates Workers and shards DOs across bou
     );
 
     // 3. Durable Objects in a namespace scale across multiple shard isolates while keeping the
-    //    number of isolates per DO namespace bounded to `availableParallelism().clamp(2, 64)`.
-    const maxExpectedIsolates = Math.min(
-      64,
-      Math.max(2, availableParallelism())
-    );
+    //    number of isolates per DO namespace bounded to `minLoops` (at least 2 on 1-CPU runners).
+    const maxExpectedIsolates = minLoops;
     const probeCount = maxExpectedIsolates + 8;
     const probeResults = await Promise.all(
       Array.from({ length: probeCount }, (_, i) =>
@@ -595,8 +895,156 @@ test('workerd serve --multithreaded replicates Workers and shards DOs across bou
       `stateless isolate count (${churnIsolates.size}) outside [1, ${maxExpectedIsolates}]`
     );
 
-    // 10. Clean SIGTERM shutdown (code 0, not SIGKILL). On Windows, Node's child.kill('SIGTERM')
-    //     terminates the process via TerminateProcess so exit code is null.
+    // 10. Hold 300 simultaneous process-wide idle keep-alive connections and verify new HTTP
+    //     requests continue to be accepted and served cleanly while all 300 remain live. Open in
+    //     bounded batches of 32 so macOS/Windows `SOMAXCONN = 128` listen backlogs do not drop or
+    //     retry SYNs, and refresh any held socket approaching hyper's 15 s `header_timeout` so a
+    //     slow CI runner cannot trip legitimate idle expiry during setup.
+    const IDLE_KEEP_ALIVE_COUNT = 300;
+    const OPEN_BATCH_SIZE = 32;
+    const KEEP_ALIVE_REFRESH_MS = 5_000;
+    const opened = [];
+    let unexpectedKeepAliveClosures = 0;
+    const onUnexpectedClose = () => {
+      unexpectedKeepAliveClosures += 1;
+    };
+    while (opened.length < IDLE_KEEP_ALIVE_COUNT) {
+      const batchSize = Math.min(
+        OPEN_BATCH_SIZE,
+        IDLE_KEEP_ALIVE_COUNT - opened.length
+      );
+      const batch = await Promise.all(
+        Array.from({ length: batchSize }, () =>
+          openIdleKeepAlive(port, { track: keepAliveSockets })
+        )
+      );
+      for (const entry of batch) {
+        const { socket, body } = entry;
+        assert.ok(body.isolateId);
+        assert.equal(socket.destroyed, false);
+        assert.equal(socket.readableEnded, false);
+        assert.equal(socket.writableEnded, false);
+        socket.once('end', onUnexpectedClose);
+        socket.once('close', onUnexpectedClose);
+        opened.push(entry);
+      }
+      const now = Date.now();
+      const stale = opened.filter(
+        (entry) => now - entry.lastActiveAt >= KEEP_ALIVE_REFRESH_MS
+      );
+      if (stale.length > 0) {
+        await Promise.all(
+          stale.map(async (entry) => {
+            const refreshed = await sendKeepAliveGet(entry.socket, port);
+            assert.equal(refreshed.isolateId, entry.body.isolateId);
+            entry.lastActiveAt = Date.now();
+          })
+        );
+      }
+    }
+    assert.equal(keepAliveSockets.length, IDLE_KEEP_ALIVE_COUNT);
+
+    // While all 300 keep-alive connections remain open and idle, issue fresh requests to both
+    // stateless Workers and a Durable Object.
+    const [freshStateless, freshDo] = await Promise.all([
+      freshGetJson(port, '/isolate'),
+      freshGetJson(port, '/do/inc?name=counter-a'),
+    ]);
+    assert.ok(freshStateless.isolateId);
+    assert.equal(freshDo.isolateId, doAIsolate);
+    assert.equal(freshDo.sqlCount, 23);
+
+    // Confirm none of the 300 held sockets were closed by the server and that a held socket can
+    // still serve another request on the same keep-alive connection.
+    assert.equal(
+      unexpectedKeepAliveClosures,
+      0,
+      'held keep-alive sockets must remain open while fresh requests are served'
+    );
+    for (const socket of keepAliveSockets) {
+      assert.equal(socket.destroyed, false);
+      assert.equal(socket.readableEnded, false);
+      assert.equal(socket.writableEnded, false);
+      socket.off('end', onUnexpectedClose);
+      socket.off('close', onUnexpectedClose);
+    }
+    // Pick a second held socket on a distinct worker isolate before refreshing so both sockets
+    // retained for Step 11 start with a fresh idle timer. Step 11 cannot rely on two fresh
+    // connections landing on distinct threads while 300 keep-alive sockets are still closing
+    // asynchronously on worker threads (which can transiently skew Spread's least-loaded pick).
+    const otherCaller = opened.findLast(
+      (entry) => entry.body.isolateId !== opened[0].body.isolateId
+    );
+    assert.ok(
+      otherCaller,
+      'expected held keep-alive sockets to span at least two worker isolates'
+    );
+    const lastEntry = opened[opened.length - 1];
+    if (lastEntry !== otherCaller) {
+      const reusedLast = await sendKeepAliveGet(lastEntry.socket, port);
+      assert.equal(reusedLast.isolateId, lastEntry.body.isolateId);
+    }
+    const [reusedFirst, reusedOther] = await Promise.all([
+      sendKeepAliveGet(opened[0].socket, port),
+      sendKeepAliveGet(otherCaller.socket, port),
+    ]);
+    assert.equal(reusedFirst.isolateId, opened[0].body.isolateId);
+    assert.equal(reusedOther.isolateId, otherCaller.body.isolateId);
+
+    const residentCallers = [opened[0], otherCaller];
+    const kept = new Set(residentCallers.map((entry) => entry.socket));
+    for (const socket of keepAliveSockets.splice(0)) {
+      if (kept.has(socket)) {
+        keepAliveSockets.push(socket);
+      } else {
+        socket.destroy();
+      }
+    }
+
+    // 11. preventEviction DO namespaces (durable and ephemeral) reject unsafe.evict(stub), and
+    //     dynamic workerLoader workers refuse unsupported multithreaded compatibility flags.
+    //     Two callers on distinct threads guarantee at least one routed eviction per namespace.
+    const residentKinds = ['durable', 'local'];
+    for (const kind of residentKinds) {
+      const path = `/resident?${kind}&barrier=${barrierUrl}`;
+      const pair = await Promise.all([
+        sendKeepAliveGet(residentCallers[0].socket, port, path),
+        sendKeepAliveGet(residentCallers[1].socket, port, path),
+      ]);
+      assert.equal(pair[0].caller, residentCallers[0].body.isolateId);
+      assert.equal(pair[1].caller, residentCallers[1].body.isolateId);
+      assert.notEqual(pair[0].caller, pair[1].caller);
+      assert.equal(pair[0].isolateId, pair[1].isolateId);
+      assert.deepEqual(pair.map((r) => r.count).sort(), [1, 2]);
+      for (const result of pair) {
+        assert.match(result.error, /namespace has preventEviction set/);
+      }
+    }
+
+    // Close the retained keep-alive sockets immediately after the barrier pairs, before the
+    // follow-up checks and SIGTERM drain.
+    for (const socket of keepAliveSockets.splice(0)) {
+      socket.destroy();
+    }
+
+    for (const kind of residentKinds) {
+      assert.equal((await freshGetJson(port, `/resident?${kind}`)).count, 3);
+    }
+
+    for (const [kind, reason] of [
+      ['python', /Python Workers are not supported with --multithreaded/],
+      [
+        'inspector',
+        /enable_nodejs_inspector_local_dev is not supported with --multithreaded/,
+      ],
+    ]) {
+      const result = await freshGetJson(port, `/dynamic?${kind}`);
+      assert.match(result.error, reason);
+    }
+
+    // 12. Clean SIGTERM shutdown (code 0, not SIGKILL) with no leaked services. On Windows,
+    //     Node's child.kill('SIGTERM') terminates the process via TerminateProcess so exit code is
+    //     null.
     const [code, signal] = await harness.stop();
     stopped = true;
     if (platform !== 'win32') {
@@ -606,8 +1054,16 @@ test('workerd serve --multithreaded replicates Workers and shards DOs across bou
         'workerd --multithreaded should exit cleanly on SIGTERM'
       );
       assert.equal(signal, null);
+      assert.doesNotMatch(
+        harness.stderr,
+        /a service leaked/,
+        'workerd --multithreaded should break preventEviction stub cycles on shutdown'
+      );
     }
   } finally {
+    for (const socket of keepAliveSockets) {
+      socket.destroy();
+    }
     if (!stopped) {
       await harness.stop();
     }
@@ -629,6 +1085,7 @@ test('workerd serve --multithreaded rejects --inspector-addr', async () => {
       execFileAsync(env.WORKERD_BINARY, [
         'serve',
         '--multithreaded',
+        '--loops=2',
         '--inspector-addr=127.0.0.1:0',
         configPath,
       ]),
@@ -644,9 +1101,101 @@ test('workerd serve --multithreaded rejects --inspector-addr', async () => {
   }
 });
 
-test('workerd serve --multithreaded rejects inMemory Durable Object storage', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'workerd-mt-inmem-'));
-  await writeFile(join(dir, 'worker.js'), WORKER_JS);
+for (const [feature, settings, reason] of [
+  [
+    'inMemory Durable Object storage',
+    'durableObjectStorage = (inMemory = void)',
+    '--multithreaded cannot be used with inMemory Durable Object storage; use localDisk instead.',
+  ],
+  [
+    'Workflows',
+    'workflowsEngine = (workflows = [(className = "Flow", name = "flow")])',
+    'Workflows are not supported with --multithreaded.',
+  ],
+  [
+    'Python Workers',
+    'compatibilityFlags = ["python_workers"]',
+    'Python Workers are not supported with --multithreaded.',
+  ],
+  [
+    'enable_nodejs_inspector_local_dev',
+    'compatibilityFlags = ["nodejs_compat", "enable_nodejs_inspector_local_dev"]',
+    'enable_nodejs_inspector_local_dev is not supported with --multithreaded.',
+  ],
+]) {
+  test(`workerd serve --multithreaded refuses node-owned ${feature} before binding`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'workerd-mt-refused-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const configPath = join(dir, 'config.capnp');
+    // A socket with no address would itself fail if the server tried to bind it.
+    await writeFile(
+      configPath,
+      `using Workerd = import "/workerd/workerd.capnp";
+      const config :Workerd.Config = (
+        services = [(name = "main", worker = (
+          modules = [(name = "main.js", esModule = "throw new Error('top level ran')")],
+          compatibilityDate = "2026-01-01",
+          ${settings},
+        ))],
+        sockets = [(name = "http", http = (), service = "main")],
+      );`
+    );
+    await assert.rejects(
+      execFileAsync(env.WORKERD_BINARY, [
+        'serve',
+        '--experimental',
+        '--multithreaded',
+        '--loops=2',
+        configPath,
+      ]),
+      (err) => {
+        assert.equal(err.code, 1, err.stderr);
+        assert.ok(err.stderr.includes(`service main: ${reason}`), err.stderr);
+        assert.doesNotMatch(err.stderr, /top level ran|socket "http"/i);
+        return true;
+      }
+    );
+  });
+}
+
+test('workerd serve --multithreaded --loops=1 runs single-threaded and skips obstacle checks', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workerd-mt-loops1-'));
+  await writeFile(
+    join(dir, 'worker.js'),
+    `import { DurableObject } from "cloudflare:workers";
+
+let isolateId = null;
+function getIsolateId() {
+  if (isolateId === null) {
+    isolateId = crypto.randomUUID();
+  }
+  return isolateId;
+}
+
+export class Counter extends DurableObject {
+  async increment() {
+    const next = ((await this.ctx.storage.get("n")) ?? 0) + 1;
+    await this.ctx.storage.put("n", next);
+    return { isolateId: getIsolateId(), count: next };
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/isolate") {
+      return Response.json({ isolateId: getIsolateId() });
+    }
+    if (url.pathname === "/do/inc") {
+      const name = url.searchParams.get("name") ?? "default";
+      const stub = env.COUNTER.get(env.COUNTER.idFromName(name));
+      return Response.json(await stub.increment());
+    }
+    return new Response("not found", { status: 404 });
+  },
+};
+`
+  );
   const configPath = join(dir, 'config.capnp');
   await writeFile(
     configPath,
@@ -679,21 +1228,702 @@ const config :Workerd.Config = (
 `
   );
 
+  // Both `--inspector-addr` (enabled by `inspector: true`) and `inMemory` DO storage are
+  // multithreaded obstacles; `--loops=1` runs single-threaded and skips them.
+  const harness = new WorkerdServerHarness({
+    workerdBinary: env.WORKERD_BINARY,
+    workerdConfig: configPath,
+    listenPortNames: ['http'],
+    extraArgs: ['--multithreaded', '--loops=1'],
+    inspector: true,
+  });
+
+  let stopped = false;
   try {
-    await assert.rejects(
-      execFileAsync(env.WORKERD_BINARY, [
-        'serve',
-        '--multithreaded',
-        configPath,
-      ]),
-      (err) => {
-        assert.notEqual(err.code, 0);
-        const output = `${err.stdout ?? ''}\n${err.stderr ?? ''}`;
-        assert.match(output, /--multithreaded.*inMemory/i);
-        return true;
-      }
+    await harness.start();
+    const inspectorPort = await harness.getListenInspectorPort();
+    assert.ok(
+      inspectorPort > 0,
+      `expected --loops=1 to start inspector listener, got port ${inspectorPort}`
     );
+    const port = await harness.getListenPort('http');
+
+    const stateless = await freshGetJson(port, '/isolate');
+    assert.ok(stateless.isolateId);
+    const doResults = await Promise.all(
+      Array.from({ length: 6 }, (_, i) =>
+        freshGetJson(port, `/do/inc?name=single-${i}`)
+      )
+    );
+    const isolates = new Set([
+      stateless.isolateId,
+      ...doResults.map((r) => r.isolateId),
+    ]);
+    assert.equal(
+      isolates.size,
+      1,
+      `--loops=1 must run on a single isolate, saw ${isolates.size}`
+    );
+
+    const [code, signal] = await harness.stop();
+    stopped = true;
+    if (platform !== 'win32') {
+      assert.equal(code, 0);
+      assert.equal(signal, null);
+    }
   } finally {
+    if (!stopped) {
+      await harness.stop();
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('workerd serve --multithreaded --loops overrides default worker thread count', async () => {
+  // Check two distinct explicit counts (2 and 3) so the test proves `--loops` controls the worker
+  // pool size regardless of host CPU count or cgroup CPU quota.
+  for (const explicitLoops of [2, 3]) {
+    const dir = await mkdtemp(
+      join(tmpdir(), `workerd-mt-loops-${explicitLoops}-`)
+    );
+    const storageDir = join(dir, 'storage');
+    await mkdir(storageDir);
+    await writeFile(join(dir, 'worker.js'), WORKER_JS);
+    const configPath = join(dir, 'config.capnp');
+    await writeFile(configPath, makeConfig(storageDir));
+
+    const helper = await startHelperServer(explicitLoops);
+    const harness = new WorkerdServerHarness({
+      workerdBinary: env.WORKERD_BINARY,
+      workerdConfig: configPath,
+      listenPortNames: ['http'],
+      extraArgs: [
+        '--multithreaded',
+        `--loops=${explicitLoops}`,
+        '--experimental',
+      ],
+      inspector: false,
+    });
+
+    let stopped = false;
+    try {
+      await harness.start();
+      const port = await harness.getListenPort('http');
+
+      const barrierUrl = encodeURIComponent(
+        `http://127.0.0.1:${helper.port}/barrier`
+      );
+      const statelessResults = await Promise.all(
+        Array.from({ length: explicitLoops }, () =>
+          freshGetJson(port, `/isolate?barrier=${barrierUrl}`)
+        )
+      );
+      const statelessIsolates = new Set(
+        statelessResults.map((r) => r.isolateId)
+      );
+      assert.equal(
+        statelessIsolates.size,
+        explicitLoops,
+        `--loops=${explicitLoops} must serve ${explicitLoops} concurrent stateless requests on ${explicitLoops} distinct isolates, saw ${statelessIsolates.size}`
+      );
+
+      const probeResults = await Promise.all(
+        Array.from({ length: explicitLoops * 8 }, (_, i) =>
+          freshGetJson(port, `/do/inc?name=counter-loop-${i}`)
+        )
+      );
+      const doIsolates = new Set(probeResults.map((r) => r.isolateId));
+      assert.equal(
+        doIsolates.size,
+        explicitLoops,
+        `--loops=${explicitLoops} must shard DOs across exactly ${explicitLoops} isolates, saw ${doIsolates.size}`
+      );
+      const allIsolates = new Set([...statelessIsolates, ...doIsolates]);
+      assert.equal(
+        allIsolates.size,
+        explicitLoops,
+        `--loops=${explicitLoops} must stay bounded to ${explicitLoops} total worker isolates, saw ${allIsolates.size}`
+      );
+
+      const [code, signal] = await harness.stop();
+      stopped = true;
+      if (platform !== 'win32') {
+        assert.equal(code, 0);
+        assert.equal(signal, null);
+      }
+    } finally {
+      if (!stopped) {
+        await harness.stop();
+      }
+      await helper.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function getJsonWithAgent(port, path, agent) {
+  return new Promise((resolve, reject) => {
+    const req = http.get({ host: '127.0.0.1', port, path, agent }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        body += chunk;
+      });
+      res.on('end', () => {
+        if (res.statusCode !== 200) {
+          reject(new Error(`GET ${path} -> ${res.statusCode}: ${body}`));
+          return;
+        }
+        resolve(JSON.parse(body));
+      });
+    });
+    req.on('error', reject);
+  });
+}
+
+test('bundled queues, ratelimit, cron, and kv share process identity and test clock under --multithreaded', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'workerd-mt-bundled-'));
+  const queueStore = join(dir, 'queue-store');
+  const cronStore = join(dir, 'cron-store');
+  const kvStore = join(dir, 'kv-store');
+  const appStore = join(dir, 'app-store');
+  await mkdir(queueStore);
+  await mkdir(cronStore);
+  await mkdir(kvStore);
+  await mkdir(appStore);
+
+  const BUNDLED_APP_JS = `
+import { DurableObject } from "cloudflare:workers";
+
+let isolateId = null;
+function getIsolateId() {
+  return (isolateId ??= crypto.randomUUID());
+}
+
+export class Recorder extends DurableObject {
+  #queues = [];
+  #crons = [];
+
+  recordQueue(bodies) {
+    this.#queues.push(...bodies);
+  }
+  recordCron(event) {
+    this.#crons.push(event);
+  }
+  snapshot() {
+    return { queues: [...this.#queues], crons: [...this.#crons] };
+  }
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const recorder = env.RECORDER.get(env.RECORDER.idFromName("singleton"));
+    if (url.pathname === "/no-bounce") {
+      const counts = [];
+      for (let i = 0; i < 12; i++) {
+        const q = env["Q" + i];
+        await q.send("m1");
+        await q.send("m2");
+        counts.push((await q.metrics()).backlogCount);
+      }
+      return Response.json({ isolateId: getIsolateId(), counts });
+    }
+    if (url.pathname === "/spread") {
+      const barrier = url.searchParams.get("barrier");
+      if (barrier) {
+        const res = await fetch(barrier);
+        await res.text();
+      }
+      await env.SPREAD0.send("s");
+      const c0 = (await env.SPREAD0.metrics()).backlogCount;
+      await env.SPREAD1.send("s");
+      const c1 = (await env.SPREAD1.metrics()).backlogCount;
+      return Response.json({ isolateId: getIsolateId(), counts: [c0, c1] });
+    }
+    if (url.pathname === "/queue/send-delayed") {
+      const body = url.searchParams.get("body") ?? "d";
+      const delaySeconds = Number(url.searchParams.get("delay") ?? 0);
+      await env.DELAYED.send(body, { contentType: "text", delaySeconds });
+      return Response.json({ isolateId: getIsolateId(), ok: true });
+    }
+    if (url.pathname === "/queues/clock") {
+      const res = await env.QUEUES.fetch(
+        "http://queues/clock" + url.search,
+        { method: "POST" }
+      );
+      return Response.json({ isolateId: getIsolateId(), ...(await res.json()) });
+    }
+    if (url.pathname === "/ratelimit") {
+      const key = url.searchParams.get("key") ?? "k";
+      const { success } = await env.LIMITER.limit({ key });
+      return Response.json({ isolateId: getIsolateId(), success });
+    }
+    if (url.pathname === "/ratelimit/clock") {
+      const res = await env.RATELIMIT.fetch(
+        "http://ratelimit/clock" + url.search,
+        { method: "POST" }
+      );
+      return Response.json({ isolateId: getIsolateId(), ...(await res.json()) });
+    }
+    if (url.pathname === "/cron/clock") {
+      const res = await env.CRON.fetch(
+        "http://cron/clock" + url.search,
+        { method: "POST" }
+      );
+      return Response.json({ isolateId: getIsolateId(), ...(await res.json()) });
+    }
+    if (url.pathname === "/kv/put") {
+      const key = url.searchParams.get("key") ?? "k";
+      const value = url.searchParams.get("value") ?? "v";
+      const expirationTtl = Number(url.searchParams.get("ttl") ?? 60);
+      await env.KV.put(key, value, { expirationTtl });
+      return Response.json({ isolateId: getIsolateId(), ok: true });
+    }
+    if (url.pathname === "/kv/read") {
+      const key = url.searchParams.get("key") ?? "k";
+      const value = await env.KV.get(key);
+      const listed = await env.KV.list();
+      return Response.json({
+        isolateId: getIsolateId(),
+        value,
+        keys: listed.keys.map((k) => k.name),
+      });
+    }
+    if (url.pathname === "/kv/clock") {
+      const res = await env.KV_WORKER.fetch(
+        "http://kv/clock" + url.search,
+        { method: "POST" }
+      );
+      return Response.json({ isolateId: getIsolateId(), status: res.status });
+    }
+    if (url.pathname === "/recorded") {
+      return Response.json(await recorder.snapshot());
+    }
+    return new Response("not found", { status: 404 });
+  },
+  async queue(batch, env) {
+    const recorder = env.RECORDER.get(env.RECORDER.idFromName("singleton"));
+    await recorder.recordQueue(batch.messages.map((m) => m.body));
+  },
+  async scheduled(controller, env) {
+    const recorder = env.RECORDER.get(env.RECORDER.idFromName("singleton"));
+    await recorder.recordCron({
+      cron: controller.cron,
+      scheduledTime: controller.scheduledTime,
+    });
+  },
+};
+`;
+
+  const queueBinding = (binding, name) =>
+    `( name = "${binding}", queue = ( name = "queues", props = ( json = "{\\"queue\\": \\"${name}\\"}" ) ) )`;
+
+  const qBindings = [
+    ...Array.from({ length: 12 }, (_, i) => queueBinding(`Q${i}`, `q${i}`)),
+    queueBinding('SPREAD0', 'spread0'),
+    queueBinding('SPREAD1', 'spread1'),
+    queueBinding('DELAYED', 'delayed'),
+  ].join(',\n          ');
+
+  const configPath = join(dir, 'config.capnp');
+  await writeFile(join(dir, 'app.js'), BUNDLED_APP_JS);
+  await writeFile(
+    configPath,
+    `using Workerd = import "/workerd/workerd.capnp";
+const config :Workerd.Config = (
+  services = [
+    ( name = "internet", network = ( allow = ["public", "private"] ) ),
+    ( name = "queue-store", disk = ( path = ${JSON.stringify(queueStore)}, writable = true ) ),
+    ( name = "cron-store", disk = ( path = ${JSON.stringify(cronStore)}, writable = true ) ),
+    ( name = "kv-store", disk = ( path = ${JSON.stringify(kvStore)}, writable = true ) ),
+    ( name = "app-store", disk = ( path = ${JSON.stringify(appStore)}, writable = true ) ),
+    ( name = "app",
+      worker = (
+        modules = [ ( name = "app.js", esModule = embed "app.js" ) ],
+        compatibilityDate = "2026-01-01",
+        globalOutbound = "internet",
+        bindings = [
+          ${qBindings},
+          ( name = "QUEUES", service = "queues" ),
+          ( name = "RATELIMIT", service = "ratelimit" ),
+          ( name = "CRON", service = "cron" ),
+          ( name = "KV", kvNamespace = ( name = "kv", props = ( json = "{\\"namespace\\": \\"mt\\"}" ) ) ),
+          ( name = "KV_WORKER", service = ( name = "kv", props = ( json = "{\\"namespace\\": \\"mt\\"}" ) ) ),
+          ( name = "LIMITER", service = (
+              name = "ratelimit",
+              entrypoint = "RateLimit",
+              props = ( json = "{\\"namespace\\": \\"mt\\", \\"limit\\": 2, \\"period\\": 60}" ) ) ),
+          ( name = "RECORDER", durableObjectNamespace = "Recorder" ),
+        ],
+        durableObjectNamespaces = [
+          ( className = "Recorder", uniqueKey = "Recorder", enableSql = true ),
+        ],
+        durableObjectStorage = ( localDisk = "app-store" ),
+      )
+    ),
+    ( name = "queues",
+      worker = (
+        modules = [ ( name = "queues.js", bundled = "/workerd/queues.js" ) ],
+        compatibilityDate = "2026-01-01",
+        compatibilityFlags = [ "service_binding_extra_handlers" ],
+        bindings = [
+          ( name = "SHARD", durableObjectNamespace = "QueueShard" ),
+          ( name = "CONSUMERS", json = "{\\"delayed\\": {\\"consumer\\": \\"app\\", \\"maxBatchTimeout\\": 0}}" ),
+          ( name = "app", service = "app" ),
+          ( name = "CLUSTERED", json = "true" ),
+          ( name = "TEST_CLOCK", json = "true" ),
+        ],
+        durableObjectNamespaces = [
+          ( className = "QueueShard", uniqueKey = "QueueShard", enableSql = true ),
+        ],
+        durableObjectStorage = ( localDisk = "queue-store" ),
+      )
+    ),
+    ( name = "ratelimit",
+      worker = (
+        modules = [ ( name = "ratelimit.js", bundled = "/workerd/ratelimit.js" ) ],
+        compatibilityDate = "2026-01-01",
+        bindings = [
+          ( name = "TEST_CLOCK", json = "true" ),
+        ],
+      )
+    ),
+    ( name = "cron",
+      worker = (
+        modules = [ ( name = "cron.js", bundled = "/workerd/cron.js" ) ],
+        compatibilityDate = "2026-01-01",
+        compatibilityFlags = [ "service_binding_extra_handlers" ],
+        bindings = [
+          ( name = "SCHEDULE", durableObjectNamespace = "Schedule" ),
+          ( name = "CRONS", json = "{\\"app\\": [\\"0 * * * *\\"]}" ),
+          ( name = "app", service = "app" ),
+          ( name = "TEST_CLOCK", json = "true" ),
+        ],
+        durableObjectNamespaces = [
+          ( className = "Schedule", uniqueKey = "Schedule", enableSql = true ),
+        ],
+        durableObjectStorage = ( localDisk = "cron-store" ),
+      )
+    ),
+    ( name = "kv",
+      worker = (
+        modules = [ ( name = "kv.js", bundled = "/workerd/kv.js" ) ],
+        compatibilityDate = "2026-01-01",
+        bindings = [
+          ( name = "SHARD", durableObjectNamespace = "KVNamespace" ),
+          ( name = "BLOBS", service = "kv-store" ),
+          ( name = "TEST_CLOCK", json = "true" ),
+        ],
+        durableObjectNamespaces = [
+          ( className = "KVNamespace", uniqueKey = "KVNamespace", enableSql = true ),
+        ],
+        durableObjectStorage = ( localDisk = "kv-store" ),
+      )
+    ),
+  ],
+  sockets = [ ( name = "http", address = "127.0.0.1:0", http = (), service = "app" ) ],
+);
+`
+  );
+
+  const helper = await startHelperServer(3);
+  const harness = new WorkerdServerHarness({
+    workerdBinary: env.WORKERD_BINARY,
+    workerdConfig: configPath,
+    listenPortNames: ['http'],
+    extraArgs: ['--multithreaded', '--loops=3', '--experimental'],
+    inspector: false,
+    captureStderr: true,
+  });
+
+  let stopped = false;
+  const agents = Array.from(
+    { length: 3 },
+    () => new http.Agent({ keepAlive: true, maxSockets: 1 })
+  );
+  try {
+    await harness.start();
+    const port = await harness.getListenPort('http');
+
+    // 1. Distinct per-thread shard seeds + pin one keep-alive agent to each of the 3 loops:
+    //    3 concurrent threads each send 1 message to SPREAD0 and SPREAD1. If all 3 shared a shard
+    //    seed, their 3 serial DO enqueues on each single shard would yield max(count) === 3 for
+    //    both queues; with independent random seeds across 1024 shards, all 3 colliding on both
+    //    queues has p < 1e-12.
+    const barrierUrl = encodeURIComponent(
+      `http://127.0.0.1:${helper.port}/barrier`
+    );
+    const spread = await Promise.all(
+      agents.map((agent) =>
+        getJsonWithAgent(port, `/spread?barrier=${barrierUrl}`, agent)
+      )
+    );
+    assert.equal(
+      new Set(spread.map((r) => r.isolateId)).size,
+      3,
+      'expected 3 distinct worker threads to participate in spread test'
+    );
+    assert.ok(
+      Math.max(...spread.map((r) => r.counts[0])) < 3 ||
+        Math.max(...spread.map((r) => r.counts[1])) < 3,
+      `expected distinct per-thread shard seeds across threads, got ${JSON.stringify(spread)}`
+    );
+    const [pinnedAgent, siblingAgent, thirdAgent] = agents;
+    thirdAgent.destroy();
+    const pinnedIsolateId = spread[0].isolateId;
+    const siblingIsolateId = spread[1].isolateId;
+    assert.notEqual(pinnedIsolateId, siblingIsolateId);
+
+    // Poll `/recorded` alternating across `pinnedAgent` and `siblingAgent` so neither keep-alive
+    // connection sits idle past hyper's 15 s header timeout while waiting.
+    const waitFor = async (pred, timeoutMs = 10_000) => {
+      const deadline = Date.now() + timeoutMs;
+      let pollIdx = 0;
+      while (Date.now() < deadline) {
+        const agent = pollIdx++ % 2 === 0 ? pinnedAgent : siblingAgent;
+        const snap = await getJsonWithAgent(port, '/recorded', agent);
+        if (pred(snap)) return snap;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const last = await getJsonWithAgent(port, '/recorded', pinnedAgent);
+      throw new Error(
+        `timed out waiting for condition; last=${JSON.stringify(last)}`
+      );
+    };
+
+    // 2. Clustered queues.js must not bounce when a shard lives on a sibling thread:
+    //    all 12 queues sent twice from one thread must each hold both messages on their first shard.
+    const noBounce = await getJsonWithAgent(port, '/no-bounce', pinnedAgent);
+    assert.equal(noBounce.isolateId, pinnedIsolateId);
+    assert.deepEqual(
+      noBounce.counts,
+      Array(12).fill(2),
+      `expected every clustered queue shard to stay pinned without bouncing, got ${JSON.stringify(noBounce.counts)}`
+    );
+
+    // 3. Shared TEST_CLOCK for queues.js across threads: both sends stay on pinnedAgent so the
+    //    second send wakes the same shard holding `later`, while the 60 s advance is split across
+    //    two confirmed-distinct threads (30 s each). Regardless of which loop hosts the shard DO,
+    //    at least 30 s of the advance runs on a sibling thread, so `later` cannot become due
+    //    within the 10 s wait unless clockSkew is shared across threads.
+    const send1 = await getJsonWithAgent(
+      port,
+      '/queue/send-delayed?body=later&delay=60',
+      pinnedAgent
+    );
+    assert.equal(send1.isolateId, pinnedIsolateId);
+    const qClock1 = await getJsonWithAgent(
+      port,
+      '/queues/clock?advance=30000',
+      pinnedAgent
+    );
+    assert.equal(qClock1.isolateId, pinnedIsolateId);
+    const qClock2 = await getJsonWithAgent(
+      port,
+      '/queues/clock?advance=30000',
+      siblingAgent
+    );
+    assert.equal(qClock2.isolateId, siblingIsolateId);
+    const send2 = await getJsonWithAgent(
+      port,
+      '/queue/send-delayed?body=now&delay=0',
+      pinnedAgent
+    );
+    assert.equal(send2.isolateId, pinnedIsolateId);
+    const afterQueue = await waitFor((s) => s.queues.length >= 2);
+    assert.deepEqual([...afterQueue.queues].sort(), ['later', 'now']);
+
+    // 4. ratelimit.js enforces per-thread limits and shares TEST_CLOCK across threads.
+    //    Ensure > 29 s remain in the current 60 s window so the first 3 calls cannot naturally
+    //    straddle a boundary and only the cross-thread advance can open the next window.
+    const rlInit = await getJsonWithAgent(
+      port,
+      '/ratelimit/clock?advance=0',
+      pinnedAgent
+    );
+    const remInWindow = 60_000 - (rlInit.now % 60_000);
+    if (remInWindow < 30_000) {
+      await getJsonWithAgent(
+        port,
+        `/ratelimit/clock?advance=${remInWindow + 1000}`,
+        pinnedAgent
+      );
+    }
+    const r1 = await getJsonWithAgent(
+      port,
+      '/ratelimit?key=shared-clk',
+      pinnedAgent
+    );
+    const r2 = await getJsonWithAgent(
+      port,
+      '/ratelimit?key=shared-clk',
+      pinnedAgent
+    );
+    const r3 = await getJsonWithAgent(
+      port,
+      '/ratelimit?key=shared-clk',
+      pinnedAgent
+    );
+    assert.equal(r1.isolateId, pinnedIsolateId);
+    assert.equal(r2.isolateId, pinnedIsolateId);
+    assert.equal(r3.isolateId, pinnedIsolateId);
+    assert.deepEqual([r1.success, r2.success, r3.success], [true, true, false]);
+    const rlClock = await getJsonWithAgent(
+      port,
+      '/ratelimit/clock?advance=60000',
+      siblingAgent
+    );
+    assert.equal(rlClock.isolateId, siblingIsolateId);
+    const r4 = await getJsonWithAgent(
+      port,
+      '/ratelimit?key=shared-clk',
+      pinnedAgent
+    );
+    assert.equal(
+      r4.isolateId,
+      pinnedIsolateId,
+      'keep-alive connection should remain on the same worker thread'
+    );
+    assert.equal(
+      r4.success,
+      true,
+      'clock advance on another thread must open a new rate-limit window on the original thread'
+    );
+
+    // 5. cron.js shares TEST_CLOCK across threads and fires its hourly scheduled handler.
+    //    If we are within 30 s of the top of the hour, let that imminent occurrence fire first so
+    //    the next armed occurrence is a full hour away (jumping past an already-armed alarm would
+    //    be kept by cron.js's `alarm + offset <= p.armAt` guard). Then split the advance across
+    //    pinnedAgent and siblingAgent so at least half (> 14 s) runs on a sibling thread of the
+    //    Schedule DO.
+    let cronState = await getJsonWithAgent(
+      port,
+      '/cron/clock?advance=0',
+      pinnedAgent
+    );
+    assert.equal(cronState.isolateId, pinnedIsolateId);
+    if (cronState.at.app - cronState.now < 30_000) {
+      const imminent = cronState.at.app;
+      const nudge = imminent - 1000 - cronState.now;
+      if (nudge > 0) {
+        await getJsonWithAgent(
+          port,
+          `/cron/clock?advance=${nudge}`,
+          pinnedAgent
+        );
+      }
+      await waitFor(
+        (s) => s.crons.some((c) => c.scheduledTime >= imminent),
+        15_000
+      );
+      cronState = await getJsonWithAgent(
+        port,
+        '/cron/clock?advance=0',
+        pinnedAgent
+      );
+      assert.equal(cronState.isolateId, pinnedIsolateId);
+    }
+    const targetOccurrence = cronState.at.app;
+    const firstHalf = Math.floor((targetOccurrence - 2000 - cronState.now) / 2);
+    assert.ok(
+      firstHalf > 10_000,
+      `expected first half > 10 s, got ${firstHalf}`
+    );
+    const cronClock1 = await getJsonWithAgent(
+      port,
+      `/cron/clock?advance=${firstHalf}`,
+      pinnedAgent
+    );
+    assert.equal(cronClock1.isolateId, pinnedIsolateId);
+    const secondHalf = targetOccurrence - 1500 - cronClock1.now;
+    assert.ok(
+      secondHalf > 10_000,
+      `expected second half > 10 s, got ${secondHalf}`
+    );
+    let cronClock2 = await getJsonWithAgent(
+      port,
+      `/cron/clock?advance=${secondHalf}`,
+      siblingAgent
+    );
+    assert.equal(cronClock2.isolateId, siblingIsolateId);
+    if (cronClock2.now >= targetOccurrence) {
+      // Dispatch took more than 1.5 s and crossed the occurrence before arm() ran; step back just
+      // before targetOccurrence so arm() re-arms it to fire in ~2.5 s.
+      cronClock2 = await getJsonWithAgent(
+        port,
+        `/cron/clock?advance=${targetOccurrence - 2500 - cronClock2.now}`,
+        siblingAgent
+      );
+      assert.equal(cronClock2.isolateId, siblingIsolateId);
+    }
+    const afterCron = await waitFor((s) =>
+      s.crons.some((c) => c.scheduledTime >= targetOccurrence)
+    );
+    assert.ok(afterCron.crons.some((c) => c.cron === '0 * * * *'));
+
+    // 6. kv.js shares TEST_CLOCK across threads: write a key with a 60 s TTL, split a 70 s
+    //    clock advance across pinnedAgent and siblingAgent (35 s each) so at least 35 s always
+    //    runs on a sibling thread of the KVNamespace DO, and verify both get() and list() observe
+    //    expiry from another thread.
+    const kvPut = await getJsonWithAgent(
+      port,
+      '/kv/put?key=ttl-key&value=val&ttl=60',
+      pinnedAgent
+    );
+    assert.equal(kvPut.isolateId, pinnedIsolateId);
+    const kvBefore = await getJsonWithAgent(
+      port,
+      '/kv/read?key=ttl-key',
+      siblingAgent
+    );
+    assert.equal(kvBefore.isolateId, siblingIsolateId);
+    assert.equal(kvBefore.value, 'val');
+    assert.deepEqual(kvBefore.keys, ['ttl-key']);
+    const kvClock1 = await getJsonWithAgent(
+      port,
+      '/kv/clock?advance=35000',
+      pinnedAgent
+    );
+    assert.equal(kvClock1.isolateId, pinnedIsolateId);
+    assert.equal(kvClock1.status, 200);
+    const kvMid = await getJsonWithAgent(
+      port,
+      '/kv/read?key=ttl-key',
+      siblingAgent
+    );
+    assert.equal(kvMid.isolateId, siblingIsolateId);
+    assert.equal(kvMid.value, 'val');
+    assert.deepEqual(kvMid.keys, ['ttl-key']);
+    const kvClock2 = await getJsonWithAgent(
+      port,
+      '/kv/clock?advance=35000',
+      siblingAgent
+    );
+    assert.equal(kvClock2.isolateId, siblingIsolateId);
+    assert.equal(kvClock2.status, 200);
+    const kvAfter = await getJsonWithAgent(
+      port,
+      '/kv/read?key=ttl-key',
+      pinnedAgent
+    );
+    assert.equal(kvAfter.isolateId, pinnedIsolateId);
+    assert.equal(kvAfter.value, null);
+    assert.deepEqual(kvAfter.keys, []);
+
+    for (const agent of agents) agent.destroy();
+    const [code, signal] = await harness.stop();
+    stopped = true;
+    if (platform !== 'win32') {
+      assert.equal(code, 0);
+      assert.equal(signal, null);
+    }
+  } finally {
+    for (const agent of agents) agent.destroy();
+    if (!stopped) {
+      await harness.stop();
+    }
+    await helper.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

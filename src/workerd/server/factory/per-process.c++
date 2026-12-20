@@ -10,6 +10,7 @@
 #include <workerd/io/async-trace.h>
 #include <workerd/io/release-version.embed.h>
 #include <workerd/jsg/setup.h>
+#include <workerd/server/bundled-process.h>
 #include <workerd/server/v8-platform-impl.h>
 #include <workerd/util/autogate.h>
 #include <workerd/util/entropy.h>
@@ -105,7 +106,7 @@ class ProcessState::Impl {
       util::Autogate::initAllAutogates();
     }
 
-    platform = jsg::defaultPlatform(0);
+    platform = jsg::defaultPlatform(options.v8BackgroundThreads);
     v8Platform = kj::heap<WorkerdPlatform>(*platform);
     v8System = kj::heap<jsg::V8System>(
         *v8Platform,
@@ -115,6 +116,7 @@ class ProcessState::Impl {
     getEntropy(keyBytes);
     channelTokenKey = kj::encodeHex(keyBytes);
     memoryCacheProvider = kj::heap<api::MemoryCacheProvider>();
+    bundledProcessState = kj::heap<BundledProcessState>();
   }
 
   // Ends the --async-trace file. Every factory is gone, ending every context, so the exit line
@@ -136,6 +138,7 @@ class ProcessState::Impl {
   kj::Own<jsg::V8System> v8System;
   kj::String channelTokenKey;
   kj::Own<api::MemoryCacheProvider> memoryCacheProvider;
+  kj::Own<BundledProcessState> bundledProcessState;
 };
 
 kj::Arc<ProcessState> ProcessState::start(const Options& options) {
@@ -149,7 +152,8 @@ kj::Arc<ProcessState> ProcessState::start(const Options& options) {
 ProcessState::ProcessState(kj::Own<Impl> implParam)
     : impl(kj::mv(implParam)),
       v8System(*impl->v8System),
-      memoryCacheProvider(*impl->memoryCacheProvider) {}
+      memoryCacheProvider(*impl->memoryCacheProvider),
+      bundledProcessState(*impl->bundledProcessState) {}
 
 ProcessState::~ProcessState() noexcept(false) {}
 
@@ -165,7 +169,7 @@ kj::StringPtr ProcessState::getChannelTokenKey() const {
 kj::Own<WorkerFactory> newWorkerFactory(const ProcessState& process,
     kj::Rc<LoopIo> io,
     kj::Own<WorkerFactory::Options> options,
-    ::rust::Vec<uint64_t> config) {
+    kj::Arc<const EncodedConfig> config) {
   KJ_IF_SOME(writer, process.getAsyncTraceWriter()) {
     options->asyncTraceWriter = writer;
   }

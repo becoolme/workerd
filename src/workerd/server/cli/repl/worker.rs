@@ -102,7 +102,7 @@ impl ReplWorker {
         let factory = server_ffi::factory_new(
             &resources.process,
             resources.io.clone(),
-            config(options.compat_flags),
+            server_ffi::encoded_config_new(config(options.compat_flags)),
             &server_ffi::FactoryOptions {
                 // Compiled with FUTURE_FOR_TEST validation, which admits any valid date.
                 compat_date_override: Some(options.compat_date.to_owned()).into(),
@@ -120,6 +120,7 @@ impl ReplWorker {
             inbound_listeners: Vec::new(),
             globals: globals.clone(),
             access_blob_header: None.into(),
+            memory_limit_mb: 0,
             // OF fork: the REPL's worker is unlimited.
             limits: server_ffi::WorkerLimits::default(),
         };
@@ -209,7 +210,7 @@ impl ConfigFactories {
         Factory::new_hosted(
             &self.resources.process,
             self.resources.io.clone(),
-            config,
+            server_ffi::encoded_config_new(config),
             &factory_options(self.experimental),
             Rc::clone(&self.host),
         )
@@ -219,6 +220,7 @@ impl ConfigFactories {
 /// The options of a factory of the session, as `workerd serve` builds one without flags.
 fn factory_options(experimental: bool) -> server_ffi::FactoryOptions {
     server_ffi::FactoryOptions {
+        console_mode: server_ffi::ConsoleMode::STDOUT,
         async_trace_stacks: None.into(),
         async_trace_promises: false,
         experimental,
@@ -235,6 +237,7 @@ fn factory_options(experimental: bool) -> server_ffi::FactoryOptions {
         startup_snapshots: true,
         python_preload: true,
         share_process_state: false,
+        multithreaded: false,
     }
 }
 
