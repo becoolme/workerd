@@ -16,7 +16,7 @@ on:
     paths:
       - 'src/workerd/server/**'
       - 'src/workerd/io/limit-enforcer.h'
-      - 'src/workerd/io/io-context.c++'
+      - 'src/workerd/io/io-context.*'
       - 'src/workerd/io/worker-interface.*'
       - 'src/workerd/api/tests/worker-loader-*'
       - '.github/workflows/of-test.yml'
