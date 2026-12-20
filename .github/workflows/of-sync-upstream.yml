@@ -233,26 +233,6 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      # A newer release makes an open, not-conflicting sync PR for an older one redundant: this
-      # PR carries everything it had. Conflict PRs stay open, since someone may be resolving one.
-      - name: Close superseded sync PRs
-        if: steps.pr.outputs.number != ''
-        env:
-          GH_TOKEN: ${{ secrets.OF_SYNC_TOKEN || github.token }}
-          BRANCH: ${{ steps.merge.outputs.branch }}
-          NEW_PR: ${{ steps.pr.outputs.number }}
-        run: |
-          set -euo pipefail
-          gh pr list --repo "$GH_REPO" --base of --label sync --state open \
-              --json number,headRefName,labels \
-              --jq '.[] | select(.headRefName != env.BRANCH and (.headRefName | startswith("sync/upstream-")))
-                        | select([.labels[].name] | index("sync-conflict") | not) | .number' \
-            | while read -r n; do
-                gh pr close --repo "$GH_REPO" "$n" --delete-branch \
-                  --comment "Superseded by #${NEW_PR}, which syncs a newer upstream release." \
-                  || echo "::warning::could not close #$n"
-              done
-
       # A PR opened with GITHUB_TOKEN does not trigger pull_request workflows (GitHub's
       # recursion guard), so start the build explicitly. Its checks attach to the branch head.
       - name: Dispatch build
@@ -297,6 +277,7 @@ jobs:
           cat /tmp/conflicts.txt
 
       - name: Open conflict PR
+        id: conflict_pr
         if: steps.behind.outputs.needed == 'true' && steps.merge.outputs.clean == 'false'
         env:
           GH_TOKEN: ${{ secrets.OF_SYNC_TOKEN || github.token }}
@@ -336,10 +317,48 @@ jobs:
             gh pr comment --repo "$GH_REPO" "$pr" --body "Sync re-ran; still conflicting."
             echo "number=$pr" >> "$GITHUB_OUTPUT"
           else
-            gh pr create --repo "$GH_REPO" --base of --head "$BRANCH" \
+            url=$(gh pr create --repo "$GH_REPO" --base of --head "$BRANCH" \
               --title "chore: sync workerd upstream ${UPSTREAM_TAG} (conflicts)" \
-              --body "$body" --label sync --label sync-conflict
+              --body "$body" --label sync --label sync-conflict)
+            echo "number=${url##*/}" >> "$GITHUB_OUTPUT"
           fi
+
+      # Only the newest sync PR stays open: it carries everything an older one had, so once it
+      # exists (clean or conflicting) every older sync PR is closed with a pointer to it. Runs
+      # only after the new PR was opened or updated successfully.
+      #
+      # A sync PR is one into `of` with the `sync` label whose head is a `sync/upstream-*`
+      # branch in this repository; the title is never used. Feature PRs have neither, so they
+      # are never touched. "Older" means a lower PR number, so a manual re-run of an old tag
+      # does not close newer PRs. The head branch is deleted only when its tip commit is still
+      # the sync bot's; if someone pushed a resolution onto it, the branch is kept.
+      - name: Close superseded sync PRs
+        if: steps.pr.outputs.number != '' || steps.conflict_pr.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ secrets.OF_SYNC_TOKEN || github.token }}
+          NEW_PR: ${{ steps.pr.outputs.number || steps.conflict_pr.outputs.number }}
+        run: |
+          set -euo pipefail
+          bot_email="$(git config user.email)"
+          gh pr list --repo "$GH_REPO" --base of --label sync --state open --limit 100 \
+              --json number,headRefName,headRefOid,isCrossRepository \
+              --jq '.[] | select(.isCrossRepository | not)
+                        | select(.headRefName | startswith("sync/upstream-"))
+                        | select(.number < (env.NEW_PR | tonumber))
+                        | "\(.number) \(.headRefOid)"' \
+            | while read -r n sha; do
+                comment="Superseded by #${NEW_PR}, which syncs a newer upstream release. Closing so only the newest sync PR stays open."
+                committer="$(gh api "repos/${GH_REPO}/commits/${sha}" --jq .commit.committer.email || true)"
+                if [ "$committer" = "$bot_email" ]; then
+                  gh pr close --repo "$GH_REPO" "$n" --delete-branch --comment "$comment" \
+                    || echo "::warning::could not close #$n"
+                else
+                  gh pr close --repo "$GH_REPO" "$n" \
+                    --comment "$comment The branch has commits not made by the sync bot, so it is kept." \
+                    || echo "::warning::could not close #$n"
+                fi
+                echo "closed #$n (superseded by #${NEW_PR})"
+              done
 
       - name: Summarize
         run: |
