@@ -83,7 +83,11 @@ impl Standby {
                 .map(|phase| *phase);
             match end {
                 Ok(Phase::Active) => Ok(()),
-                _ => Err(kj::disconnected!("Server shutting down.")),
+                // Not `disconnected`: that says the client went away, and the HTTP server then
+                // closes the connection without an answer.
+                _ => Err(kj::overloaded!(
+                    "the server stopped before its Durable Object storage was activated"
+                )),
             }
         }
         .boxed_local()

@@ -46,7 +46,11 @@ fn requests_fail_when_the_server_stops_first() {
     let standby = Standby::default();
     let waiting = standby.active();
     standby.close();
-    assert!(matches!(waiting.now_or_never(), Some(Err(_))));
+    // An overload, which the client is answered: a disconnection would close its connection.
+    let Some(Err(error)) = waiting.now_or_never() else {
+        panic!("a waiting request outlived the stop");
+    };
+    assert_eq!(error.exception_type(), cxx::KjExceptionType::Overloaded);
     assert!(matches!(standby.active().now_or_never(), Some(Err(_))));
     assert!(standby.is_waiting());
 }
