@@ -77,6 +77,7 @@ use crate::multithread::WorkerPool;
 use crate::multithread::refuse_obstacles;
 use crate::services::network::tls_options;
 use crate::services::rewriter::HttpRewriter;
+use crate::standby;
 use crate::worker::WorkerService;
 
 /// Where `serve` prints a line for a person.
@@ -131,6 +132,9 @@ pub struct RunOptions {
     /// refused or the start fails. `--control-fd`'s `listen` events, for a server embedded in this
     /// process. A run given it serves until drained, even with nothing to listen on.
     pub started: Option<oneshot::Sender<Weak<Server>>>,
+    /// `--do-standby`: leave on-disk Durable Object storage closed until told on `control` that it
+    /// is this process's.
+    pub do_standby: bool,
     /// Drain as soon as told to, rather than serving on through `Config.shutdownDelayMs`.
     pub drain_at_once: bool,
     /// When `Some`, enables `--multithreaded` mode: serve stateless connections on a pool of worker
@@ -253,6 +257,11 @@ async fn start(
     if check_multithread(&factory, config, &options, &report)? {
         return Ok(None);
     }
+    if options.do_standby && (options.multithread_host.is_some() || options.lazy_single_thread) {
+        return Err(kj::failed!(
+            "--do-standby cannot be used with --multithreaded"
+        ));
+    }
 
     let (drain, draining) = watch::channel(false);
     let drain = Rc::new(drain);
@@ -260,6 +269,11 @@ async fn start(
     let (multithread_role, mut multithread_setup) =
         prepare_multithread(&factory, &mut options, Rc::clone(&drain), pre_reload)?.unzip();
     let mut control = Control(options.control.take(), options.announce.take());
+    let activation = if options.do_standby {
+        Some(enter_standby(&factory, config, control.0.as_ref())?)
+    } else {
+        None
+    };
     let bound = listen::bind_sockets(
         config,
         &mut options.socket_addresses,
@@ -342,6 +356,14 @@ async fn start(
             listener,
         )));
     }
+    if let Some(activation) = activation {
+        listeners.push(Box::pin(activate(
+            Rc::downgrade(&server),
+            Rc::clone(&context),
+            activation,
+            control,
+        )));
+    }
     if let Some(started) = options.started.take() {
         // The host reaches an embedded server through its own channels too, so the server serves
         // until the drain even if no socket, trigger or port keeps a listener running.
@@ -375,6 +397,64 @@ async fn bind_cluster(
     let address = options.cluster_address.as_deref();
     let advertise = options.cluster_advertise.as_deref();
     cluster::bind(conf, address, advertise).await.map(Some)
+}
+
+/// Puts the server about to start in standby. Gives what resolves once the process at the other
+/// end of `control` activates it.
+fn enter_standby(
+    factory: &Factory,
+    config: config::Reader<'_>,
+    control: Option<&std::fs::File>,
+) -> Result<LocalBoxFuture<'static, Result<()>>> {
+    let Some(control) = control else {
+        return Err(kj::failed!("--do-standby needs --control-fd"));
+    };
+    if config.has_cluster() {
+        // A cluster's leases already decide which instance runs an object.
+        return Err(kj::failed!("--do-standby cannot be used in a cluster"));
+    }
+    let control = control
+        .try_clone()
+        .map_err(|e| kj::failed!("--control-fd: {e}"))?;
+    factory.enter_standby();
+    standby::activation(control)
+}
+
+/// Waits for the activation, opens the Durable Object storage, and says so. An error, which ends
+/// the server, if the activation fails or never comes; nothing if the server drains first.
+async fn activate(
+    server: Weak<Server>,
+    context: Rc<ListenContext>,
+    activation: LocalBoxFuture<'static, Result<()>>,
+    mut control: Control,
+) -> Result<()> {
+    let mut draining = context.draining.clone();
+    let drained = std::pin::pin!(draining.wait_for(|draining| *draining));
+    // The drain is polled first: a server told to stop opens nothing.
+    match futures::future::select(drained, activation).await {
+        Either::Left(_) => {
+            if let Some(standby) = context.factory.standby() {
+                standby.close();
+            }
+        }
+        Either::Right((activated, _)) => {
+            let opened = activated.and_then(|()| {
+                server
+                    .upgrade()
+                    .ok_or_else(|| kj::disconnected!("Server shutting down."))?
+                    .activate_storage()
+            });
+            if let Err(e) = opened {
+                // Requests waiting for the storage fail now rather than when the process ends.
+                if let Some(standby) = context.factory.standby() {
+                    standby.close();
+                }
+                return Err(e);
+            }
+            control.write(standby::ACTIVATED);
+        }
+    }
+    Ok(())
 }
 
 /// Runs this instance's part in the cluster: the peer port, the peer listing, and compaction. They

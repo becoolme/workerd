@@ -38,6 +38,7 @@ pub mod process;
 pub mod pyodide;
 pub mod run;
 pub mod services;
+pub mod standby;
 pub mod tasks;
 pub mod telemetry;
 pub mod worker;

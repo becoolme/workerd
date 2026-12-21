@@ -92,6 +92,7 @@ use crate::container::handle::ContainerHandle;
 use crate::moved::MovedWatcher;
 use crate::multithread::AlarmHub;
 use crate::multithread::MultithreadRole;
+use crate::standby::Standby;
 use crate::tasks::TaskHandle;
 
 /// How long an actor stays up after its last request ends before it is shut down.
@@ -142,6 +143,8 @@ pub struct ActorNamespace {
     cluster: OnceCell<Rc<ClusterNode>>,
     /// Multithreaded role when `--multithreaded` is enabled; orthogonal to `cluster`.
     multithread: OnceCell<MultithreadRole>,
+    /// The path `link` was given and has not opened: the server is in standby.
+    pending_path: RefCell<Option<String>>,
     /// The namespace's directory, once linked on disk.
     directory: OnceCell<String>,
     /// Actors being resolved in the cluster, each woken when its first resolution ends.
@@ -202,6 +205,7 @@ impl ActorNamespace {
             cleanup_task: RefCell::new(None),
             cluster: OnceCell::new(),
             multithread: OnceCell::new(),
+            pending_path: RefCell::new(None),
             directory: OnceCell::new(),
             resolving: RefCell::new(HashMap::new()),
             broken: Cell::new(false),
@@ -866,6 +870,13 @@ impl ActorNamespace {
 
     /// Aborts every actor and deletes the namespace's storage and alarms.
     pub fn delete_all(&self, reason: Option<&crate::Error>) -> Result<()> {
+        if self.is_pending() {
+            // The storage is another process's, alarms included.
+            return Err(kj::failed!(
+                "Durable Object class \"{}\": the storage is not open yet",
+                self.class_name
+            ));
+        }
         // The databases are reset while their connections are open, before the abort closes
         // them: Windows releases file locks late.
         let unreset: Vec<(String, crate::Error)> = self
@@ -903,9 +914,20 @@ impl ActorNamespace {
             .collect::<Result<()>>()
     }
 
-    /// Whether `link` has opened the namespace's storage.
+    /// Whether `link` has opened the namespace's storage, or left that to `activate`.
     pub fn is_linked(&self) -> bool {
-        self.storage.get().is_some()
+        self.storage.get().is_some() || self.is_pending()
+    }
+
+    /// Whether the storage is still another process's (`--do-standby`).
+    fn is_pending(&self) -> bool {
+        self.pending_path.borrow().is_some()
+    }
+
+    /// Opens the storage that `link` left closed, if it did.
+    pub fn activate(&self) -> Result<()> {
+        let path = self.pending_path.borrow_mut().take();
+        path.map_or(Ok(()), |path| self.open(&path))
     }
 
     /// Encodes the channel token that restores a stub to `id` in this namespace.
@@ -928,16 +950,28 @@ impl ActorNamespace {
     }
 
     /// Opens the namespace's storage. `storage_path` is the directory of the worker's
-    /// `durableObjectStorage.localDisk` service; none for in-memory storage.
+    /// `durableObjectStorage.localDisk` service; none for in-memory storage. In a standby, on-disk
+    /// storage stays closed until `activate`.
     pub fn link(&self, storage_path: Option<&str>) -> Result<()> {
         if self.is_linked() {
             return Err(kj::failed!("already called link()"));
         }
-        let (path, unique_key) = match &self.config {
-            ActorConfig::Durable { unique_key, .. } => {
-                (storage_path.unwrap_or_default(), unique_key.as_str())
-            }
-            ActorConfig::Ephemeral { .. } => ("", ""),
+        let path = match &self.config {
+            ActorConfig::Durable { .. } => storage_path.unwrap_or_default(),
+            ActorConfig::Ephemeral { .. } => "",
+        };
+        if !path.is_empty() && self.factory.standby().is_some_and(Standby::is_waiting) {
+            *self.pending_path.borrow_mut() = Some(path.to_owned());
+            return Ok(());
+        }
+        self.open(path)
+    }
+
+    /// Opens the namespace's storage under `path`; in memory if that is empty.
+    fn open(&self, path: &str) -> Result<()> {
+        let unique_key = match &self.config {
+            ActorConfig::Durable { unique_key, .. } => unique_key.as_str(),
+            ActorConfig::Ephemeral { .. } => "",
         };
         if !path.is_empty() {
             let directory = format!("{path}/{unique_key}");
@@ -1979,6 +2013,10 @@ impl ActorContainer {
             // holds, such as its Docker container's client.
             self.namespace()?.aborts_finished().await;
             self.require_not_broken()?;
+            if let Some(activation) = self.activation()? {
+                activation.await?;
+                self.require_not_broken()?;
+            }
             self.prepare_storage().await?;
             self.require_not_broken()?;
             if self.retirement.borrow().is_some() {
@@ -2000,6 +2038,16 @@ impl ActorContainer {
                 .clone()
                 .ok_or_else(|| kj::failed!("the actor did not start"));
         }
+    }
+
+    /// What an actor of a server in standby waits for before it may open its database.
+    fn activation(&self) -> Result<Option<LocalBoxFuture<'static, Result<()>>>> {
+        let ns = self.namespace()?;
+        Ok(ns
+            .factory
+            .standby()
+            .filter(|_| ns.is_pending())
+            .map(Standby::active))
     }
 
     /// In cluster mode, readies the actor's database before the actor opens it: it is taken over
