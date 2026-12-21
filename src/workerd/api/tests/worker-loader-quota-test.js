@@ -32,10 +32,12 @@ export let namedWorkersCountAgainstMaxWorkers = {
 };
 
 // `load()` workers take slots too: a named worker already live leaves no room.
+// Each test has its own loader: tests run in name order and share the bindings, so a worker
+// another test left live would take the slot.
 export let unnamedLoadsCountAgainstMaxWorkers = {
   async test(ctrl, env) {
-    env.one.get('x', () => code());
-    assert.throws(() => env.one.load(code()), /limit of 1 live workers/);
+    env.unnamed.get('x', () => code());
+    assert.throws(() => env.unnamed.load(code()), /limit of 1 live workers/);
   },
 };
 
