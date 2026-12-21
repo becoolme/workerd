@@ -130,8 +130,7 @@ macro_rules! tool_options {
         "\
 Tools:
       --control-fd <fd>              Write each socket's port to fd (JSON)
-      --do-standby                   Open on-disk Durable Object storage only
-                                     once told to on --control-fd
+      --do-standby                   Open DO storage on --control-fd activate
       --debug-port <addr>            Full-access debug RPC, for Miniflare
 "
     };
