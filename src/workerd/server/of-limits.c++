@@ -6,6 +6,7 @@
 
 #include <workerd/io/actor-cache.h>
 #include <workerd/io/io-context.h>
+#include <workerd/io/observer.h>
 #include <workerd/jsg/exception.h>
 #include <workerd/jsg/setup.h>
 #include <workerd/util/exception.h>
@@ -415,8 +416,10 @@ kj::Maybe<kj::Own<OfOutboundConnections>> newOutboundConnections(uint32_t limit)
 
 OfLimitEnforcer::OfLimitEnforcer(OfWorkerLimits limits,
     kj::Own<OfIsolateLimitState> isolateState,
-    kj::Maybe<kj::Own<LimitEnforcer>> inner)
+    kj::Maybe<kj::Own<LimitEnforcer>> inner,
+    MeasureCpu measureCpu)
     : limits(limits),
+      measureCpu(measureCpu),
       isolateState(kj::mv(isolateState)),
       invocation(kj::atomicRefcounted<OfInvocationLimitState>(
           kj::atomicAddRef(*this->isolateState))),
@@ -496,8 +499,18 @@ kj::Own<void> OfLimitEnforcer::enterOfJs() {
 
   jsScopeDepth = 1;
 
+  // The turn's start on the thread CPU clock: the delta billed at endJs() is the enforcement
+  // budget's consumption when `cpuMs` is set, and otherwise the measurement that reportMetrics()
+  // attributes to the invocation. An unlimited Worker whose outcome nobody consumes skips the
+  // clock reads entirely. On a platform without a thread CPU clock the measurement is simply
+  // absent; only a configured budget fails closed.
+  kj::Maybe<kj::Duration> start;
+  if (limits.cpuMs != 0 || measureCpu) {
+    start = OfLimitWatchdog::currentThreadCpu();
+  }
+
   if (limits.cpuMs != 0) {
-    KJ_IF_SOME(start, OfLimitWatchdog::currentThreadCpu()) {
+    KJ_IF_SOME(s, start) {
       auto budget = cpuBudget();
       auto remaining = budget > cpuUsed ? budget - cpuUsed : 0 * kj::SECONDS;
       if (remaining == 0 * kj::SECONDS) {
@@ -507,9 +520,8 @@ kj::Own<void> OfLimitEnforcer::enterOfJs() {
         invocation->markCpuExceeded(false);
         kj::throwRecoverableException(ofCpuLimitException());
       }
-      jsStart = start;
-      auto registered = OfLimitWatchdog::instance().registerTurn(
-          kj::atomicAddRef(*invocation), start, remaining);
+      auto registered =
+          OfLimitWatchdog::instance().registerTurn(kj::atomicAddRef(*invocation), s, remaining);
       if (!registered.valid) {
         jsScopeDepth = 0;
         jsStart = kj::none;
@@ -521,6 +533,8 @@ kj::Own<void> OfLimitEnforcer::enterOfJs() {
       JSG_FAIL_REQUIRE(Error, "CPU limits are not supported on this platform.");
     }
   }
+
+  jsStart = start;
 
   return kj::heap<JsScope>(*this);
 }
@@ -549,9 +563,26 @@ void OfLimitEnforcer::endJs() {
   }
 }
 
+void OfLimitEnforcer::reportMetrics(RequestObserver& observer) {
+  // Attribute the CPU measured since the previous report to the request being reported. IoContext
+  // calls this once when a request stops being current and again when the current request is
+  // destroyed, so the same invocation can be reported twice: only the delta since the last report
+  // is handed over, and the reports of one invocation sum to its measured CPU time. Whatever a
+  // still-open turn has used is not yet in `cpuUsed`; it lands there when the turn ends and is
+  // attributed by the next report.
+  if (cpuUsed > cpuReported) {
+    observer.cpuTimeUsed(cpuUsed - cpuReported);
+    cpuReported = cpuUsed;
+  }
+  KJ_IF_SOME(i, inner) {
+    i->reportMetrics(observer);
+  }
+}
+
 void OfLimitEnforcer::topUpActor() {
   throwIfExceeded();
   cpuUsed = 0 * kj::SECONDS;
+  cpuReported = 0 * kj::SECONDS;
   subrequestsUsed = 0;
   aeEventsUsed = 0;
   invocation->reset();

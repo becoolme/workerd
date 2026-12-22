@@ -1,0 +1,21 @@
+using Workerd = import "/workerd/workerd.capnp";
+
+const unitTests :Workerd.Config = (
+  services = [
+    (name = "tail-cpu-time", worker = .tailCpuTimeWorker),
+  ],
+);
+
+const tailCpuTimeWorker :Workerd.Worker = (
+  modules = [
+    (name = "worker", esModule = embed "tail-cpu-time-test.js")
+  ],
+  bindings = [
+    (name = "SERVICE", service = "tail-cpu-time"),
+  ],
+  compatibilityFlags = ["nodejs_compat"],
+  # No `limits` group at all: CPU measurement must not depend on a configured CPU budget.
+  # Self-tail: the worker is registered as its own batched tail worker so the `tail` handler in
+  # the same module receives the trace events emitted by its own `fetch` handler.
+  tails = ["tail-cpu-time"],
+);

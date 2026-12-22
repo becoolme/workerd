@@ -544,6 +544,11 @@ wd_test(
 )
 
 wd_test(
+    src = "tail-cpu-time-test.wd-test",
+    data = ["tail-cpu-time-test.js"],
+)
+
+wd_test(
     src = "actor-exception-attribution-tail-test.wd-test",
     data = ["actor-exception-attribution-tail-test.js"],
 )

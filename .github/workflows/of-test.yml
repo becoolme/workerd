@@ -16,9 +16,12 @@ on:
     paths:
       - 'src/workerd/server/**'
       - 'src/workerd/io/limit-enforcer.h'
+      - 'src/workerd/io/observer.h'
       - 'src/workerd/io/io-context.*'
       - 'src/workerd/io/worker-interface.*'
+      - 'src/workerd/api/trace.*'
       - 'src/workerd/api/tests/worker-loader-*'
+      - 'src/workerd/api/tests/tail-cpu-time-*'
       - '.github/workflows/of-test.yml'
   workflow_dispatch:
 
@@ -104,7 +107,8 @@ jobs:
             //src/workerd/server/... \
             //src/workerd/api/tests:worker-loader-of-limits-test@ \
             //src/workerd/api/tests:worker-loader-quota-test@ \
-            //src/workerd/api/tests:worker-loader-limits-test@
+            //src/workerd/api/tests:worker-loader-limits-test@ \
+            //src/workerd/api/tests:tail-cpu-time-test@
 
       - name: Trim Bazel cache
         if: always()
