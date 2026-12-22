@@ -16,14 +16,18 @@ export default {
 
     resposeMap.set(event.spanContext.traceId, JSON.stringify(event.event));
     return (event) => {
+      if (event.event.type === 'outcome') {
+        // The outcome carries the invocation's measured CPU time (OF fork), which is inherently
+        // nondeterministic; flatten it so the exact-match comparison below stays deterministic.
+        event.event.cpuTime = 0;
+        event.event.wallTime = 0;
+        completedTraces.add(event.spanContext.traceId);
+      }
       let cons = resposeMap.get(event.spanContext.traceId);
       resposeMap.set(
         event.spanContext.traceId,
         cons + JSON.stringify(event.event)
       );
-      if (event.event.type === 'outcome') {
-        completedTraces.add(event.spanContext.traceId);
-      }
     };
   },
 };

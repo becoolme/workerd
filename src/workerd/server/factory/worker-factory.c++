@@ -416,8 +416,13 @@ class RequestObserverWithTracer final: public RequestObserver, public WorkerInte
       KJ_IF_SOME(ioContext, IoContext::tryCurrent()) {
         t->recordTimestamp(ioContext.now());
       }
-      t->setOutcome(outcome, 0 * kj::MILLISECONDS, 0 * kj::MILLISECONDS);
+      t->setOutcome(outcome, cpuTimeUsedTotal, 0 * kj::MILLISECONDS);
     }
+  }
+
+  void cpuTimeUsed(kj::Duration cpuTime) override {
+    // The limit enforcer reports in deltas; the trace outcome carries the invocation's total.
+    cpuTimeUsedTotal += cpuTime;
   }
 
   WorkerInterface& wrapWorkerInterface(WorkerInterface& worker) override {
@@ -490,6 +495,7 @@ class RequestObserverWithTracer final: public RequestObserver, public WorkerInte
   kj::Maybe<kj::Rc<WorkerTracer>> tracer;
   kj::Maybe<WorkerInterface&> inner;
   EventOutcome outcome = EventOutcome::OK;
+  kj::Duration cpuTimeUsedTotal = 0 * kj::SECONDS;
 
   // Reports the promise's failure, if any, before propagating it.
   template <typename T>
@@ -1230,19 +1236,22 @@ kj::Own<WorkerInterface> createEntrypoint(CompiledWorker::Impl& worker,
 
   auto ioChannelFactory = kj::rc<RustIoChannelFactory>(kj::addRef(worker), kj::mv(channels),
       accessInfo.map([](kj::Own<AccessInfo>& info) { return kj::addRef(*info); }));
-  // Upstream's enforcer carries the memory limit. A Worker with OF limits wraps it in a fresh
-  // per-invocation OF enforcer: CPU and subrequest budgets are per request. A `getEntrypoint()` /
-  // `getDurableObjectClass()` options' limits lower the Worker's own for this invocation -- the
-  // documented "lower of the two" merge.
+  // Upstream's enforcer carries the memory limit. Every invocation wraps it in a fresh OF
+  // enforcer: CPU and subrequest budgets are per request for a limited Worker, and the per-turn
+  // CPU accounting measures every invocation -- limited or not -- for the trace outcome. A
+  // `getEntrypoint()` / `getDurableObjectClass()` options' limits lower the Worker's own for this
+  // invocation -- the documented "lower of the two" merge.
   kj::Own<LimitEnforcer> limitEnforcer = makeLimitEnforcer(worker);
   auto limits = ofLowerOf(worker.limits,
       OfWorkerLimits{.cpuMs = entrypointLimits.cpu_ms,
         .subRequests = entrypointLimits.sub_requests,
         .outboundConnections = entrypointLimits.outbound_connections});
-  if (limits.any()) {
-    limitEnforcer = kj::refcounted<OfLimitEnforcer>(limits,
-        kj::atomicAddRef(*KJ_ASSERT_NONNULL(worker.isolateLimits)), kj::mv(limitEnforcer));
-  }
+  limitEnforcer = kj::refcounted<OfLimitEnforcer>(limits,
+      kj::atomicAddRef(*KJ_ASSERT_NONNULL(worker.isolateLimits)), kj::mv(limitEnforcer),
+      // The measurement feeds the trace outcome; without a tracer nobody consumes it. (For an
+      // actor the first request's enforcer is reused by later ones, which is fine: whether a
+      // Worker has tails does not change between its requests.)
+      workerTracer != kj::none ? MeasureCpu::YES : MeasureCpu::NO);
   return newWorkerEntrypoint(threadContext, kj::atomicAddRef(worker.getWorker()),
       entrypointName.clone(), kj::mv(props), kj::mv(actor), kj::mv(limitEnforcer), {},
       kj::mv(ioChannelFactory), kj::mv(observer), worker.waitUntilTasks, true, kj::mv(workerTracer),
@@ -1808,9 +1817,11 @@ PreparedWorker prepareConfigWorker(
     .subRequests = spec.limits.sub_requests,
     .outboundConnections = spec.limits.outbound_connections,
   };
-  if (impl.limits.any()) {
-    impl.isolateLimits = kj::atomicRefcounted<OfIsolateLimitState>();
-  }
+  // Always set, even with every limit at zero: the per-invocation enforcer measures CPU for
+  // unlimited Workers too, and it holds the state either way. The isolate-level enforcer still
+  // wraps only when enforcement is needed (see the makeIsolate call in compileWorkerSync), so an
+  // unlimited Worker's startup is not newly bounded.
+  impl.isolateLimits = kj::atomicRefcounted<OfIsolateLimitState>();
   auto& options = *factory.options;
 
   config::Config::Reader config;
@@ -2088,10 +2099,17 @@ KJ_NOINLINE kj::Own<WorkerProgram> compileWorkerSync(WorkerFactory::Impl& factor
     impl->termination = kj::rc<kj::ForkedPromise<void>>(pair.promise.fork());
     fulfiller = kj::mv(pair.fulfiller);
   }
+  // The isolate-level enforcer wraps only when enforcement is needed: a configured limit on the
+  // Worker, or a dynamic Worker whose per-call `code.limits` can still arrive at request time.
+  // `isolateLimits` itself exists either way (the invocation enforcer measures CPU through it for
+  // unlimited Workers too), but passing it here would newly bound an unlimited Worker's startup.
+  kj::Maybe<kj::Own<OfIsolateLimitState>> isolateLimitState;
+  if (impl->limits.any() || impl->isDynamic) {
+    isolateLimitState = impl->isolateLimits.map(
+        [](kj::Own<OfIsolateLimitState>& state) { return kj::atomicAddRef(*state); });
+  }
   auto isolate = makeIsolate(impl->name, inspectorPolicy, kj::mv(snapshotConfig),
-      impl->isolateLimits.map(
-          [](kj::Own<OfIsolateLimitState>& state) { return kj::atomicAddRef(*state); }),
-      kj::mv(fulfiller));
+      kj::mv(isolateLimitState), kj::mv(fulfiller));
   timing.isolate = since(isolateStart);
   KJ_IF_SOME(r, registrar) {
     r.registerIsolate(impl->name, *isolate);

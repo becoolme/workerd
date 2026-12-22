@@ -58,6 +58,10 @@ export default {
       if (event.event.type == 'outcome') {
         assert.strictEqual(event.spanContext.spanId, topLevelSpanId);
         entry.completed = true;
+        // The outcome carries the invocation's measured CPU time (OF fork), which is inherently
+        // nondeterministic; flatten it so the exact-match comparisons below stay deterministic.
+        event.event.cpuTime = 0;
+        event.event.wallTime = 0;
       } else if (event.event.type == 'spanOpen') {
         // Every SpanOpen event must have another span or the Onset as its parent, as described by
         // the SpanContext spanId.

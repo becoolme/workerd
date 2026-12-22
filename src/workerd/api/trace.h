@@ -130,8 +130,8 @@ class TraceItem final: public jsg::Object {
   kj::StringPtr getExecutionModel();
   kj::StringPtr getOutcome();
 
-  uint getCpuTime();
-  uint getWallTime();
+  double getCpuTime();
+  double getWallTime();
   bool getTruncated();
 
   JSG_RESOURCE_TYPE(TraceItem, CompatibilityFlags::Reader flags) {
@@ -173,8 +173,11 @@ class TraceItem final: public jsg::Object {
   kj::Maybe<kj::String> durableObjectId;
   kj::String executionModel;
   kj::String outcome;
-  uint cpuTime;
-  uint wallTime;
+  // Fractional milliseconds: the outcome is measured at thread-CPU-clock resolution, and a
+  // fast invocation is far under one millisecond. (OF fork: upstream truncates to whole
+  // milliseconds here, which would report nearly every fast invocation as zero.)
+  double cpuTime;
+  double wallTime;
   bool truncated;
 
   void visitForGc(jsg::GcVisitor& visitor) {
@@ -745,12 +748,12 @@ class TraceException final: public jsg::Object {
 
 class TraceMetrics final: public jsg::Object {
  public:
-  explicit TraceMetrics(uint cpuTime, uint wallTime);
+  explicit TraceMetrics(double cpuTime, double wallTime);
 
-  uint getCPUTime() {
+  double getCPUTime() {
     return cpuTime;
   };
-  uint getWallTime() {
+  double getWallTime() {
     return wallTime;
   };
 
@@ -762,8 +765,8 @@ class TraceMetrics final: public jsg::Object {
   }
 
  private:
-  uint cpuTime;
-  uint wallTime;
+  double cpuTime;
+  double wallTime;
 };
 
 class UnsafeTraceMetrics final: public jsg::Object {

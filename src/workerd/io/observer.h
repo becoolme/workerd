@@ -144,6 +144,13 @@ class RequestObserver: public kj::Refcounted {
   // may still be in progress.
   virtual void jsDone() {}
 
+  // Reports CPU time consumed on behalf of this request since the previous report, as measured
+  // by the limit enforcer's per-turn thread-CPU accounting and handed to
+  // LimitEnforcer::reportMetrics(). The reports of one invocation sum to its total measured CPU
+  // time, apart from whatever a still-open turn has used when the last report happens. Default
+  // no-op.
+  virtual void cpuTimeUsed(kj::Duration cpuTime) {}
+
   // Called to indicate this was a prewarm request. Normal request metrics won't be logged, but
   // the prewarm metric will be incremented.
   virtual void setIsPrewarm() {}

@@ -29,6 +29,13 @@ kj::Array<jsg::Ref<TraceItem>> TailEvent::getEvents() {
 }
 
 namespace {
+
+// The outcome's durations are thread-clock measurements; whole-millisecond truncation would
+// report nearly every fast invocation as zero. (OF fork: upstream exposes integer milliseconds.)
+double nanosecondsToFractionalMs(kj::Duration duration) {
+  return static_cast<double>(duration / kj::NANOSECONDS) / 1e6;
+}
+
 kj::Maybe<double> getTraceTimestamp(const Trace& trace) {
   if (trace.eventTimestamp == kj::UNIX_EPOCH) {
     return kj::none;
@@ -232,8 +239,8 @@ TraceItem::TraceItem(jsg::Lock& js, const Trace& trace)
       durableObjectId(trace.durableObjectId.clone()),
       executionModel(kj::str(trace.executionModel)),
       outcome(kj::str(trace.outcome)),
-      cpuTime(trace.cpuTime / kj::MILLISECONDS),
-      wallTime(trace.wallTime / kj::MILLISECONDS),
+      cpuTime(nanosecondsToFractionalMs(trace.cpuTime)),
+      wallTime(nanosecondsToFractionalMs(trace.wallTime)),
       truncated(trace.truncated) {}
 
 kj::Maybe<TraceItem::EventInfo> TraceItem::getEvent(jsg::Lock& js) {
@@ -348,11 +355,11 @@ bool TraceItem::getTruncated() {
   return truncated;
 }
 
-uint TraceItem::getCpuTime() {
+double TraceItem::getCpuTime() {
   return cpuTime;
 }
 
-uint TraceItem::getWallTime() {
+double TraceItem::getWallTime() {
   return wallTime;
 }
 
@@ -707,7 +714,7 @@ jsg::Optional<kj::StringPtr> TraceException::getStack(jsg::Lock& js) {
   return stack;
 }
 
-TraceMetrics::TraceMetrics(uint cpuTime, uint wallTime): cpuTime(cpuTime), wallTime(wallTime) {}
+TraceMetrics::TraceMetrics(double cpuTime, double wallTime): cpuTime(cpuTime), wallTime(wallTime) {}
 
 jsg::Ref<TraceMetrics> UnsafeTraceMetrics::fromTrace(jsg::Lock& js, jsg::Ref<TraceItem> item) {
   return js.alloc<TraceMetrics>(item->getCpuTime(), item->getWallTime());

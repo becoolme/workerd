@@ -28,8 +28,13 @@
 //   cost to bootstrap its isolate before any Worker code runs, and charging that to the Worker
 //   would fail it long before 1 second of its own work.
 //
-// Zero always means "unlimited". A Worker with every dimension at zero keeps upstream's enforcers
-// and behaves exactly as an unmodified workerd.
+// Zero always means "unlimited". Even with every dimension at zero a Worker still runs on the
+// enforcers here, because the per-turn CPU accounting doubles as the runtime's CPU measurement:
+// `reportMetrics()` attributes the measured time to the request's observer, which reports it as
+// the invocation's trace outcome `cpuTime` -- for limited and unlimited Workers alike. An
+// unlimited Worker is only ever measured, and only when the invocation is traced (nobody else
+// consumes the outcome): nothing throws, no watchdog turn is registered, and every enforcement
+// hook behaves exactly as upstream's enforcers.
 //
 // Memory (`limits.memoryMb`) is upstream's: `SingleTenantIsolateLimitEnforcer` and
 // `SingleTenantLimitEnforcer` enforce it. The enforcers here wrap upstream's pair and delegate the
@@ -41,6 +46,7 @@
 #include <workerd/io/limit-enforcer.h>
 #include <workerd/io/outcome.capnp.h>
 #include <workerd/io/tracked-wasm-instance.h>
+#include <workerd/util/strong-bool.h>
 
 #include <v8-isolate.h>
 
@@ -59,6 +65,12 @@ namespace workerd {
 namespace jsg {
 class IsolateLiveness;
 }  // namespace jsg
+
+// Whether the invocation enforcer measures CPU time even without a configured `cpuMs` budget.
+// Measurement costs a thread-CPU-clock read at each end of every outermost JS turn, so it is only
+// worthwhile when someone consumes the trace outcome (tails or a trace exporter) -- or when a
+// budget is enforced, which needs the same reading anyway.
+WD_STRONG_BOOL(MeasureCpu);
 
 // The OF dimensions of a config Worker's `limits` group (memory is upstream's). 0 means the
 // dimension is unlimited.
@@ -263,13 +275,15 @@ class OfLimitWatchdog final {
   kj::Maybe<kj::Own<kj::Thread>> thread;
 };
 
-// The `LimitEnforcer` of one invocation of a limited Worker. `inner` is upstream's enforcer for the
-// same invocation (memory); every hook that concerns memory is forwarded to it. Tests may omit it.
+// The `LimitEnforcer` of one invocation. Every Worker gets one: with a configured limit it
+// enforces, without one it only measures CPU. `inner` is upstream's enforcer for the same
+// invocation (memory); every hook that concerns memory is forwarded to it. Tests may omit it.
 class OfLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
  public:
   OfLimitEnforcer(OfWorkerLimits limits,
       kj::Own<OfIsolateLimitState> isolateState,
-      kj::Maybe<kj::Own<LimitEnforcer>> inner = kj::none);
+      kj::Maybe<kj::Own<LimitEnforcer>> inner = kj::none,
+      MeasureCpu measureCpu = MeasureCpu::NO);
 
   // ---------------------------------------------------------------------------
   // LimitEnforcer
@@ -288,7 +302,7 @@ class OfLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
   kj::Promise<void> onLimitsExceeded() override;
   void setCpuLimitNearlyExceededCallback(kj::Function<void()>) override {}
   void requireLimitsNotExceeded() override;
-  void reportMetrics(RequestObserver&) override {}
+  void reportMetrics(RequestObserver&) override;
   kj::Duration consumeTimeElapsedForPeriodicLogging() override {
     return 0 * kj::SECONDS;
   }
@@ -307,6 +321,7 @@ class OfLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
   kj::Duration cpuBudget() const;
 
   const OfWorkerLimits limits;
+  const MeasureCpu measureCpu;
   kj::Own<OfIsolateLimitState> isolateState;
   kj::Own<OfInvocationLimitState> invocation;
   kj::Maybe<kj::Own<LimitEnforcer>> inner;
@@ -314,9 +329,15 @@ class OfLimitEnforcer final: public LimitEnforcer, public kj::Refcounted {
   // The invocation's outbound-connection slots, when the dimension is limited.
   kj::Maybe<kj::Own<OfOutboundConnections>> outboundConnections;
 
-  // All below are touched only while the isolate lock is held, which serializes every turn of one
-  // invocation (IoContext cannot switch threads, and only one thread locks an isolate at a time).
+  // All below are touched only on the invocation's own thread (IoContext cannot switch threads):
+  // the turn scopes under the isolate lock, the reports from request delivery and teardown.
+  //
+  // `cpuUsed` is the invocation's measured CPU so far (its budget consumption when `cpuMs` is
+  // set). `cpuReported` is how much of it reportMetrics() has already attributed, so a request
+  // reported twice -- once when a later request is delivered, again when it is destroyed -- is
+  // never double counted.
   kj::Duration cpuUsed = 0 * kj::SECONDS;
+  kj::Duration cpuReported = 0 * kj::SECONDS;
   uint32_t subrequestsUsed = 0;
   uint32_t aeEventsUsed = 0;
   uint32_t jsScopeDepth = 0;
