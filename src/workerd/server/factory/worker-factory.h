@@ -18,7 +18,6 @@
 
 #include <workerd/api/pyodide/pyodide.h>
 #include <workerd/io/async-trace.h>
-#include <workerd/io/container.capnp.h>
 #include <workerd/io/io-channels.h>
 #include <workerd/io/request-tracker.h>
 #include <workerd/io/worker.h>
@@ -70,7 +69,6 @@ struct WorkerInterfaceList;
 struct WorkerStub;
 struct OtlpExportHandle;
 struct UdpFlow;
-struct ContainerHandle;
 struct UdpEgress;
 enum class LoopOrigin : uint8_t;
 
@@ -103,7 +101,6 @@ class BundledProcessState;
 class ActorHandle;
 class ActorStorage;
 class EgressChannel;
-class ContainerCapability;
 class SubrequestChannelHandle;
 class ActorClassChannelHandle;
 class RpcClient;
@@ -203,7 +200,7 @@ class WorkerFactory final: private ChannelTokenHandler::Resolver {
     // private provider.
     kj::Maybe<api::MemoryCacheProvider&> memoryCacheProvider;
     // Process-wide `BundledProcessState`, shared across factories built on the same `ProcessState`
-    // so bundled server Workers share a process UUID and per-service test clock across threads.
+    // so bundled server Workers share a process UUID and shared test clock across threads.
     // When unset, the factory owns a private state.
     kj::Maybe<const BundledProcessState&> bundledProcessState;
   };
@@ -248,6 +245,10 @@ class WorkerFactory final: private ChannelTokenHandler::Resolver {
 const kj::HttpHeaderTable& factory_header_table(const WorkerFactory& factory);
 bool factory_experimental(const WorkerFactory& factory);
 bool factory_tail_workers(const WorkerFactory& factory);
+::rust::String factory_bundled_process_id(const WorkerFactory& factory);
+uint64_t factory_committed_blob_cache_bytes(const WorkerFactory& factory);
+void factory_reconcile_blob_cache_bytes(
+    const WorkerFactory& factory, uint64_t committedBeforeScan, uint64_t diskBytes);
 void factory_set_server(const WorkerFactory& factory, ::rust::Box<ServerHandle> server);
 void factory_spawn(const WorkerFactory& factory, ::rust::Box<SpawnedTask> task);
 void factory_clear_tasks(const WorkerFactory& factory);
@@ -290,6 +291,14 @@ bool factory_assets_navigation_prefers_asset_serving(
 // Returns the compatibility flag refusal for services[configService], or an empty string.
 ::rust::String factory_refused_in_multithreaded(
     const WorkerFactory& factory, uint32_t configService);
+// Identity key for this factory's effective `PyodideBundleManager` (shared across threads when
+// `share_process_state` is set, distinct per factory otherwise).
+size_t factory_pyodide_bundle_manager_id(const WorkerFactory& factory);
+// Whether `version` is already registered in this factory's effective `PyodideBundleManager`.
+bool factory_has_pyodide_bundle(const WorkerFactory& factory, ::rust::Str version);
+// Registers `bytes` under `version` in this factory's effective `PyodideBundleManager` if absent.
+void factory_register_pyodide_bundle(
+    const WorkerFactory& factory, ::rust::Str version, ::rust::Slice<const uint8_t> bytes);
 WorkerInfo worker_info(const CompiledWorker& worker);
 void worker_set_ctx_exports(const CompiledWorker& worker, ::rust::Slice<const uint64_t> globals);
 void worker_set_otlp_exporter(const CompiledWorker& worker,
@@ -319,6 +328,7 @@ kj::Own<WorkerInterface> worker_interface_attach(
     kj::Own<WorkerInterface> inner, ::rust::Box<KeepAlive> keep);
 kj::Promise<::rust::Vec<uint64_t>> worker_bench(
     kj::Own<WorkerInterface> worker, ::rust::Slice<const uint64_t> params);
+// `containerClient` is an `rpc::Container` capability; the bridge cannot pass the typed client.
 kj::Own<ActorHandle> worker_new_actor(const CompiledWorker& worker,
     ::rust::Str className,
     kj::Maybe<kj::Own<Frankenvalue>> props,
@@ -328,7 +338,7 @@ kj::Own<ActorHandle> worker_new_actor(const CompiledWorker& worker,
     ::rust::Box<ActorHooks> hooks,
     kj::Maybe<kj::Rc<HibernationManager>> hibernationManager,
     kj::Maybe<const ContainerRef&> container,
-    kj::Maybe<kj::Own<ContainerCapability>> containerClient);
+    kj::Maybe<kj::Rc<capnp::ClientHook>> containerClient);
 
 // =======================================================================================
 
@@ -450,21 +460,17 @@ kj::Promise<void> egress_channel_connect(const WorkerFactory& factory,
     ::rust::Str host,
     kj::Own<kj::AsyncIoStream> tunnel);
 
-// A Worker's `ByteStream` a container process's output goes to.
-using ExecOutput = capnp::ExplicitEndOutputStream;
-kj::Promise<void> exec_output_write(ExecOutput& output, ::rust::Slice<const uint8_t> data);
-kj::Promise<void> exec_output_end(kj::Own<ExecOutput> output);
-void exec_output_abort(ExecOutput& output, kj::Exception reason);
-
-// A container's client as the capability an actor holds.
-class ContainerCapability {
- public:
-  explicit ContainerCapability(rpc::Container::Client client): client(kj::mv(client)) {}
-
-  rpc::Container::Client client;
-};
-kj::Own<ContainerCapability> new_container_capability(
-    const WorkerFactory& factory, ::rust::Box<ContainerHandle> client);
+// A Worker's `ByteStream` that Rust writes: a container process's output or a tunnel's
+// downstream.
+using ByteStreamOutput = capnp::ExplicitEndOutputStream;
+kj::Rc<capnp::ClientHook> factory_byte_stream(
+    const WorkerFactory& factory, kj::Own<kj::AsyncIoStream> writer);
+kj::Own<ByteStreamOutput> factory_byte_stream_output(
+    const WorkerFactory& factory, kj::Rc<capnp::ClientHook> stream);
+kj::Promise<void> byte_stream_output_write(
+    ByteStreamOutput& output, ::rust::Slice<const uint8_t> data);
+kj::Promise<void> byte_stream_output_end(kj::Own<ByteStreamOutput> output);
+void byte_stream_output_abort(ByteStreamOutput& output, kj::Exception reason);
 
 void stamp_current_actor_cause(RequestMetadata& metadata);
 

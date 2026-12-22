@@ -24,7 +24,10 @@
 #endif
 
 #include <capnp/dynamic.h>
+#include <capnp/message.h>
 #include <capnp/schema.h>
+#include <kj/encoding.h>
+#include <kj/mutex.h>
 
 namespace workerd {
 
@@ -128,7 +131,8 @@ struct BootstrapState final: public jsg::BootstrapModules {
   kj::HashSet<kj::String> loading;
   // What nativeOps('bootstrap').getCompatFlags() returns: each compatibility enable-flag mapped to
   // whether it is set. runPostSnapshotBootstrap() sets it before main-post runs. Until then the
-  // main phase is running, which must not depend on the flags, so getCompatFlags() throws.
+  // main phase is running, which must not depend on the flags, so requirePostSnapshotPhase()
+  // throws, and with it getCompatFlags().
   kj::Maybe<jsg::JsRef<jsg::JsObject>> compatFlagsObj;
   jsg::JsRef<jsg::JsObject> autogatesObj;
   // The nativeOps() injected into every script.
@@ -143,6 +147,9 @@ struct BootstrapState final: public jsg::BootstrapModules {
   // In debug builds, the context as it was before the first script ran, until
   // runPostSnapshotBootstrap() has checked it. A context from a startup snapshot has none.
   kj::Maybe<PerIsolateBootstrapAudit> audit;
+  // The configuration `audit` checks, which runPostSnapshotBootstrap() records as audited once the
+  // check passes.
+  kj::String auditKey;
   // The primordials object, loaded before main and injected as a pseudo-global
   // into every script. Provides prototype-pollution-safe references to built-in
   // methods and constructors.
@@ -213,11 +220,8 @@ static void DefineLazyDataProperty(const v8::FunctionCallbackInfo<v8::Value>& ar
 static void GetCompatFlags(const v8::FunctionCallbackInfo<v8::Value>& args) {
   jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
     auto& js = jsg::Lock::from(args.GetIsolate());
-    auto& flags = JSG_REQUIRE_NONNULL(getBootstrapState(js).compatFlagsObj, Error,
-        "nativeOps('bootstrap').getCompatFlags() cannot be called in the main phase of the "
-        "per-isolate bootstrap, which must not depend on compatibility flags. Read them from "
-        "main-post onwards.");
-    return flags.getHandle(js);
+    requirePostSnapshotPhase(js, "nativeOps('bootstrap').getCompatFlags()"_kj);
+    return KJ_ASSERT_NONNULL(getBootstrapState(js).compatFlagsObj).getHandle(js);
   });
 }
 
@@ -665,9 +669,36 @@ kj::Maybe<jsg::Module::Reader> EmbedderBootstrap::tryGetScript(kj::StringPtr spe
   return kj::none;
 }
 
+namespace {
+
+// The configurations whose bootstrap has passed the audit in this process. Each is a key from
+// makeAuditKey().
+const kj::MutexGuarded<kj::HashSet<kj::String>>& getAuditedConfigurations() {
+  static const kj::MutexGuarded<kj::HashSet<kj::String>> audited;
+  return audited;
+}
+
+// Identifies what the bootstrap's scripts depend on: the autogates' states, the embedder's entry
+// point and the flags' canonical encoding in hex.
+kj::String makeAuditKey(
+    CompatibilityFlags::Reader flags, kj::Maybe<const EmbedderBootstrap&> embedder) {
+  auto gates = kj::heapString(util::getAutogateKeys().size());
+  for (auto i: kj::indices(util::getAutogateKeys())) {
+    gates[i] = util::Autogate::isEnabled(util::getAutogateKeys()[i]) ? '1' : '0';
+  }
+  kj::StringPtr entryPoint;
+  KJ_IF_SOME(e, embedder) {
+    entryPoint = e.getEntryPoint();
+  }
+  return kj::str(gates, ' ', entryPoint, ' ', kj::encodeHex(capnp::canonicalize(flags).asBytes()));
+}
+
+}  // namespace
+
 void runPerIsolateBootstrap(jsg::Lock& js,
     kj::Maybe<const EmbedderBootstrap&> embedder,
-    const jsg::ModuleSource* moduleSource) {
+    const jsg::ModuleSource* moduleSource,
+    kj::Maybe<CompatibilityFlags::Reader> auditFlags) {
   auto context = js.v8Context();
 
   // Get (or lazily build) the process-wide script lookup table.
@@ -692,7 +723,15 @@ void runPerIsolateBootstrap(jsg::Lock& js,
       restoreBootstrapState(js, allocateBootstrapState(js, scripts, embedder, moduleSource), bag);
     } else {
       auto state = allocateBootstrapState(js, scripts, embedder, moduleSource);
-      if (PerIsolateBootstrapAudit::ENABLED) state->audit.emplace(js);
+      KJ_IF_SOME(flags, auditFlags) {
+        if (PerIsolateBootstrapAudit::ENABLED) {
+          auto key = makeAuditKey(flags, embedder);
+          if (!getAuditedConfigurations().lockShared()->contains(key)) {
+            state->audit.emplace(js);
+            state->auditKey = kj::mv(key);
+          }
+        }
+      }
       bootstrapFromScripts(js, state);
     }
   }
@@ -727,6 +766,12 @@ void runPostSnapshotBootstrap(jsg::Lock& js, CompatibilityFlags::Reader flags) {
     KJ_IF_SOME(audit, state.audit) {
       audit.checkBuiltins(js);
       state.audit = kj::none;
+      // Recorded only once the check has passed, so that after a failure the next context with
+      // this configuration is audited too. Two contexts may have been audited at once.
+      {
+        auto audited = getAuditedConfigurations().lockExclusive();
+        if (!audited->contains(state.auditKey)) audited->insert(kj::mv(state.auditKey));
+      }
       // The record is a few hundred kilobytes, and a Worker's memory limit counts the pages the
       // heap grew by to hold it.
       js.v8Isolate->LowMemoryNotification();
@@ -739,6 +784,12 @@ void runPostSnapshotBootstrap(jsg::Lock& js, CompatibilityFlags::Reader flags) {
   JSG_CATCH(exception) {
     kj::throwException(js.exceptionToKj(kj::mv(exception)));
   }
+}
+
+void requirePostSnapshotPhase(jsg::Lock& js, kj::StringPtr op) {
+  JSG_REQUIRE(getBootstrapState(js).compatFlagsObj != kj::none, Error, op,
+      " cannot be called in the main phase of the per-isolate bootstrap, which must not depend on "
+      "compatibility flags. Call it from main-post onwards.");
 }
 
 void cleanupPerIsolateBootstrap(jsg::Lock& js, v8::Local<v8::Context> context) {

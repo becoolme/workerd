@@ -91,6 +91,12 @@ void reportExceptionToTailStream(tracing::TailStreamWriter& writer,
 }
 }  // namespace
 
+BaseTracer::BaseTracer() = default;
+
+BaseTracer::~BaseTracer() noexcept(false) {
+  selfRef->invalidate();
+}
+
 kj::Promise<kj::Own<Trace>> WorkerTracer::onComplete() {
   KJ_REQUIRE(completeFulfiller == kj::none, "onComplete() can only be called once");
 
@@ -236,12 +242,6 @@ void WorkerTracer::addSpanOpen(tracing::SpanId spanId,
 
   auto& tailStreamWriter = KJ_UNWRAP_OR_RETURN(maybeTailStreamWriter);
   auto& topLevelContext = KJ_ASSERT_NONNULL(topLevelInvocationSpanContext);
-  // Compose SpanOpen. An all-zero spanId is interpreted as having no spans above this one, thus we
-  // use the Onset spanId instead (taken from topLevelContext). We go to great lengths to rule out
-  // getting an all-zero spanId by chance (see SpanId::fromEntropy()), so this should be safe.
-  if (parentSpanId == tracing::SpanId::nullId) {
-    parentSpanId = topLevelContext.getSpanId();
-  }
   size_t spanNameSize = operationName.size();
   auto spanOpenContext = tracing::InvocationSpanContext(topLevelContext.getTraceId(),
       topLevelContext.getInvocationId(), parentSpanId, topLevelContext.getTraceFlags());
@@ -281,7 +281,7 @@ void WorkerTracer::addSpanClose(tracing::SpanEndData&& span, kj::Maybe<kj::Date>
 }
 
 void WorkerTracer::addSpanUpdate(tracing::SpanId spanId, tracing::SpanUpdate&& update) {
-  updateInvocationSpan(update);
+  updateInvocationSpan(spanId, update);
   if (maybeTailStreamWriter == kj::none) {
     return;
   }
@@ -370,7 +370,7 @@ void WorkerTracer::addSpanException(tracing::SpanId spanId,
   KJ_IF_SOME(s, stack) {
     stackPtr = s;
   }
-  recordInvocationSpanException(code, name, message, stackPtr);
+  recordInvocationSpanException(spanId, code, name, message, stackPtr);
   exportInvocationException(spanId, timestamp, name, message, stackPtr);
   if (pipelineLogLevel == PipelineLogLevel::NONE) {
     return;
@@ -645,10 +645,9 @@ void WorkerTracer::setReturn(
   }
 }
 
-void BaseTracer::setMakeUserRequestSpanFunc(MakeUserRequestSpanFunc func) {
-  KJ_ASSERT(
-      makeUserRequestSpanFunc == kj::none, "setMakeUserRequestSpanFunc can only be called once");
-  makeUserRequestSpanFunc = kj::mv(func);
+void BaseTracer::setUserSpanSubmitter(kj::Own<SpanSubmitter> submitter) {
+  KJ_ASSERT(userSpanSubmitter == kj::none, "setUserSpanSubmitter can only be called once");
+  userSpanSubmitter = kj::mv(submitter);
 }
 
 void WorkerTracer::setWorkerAttribute(kj::ConstString key, Span::TagValue value) {
@@ -658,7 +657,7 @@ void WorkerTracer::setWorkerAttribute(kj::ConstString key, Span::TagValue value)
 void WorkerTracer::addSpanAttribute(const tracing::InvocationSpanContext& context,
     kj::ConstString key,
     tracing::Attribute::Value value) {
-  setInvocationSpanAttribute(key, value);
+  setInvocationSpanAttribute(context.getSpanId(), key, value);
   if (pipelineLogLevel == PipelineLogLevel::NONE || maybeTailStreamWriter == kj::none) {
     return;
   }
@@ -700,7 +699,8 @@ void BaseTracer::startInvocationSpan(
   }
 }
 
-void BaseTracer::updateInvocationSpan(const tracing::SpanUpdate& update) {
+void BaseTracer::updateInvocationSpan(tracing::SpanId spanId, const tracing::SpanUpdate& update) {
+  if (spanId != SpanParent(invocationSpan).getSpanId()) return;
   KJ_SWITCH_ONEOF(update.info) {
     KJ_CASE_ONEOF(name, kj::ConstString) {
       invocationSpan.setOperationName(name.clone());
@@ -712,7 +712,8 @@ void BaseTracer::updateInvocationSpan(const tracing::SpanUpdate& update) {
 }
 
 void BaseTracer::setInvocationSpanAttribute(
-    const kj::ConstString& key, const tracing::Attribute::Value& value) {
+    tracing::SpanId spanId, const kj::ConstString& key, const tracing::Attribute::Value& value) {
+  if (spanId != SpanParent(invocationSpan).getSpanId()) return;
   // As user code's attributes on its own spans are (see api/tracing.c++).
   KJ_SWITCH_ONEOF(value) {
     KJ_CASE_ONEOF(s, kj::ConstString) {
@@ -745,11 +746,12 @@ void BaseTracer::setInvocationSpanAttribute(
   }
 }
 
-void BaseTracer::recordInvocationSpanException(const kj::Maybe<tracing::Exception::Code>& code,
+void BaseTracer::recordInvocationSpanException(tracing::SpanId spanId,
+    const kj::Maybe<tracing::Exception::Code>& code,
     kj::StringPtr name,
     kj::StringPtr message,
     kj::Maybe<kj::StringPtr> stack) {
-  if (!invocationSpan.isObserved()) return;
+  if (!invocationSpan.isObserved() || spanId != SpanParent(invocationSpan).getSpanId()) return;
   kj::Maybe<tracing::Exception::Code> codeCopy;
   KJ_IF_SOME(c, code) {
     KJ_SWITCH_ONEOF(c) {
@@ -779,8 +781,7 @@ void BaseTracer::recordInvocationLevelException(const tracing::InvocationSpanCon
     kj::StringPtr name,
     kj::StringPtr message,
     kj::Maybe<kj::StringPtr> stack) {
-  if (context.getSpanId() != SpanParent(invocationSpan).getSpanId()) return;
-  recordInvocationSpanException(kj::none, name, message, stack);
+  recordInvocationSpanException(context.getSpanId(), kj::none, name, message, stack);
 }
 
 void BaseTracer::exportInvocationLog(const tracing::InvocationSpanContext& context,
@@ -812,11 +813,19 @@ void BaseTracer::endInvocationSpan(
   invocationSpan.end();
 }
 
-SpanParent BaseTracer::makeUserRequestSpan(
-    tracing::TraceId traceId, kj::Maybe<tracing::TraceFlags> traceFlags) {
+SpanParent BaseTracer::makeUserRequestSpan(const tracing::InvocationSpanContext& context) {
   if (invocationSpan.isObserved() && invocationExportsSpans) return SpanParent(invocationSpan);
-  KJ_IF_SOME(func, makeUserRequestSpanFunc) {
-    return func(kj::mv(traceId), traceFlags);
+  KJ_IF_SOME(submitter, userSpanSubmitter) {
+    if (context.getSpanId() == tracing::SpanId::nullId) {
+      if (isPredictableModeForTest()) {
+        KJ_FAIL_ASSERT("makeUserRequestSpan called without a span id");
+      } else {
+        LOG_ERROR_PERIODICALLY("makeUserRequestSpan called without a span id");
+      }
+      return SpanParent(nullptr);
+    }
+    return SpanParent(kj::rc<UserSpanObserver>(kj::addRef(*submitter), context.getTraceId(),
+        context.getSpanId(), context.getTraceFlags()));
   } else {
     return SpanParent(nullptr);
   }
@@ -855,12 +864,13 @@ kj::Date SpanSubmitter::getTime() {
 }
 
 kj::Rc<SpanObserver> UserSpanObserver::newChild() {
-  return kj::rc<UserSpanObserver>(kj::addRef(*submitter), spanId, traceId, traceFlags);
+  return kj::rc<UserSpanObserver>(
+      kj::addRef(*submitter), traceId, submitter->makeSpanId(), traceFlags, spanId);
 }
 
 kj::Rc<SpanObserver> UserSpanObserver::newChildFromUserCode() {
-  return kj::rc<UserSpanObserver>(
-      kj::addRef(*submitter), spanId, traceId, traceFlags, /*fromUserCode=*/true);
+  return kj::rc<UserSpanObserver>(kj::addRef(*submitter), traceId, submitter->makeSpanId(),
+      traceFlags, spanId, /*fromUserCode=*/true);
 }
 
 kj::Maybe<tracing::SpanContext> UserSpanObserver::toSpanContext() {

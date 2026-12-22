@@ -119,9 +119,11 @@ capnp::ClientHook& mut(const capnp::ClientHook& hook) {
 }
 
 // A capnp server whose calls a Rust server handles.
-class RustServerAdapter final: public capnp::Capability::Server {
+class RustServerAdapter final: public CapabilityServer {
  public:
-  explicit RustServerAdapter(::rust::Box<RustServer> server): server(kj::mv(server)) {}
+  RustServerAdapter(::rust::Box<RustServer> server, uint64_t interfaceId)
+      : CapabilityServer(interfaceId),
+        server(kj::mv(server)) {}
 
   DispatchCallResult dispatchCall(uint64_t interfaceId,
       uint16_t methodId,
@@ -137,11 +139,13 @@ class RustServerAdapter final: public capnp::Capability::Server {
       return {kj::mv(exception), false, allowCancellation};
     }
 
+    // The params stay with the call until it completes, as a C++ server's do unless it calls
+    // releaseParams(). The Rust server drops its copy when its future completes, before the
+    // result reaches the caller, so without them a capability in the params could be released
+    // first: a caller that watches a capability it passed would see it go before the result.
     kj::Maybe<kj::Own<CxxMessage>> params;
-    KJ_IF_SOME(exception, kj::runCatchingExceptions([&]() {
-      KJ_DEFER(KJ_DTOR_CALL(hook.releaseParams()));
-      params = CxxMessage::copy(hook.getParams());
-    })) {
+    KJ_IF_SOME(exception,
+        kj::runCatchingExceptions([&]() { params = CxxMessage::copy(hook.getParams()); })) {
       // Copying params failed (e.g. traversal limit or corrupt wire pointer). Ask the generated
       // dispatch whether this method is `-> stream` so a failed stream call still breaks the
       // capability instead of letting queued calls continue.
@@ -342,9 +346,12 @@ kj::Maybe<kj::Rc<capnp::ClientHook>> message_get_cap(CxxMessage& message, size_t
   return message.getCap(index);
 }
 
-kj::Rc<capnp::ClientHook> new_rust_server_client(::rust::Box<RustServer> server) {
-  return capnp::ClientHook::from(
-      capnp::Capability::Client(kj::heap<RustServerAdapter>(kj::mv(server))));
+kj::Own<CapabilityServer> new_rust_server(::rust::Box<RustServer> server, uint64_t interfaceId) {
+  return kj::heap<RustServerAdapter>(kj::mv(server), interfaceId);
+}
+
+kj::Rc<capnp::ClientHook> server_into_client(kj::Own<CapabilityServer> server) {
+  return capnp::ClientHook::from(capnp::Capability::Client(kj::mv(server)));
 }
 
 void context_set_results(const capnp::CallContextHook& context, const RustMessage& results) {

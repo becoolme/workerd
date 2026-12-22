@@ -505,7 +505,8 @@ void WorkerdApi::compileModules(jsg::Lock& lockParam,
 
     KJ_IF_SOME(bundled, impl->bundledProcess) {
       modules->addBuiltinModule("workerd:bundled",
-          lockParam.alloc<BundledProcess>(kj::str(bundled.processId), bundled.clockSkew.addRef()),
+          lockParam.alloc<BundledProcess>(kj::str(bundled.processId), bundled.clockSkew.addRef(),
+              bundled.blobCacheBytes.addRef()),
           jsg::ModuleRegistry::Type::BUILTIN);
     }
   });
@@ -614,9 +615,8 @@ static v8::Local<v8::Value> createBindingValue(JsgWorkerdIsolate::Lock& lock,
           api::newServiceStub(lock, api::stubkind::Loopback{global.getLoopbackServiceStub()}));
 
     case Global::KV_NAMESPACE:
-      return lock.wrap(context,
-          lock.alloc<api::KvNamespace>(kj::str(global.getName()),
-              kj::Array<api::KvNamespace::AdditionalHeader>{}, global.getKvNamespace()));
+      return api::newKvNamespaceBinding(lock, kj::str(global.getName()),
+          kj::Array<api::KvNamespace::AdditionalHeader>{}, global.getKvNamespace());
 
     case Global::R2_BUCKET: {
       auto r2 = global.getR2Bucket();
@@ -958,9 +958,10 @@ kj::Arc<jsg::modules::ModuleRegistry> WorkerdApi::newWorkerdModuleRegistry(
       bundledBuilder.addSynthetic(kBundledSpecifier,
           jsg::modules::Module::newJsgObjectModuleHandler<BundledProcess,
               JsgWorkerdIsolate_TypeWrapper>(
-              [processId = kj::str(bundled.processId), clockSkew = bundled.clockSkew.addRef()](
-                  jsg::Lock& js) mutable {
-        return js.alloc<BundledProcess>(kj::str(processId), clockSkew.addRef());
+              [processId = kj::str(bundled.processId), clockSkew = bundled.clockSkew.addRef(),
+                  blobCacheBytes = bundled.blobCacheBytes.addRef()](jsg::Lock& js) mutable {
+        return js.alloc<BundledProcess>(
+            kj::str(processId), clockSkew.addRef(), blobCacheBytes.addRef());
       }));
       builder.add(bundledBuilder.finish());
     }

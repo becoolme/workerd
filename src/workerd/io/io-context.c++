@@ -310,8 +310,10 @@ IoContext::IncomingRequest::IoContext_IncomingRequest(kj::Own<IoContext> context
     kj::Maybe<tracing::InvocationSpanContext> maybeTriggerInvocationSpan,
     kj::Maybe<kj::Own<AccessInfo>> accessInfo,
     kj::Maybe<kj::Rc<IoChannelFactory::SelfTokenFactory>> selfTokenFactory,
-    kj::Maybe<kj::String> clientAddress)
+    kj::Maybe<kj::String> clientAddress,
+    kj::Maybe<SocketTlsInfo> clientTls)
     : clientAddress(kj::mv(clientAddress)),
+      clientTls(kj::mv(clientTls)),
       context(kj::mv(contextParam)),
       metrics(kj::mv(metricsParam)),
       workerTracer(kj::mv(workerTracer)),
@@ -387,9 +389,7 @@ void IoContext::IncomingRequest::delivered(kj::StringPtr eventType,
   // IoContext's delete queue) are safe: user-tracing SpanSubmitters hold only a
   // BaseTracer::WeakRef, so they cannot extend tracer lifetime.
   KJ_IF_SOME(workerTracer, workerTracer) {
-    auto& invCtx = getInvocationSpanContext();
-    rootUserTraceSpan =
-        workerTracer->makeUserRequestSpan(invCtx.getTraceId(), invCtx.getTraceFlags());
+    rootUserTraceSpan = workerTracer->makeUserRequestSpan(getInvocationSpanContext());
   }
 
   KJ_IF_SOME(a, context->actor) {

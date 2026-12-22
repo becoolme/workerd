@@ -17,6 +17,7 @@
 #include <workerd/api/filesystem-bootstrap.h>
 #include <workerd/api/global-scope.h>
 #include <workerd/api/navigator-bootstrap.h>
+#include <workerd/api/per-isolate-bootstrap.h>
 #include <workerd/api/performance-bootstrap.h>
 #include <workerd/api/request-io.h>
 #include <workerd/api/scheduler-bootstrap.h>
@@ -654,6 +655,20 @@ static void GetPrivateSymbol(const v8::FunctionCallbackInfo<v8::Value>& args) {
   });
 }
 
+// A new V8 private symbol with no name (v8::Private::New), handed over as GetPrivateSymbol()
+// hands over a named one. Unlike a named one, no other code can reach it by name: only code
+// given the key can read or write its slot. A key a module keeps survives a startup snapshot
+// together with the objects it was set on.
+static void NewPrivateSymbol(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
+    auto& js = jsg::Lock::from(args.GetIsolate());
+    v8::Local<v8::String> slot = js.strIntern("key"_kj);
+    auto holder = v8::ObjectTemplate::New(js.v8Isolate);
+    holder->Set(slot, v8::Private::New(js.v8Isolate));
+    return jsg::check(jsg::check(holder->NewInstance(js.v8Context()))->Get(js.v8Context(), slot));
+  });
+}
+
 // The structured clone of a value, backing the TypeScript structuredClone(). The
 // second argument is undefined or an array of the objects to transfer, which the
 // caller converts from the options; serialization rejects an element that is not
@@ -708,6 +723,17 @@ static void GlobalGetInstance(const v8::FunctionCallbackInfo<v8::Value>& args) {
   jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
     auto& js = jsg::Lock::from(args.GetIsolate());
     return js.allocWrapped<T>();
+  });
+}
+
+// nativeOps('globals').getGlobalNestedTypes(). JSG builds the classes of GlobalNestedTypes
+// according to the compatibility flags, so this throws in the main phase of the bootstrap, as
+// getCompatFlags() does.
+static void GlobalGetGlobalNestedTypes(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
+    auto& js = jsg::Lock::from(args.GetIsolate());
+    requirePostSnapshotPhase(js, "nativeOps('globals').getGlobalNestedTypes()"_kj);
+    return js.allocWrapped<api::GlobalNestedTypes>();
   });
 }
 
@@ -1007,6 +1033,7 @@ void initializeUtil(jsg::Lock& js, jsg::JsObject ops) {
       getFastMethod(js, MarkPromiseHandled, &fast_mark_promise_handled_));
   setNativeOp(js, ops, "getApiSymbol"_kj, GetApiSymbol);
   setNativeOp(js, ops, "getPrivateSymbol"_kj, GetPrivateSymbol);
+  setNativeOp(js, ops, "newPrivateSymbol"_kj, NewPrivateSymbol);
   setNativeOp(js, ops, "queueReaction"_kj, QueueReaction);
   setNativeOp(js, ops, "reportError"_kj, ReportError);
 }
@@ -1023,6 +1050,7 @@ void initializeGlobals(jsg::Lock& js, jsg::JsObject ops) {
   setNativeOp(js, ops, "getPerformance"_kj, GlobalGetPerformance);
   setNativeOp(js, ops, "getBuffer"_kj, GlobalGetBuffer);
   setNativeOp(js, ops, "getProcess"_kj, GlobalGetProcess);
+  setNativeOp(js, ops, "getGlobalNestedTypes"_kj, GlobalGetGlobalNestedTypes);
 }
 
 constexpr NativeOps NATIVE_OPS[] = {

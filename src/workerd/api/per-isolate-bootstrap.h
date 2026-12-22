@@ -86,11 +86,19 @@ class EmbedderBootstrap {
 // `moduleSource`, if given, provides the storage V8 reads the scripts' source from, in place of
 // the compiled-in bytes; see jsg/module-source.h.
 //
+// `auditFlags`, if given, are the flags runPostSnapshotBootstrap() will be passed. In a debug
+// build, a context built from scratch is then audited: runPostSnapshotBootstrap() fails if the
+// scripts changed a built-in or a global they may not (see per-isolate-bootstrap-audit.h). The
+// scripts do the same in every context with the same flags, embedder and autogates, so once one
+// such context has passed the audit, the process audits no other. That keeps the audit's cost,
+// about 80 ms per context in a debug build, from adding up in a test that creates many isolates.
+//
 // Throws kj::Exception on failure (compilation errors, missing scripts, cycles).
 // This is fatal for isolate creation since these are runtime-owned scripts.
 void runPerIsolateBootstrap(jsg::Lock& js,
     kj::Maybe<const EmbedderBootstrap&> embedder = kj::none,
-    const jsg::ModuleSource* moduleSource = nullptr);
+    const jsg::ModuleSource* moduleSource = nullptr,
+    kj::Maybe<CompatibilityFlags::Reader> auditFlags = kj::none);
 
 // Runs the post-snapshot phase, on the context runPerIsolateBootstrap() set up: workerd's
 // "main-post" script, which installs what depends on compatibility flags, then the embedder's
@@ -101,6 +109,11 @@ void runPerIsolateBootstrap(jsg::Lock& js,
 //
 // Throws kj::Exception on failure, as runPerIsolateBootstrap() does.
 void runPostSnapshotBootstrap(jsg::Lock& js, CompatibilityFlags::Reader flags);
+
+// Throws a JavaScript Error unless runPostSnapshotBootstrap() has started on the current context.
+// A native op whose result depends on compatibility flags calls this first, so that nothing in
+// the main phase can call it. `op` names the op in the error message.
+void requirePostSnapshotPhase(jsg::Lock& js, kj::StringPtr op);
 
 // Cleans up the per-isolate bootstrap state stored in the context's embedder data.
 // Must be called before the context is destroyed (e.g., from disposeContext()).

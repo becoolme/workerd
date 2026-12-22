@@ -14,7 +14,6 @@
 #include <workerd/api/streams/identity-transform-stream.h>
 #include <workerd/api/streams/readable.h>
 #include <workerd/io/features.h>
-#include <workerd/io/io-channels.h>
 
 #include <capnp/compat/json.h>
 #include <capnp/message.h>
@@ -26,48 +25,9 @@
 #include <regex>
 
 namespace workerd::api::public_beta {
-kj::Own<kj::HttpClient> r2GetClient(
-    IoContext& context, uint subrequestChannel, R2UserTracing user) {
-  TraceContext traceContext = context.makeUserTraceSpan(user.op);
-  traceContext.setTag("rpc.service"_kjc, "r2"_kjc);
-  traceContext.setTag(user.method.key, user.method.value);
-  KJ_IF_SOME(b, user.bucket) {
-    traceContext.setTag("cloudflare.r2.bucket"_kjc, b);
-  }
-  KJ_IF_SOME(tag, user.extraTag) {
-    traceContext.setTag(tag.key, tag.value);
-  }
-
-  // TODO(o11y): Attach trace context to awaitIo call to match operation lifetime better?
-  // Until then it lives as long as the client, so no awaitIo() may adopt it.
-  traceContext.detachAsync();
-  return context.getHttpClient(subrequestChannel, true, kj::none, traceContext)
-      .attach(kj::mv(traceContext));
-}
 
 kj::Own<kj::HttpClient> R2Bucket::getHttpClient(IoContext& context, TraceContext& traceContext) {
-  KJ_SWITCH_ONEOF(clientChannel) {
-    KJ_CASE_ONEOF(channel, uint) {
-      return context.getHttpClient(channel, true, kj::none, traceContext);
-    }
-    KJ_CASE_ONEOF(channel, IoOwn<IoChannelFactory::SubrequestChannel>) {
-      auto worker = context.getSubrequest(
-          [&](TraceContext& tracing, IoChannelFactory&) {
-        return channel->startRequest({
-          .cfBlobJson = kj::none,
-          .parentSpan = tracing.getInternalSpanParent(),
-          .userSpanParent = tracing.getUserSpanParent(),
-        });
-      },
-          {
-            .inHouse = true,
-            .wrapMetrics = false,
-            .existingTraceContext = traceContext,
-          });
-      return asHttpClient(kj::mv(worker));
-    }
-  }
-  KJ_UNREACHABLE;
+  return clientChannel.getHttpClient(context, traceContext);
 }
 
 TraceContext R2Bucket::makeR2TraceContext(kj::LiteralStringConst spanName,
@@ -584,20 +544,7 @@ jsg::Promise<kj::Maybe<jsg::Ref<R2Bucket::HeadResult>>> R2Bucket::head(jsg::Lock
 
 // Retrieves the RPC method with name methodName.
 jsg::Ref<JsRpcProperty> R2Bucket::getRpcMethod(jsg::Lock& js, kj::StringPtr methodName) {
-  auto fetcher = [&]() -> ServiceStub {
-    KJ_SWITCH_ONEOF(clientChannel) {
-      KJ_CASE_ONEOF(channel, uint) {
-        return newServiceStub(
-            js, ServiceTarget(channel, ServiceTarget::RequiresHostAndProtocol::NO, InHouse::YES));
-      }
-      KJ_CASE_ONEOF(channel, IoOwn<IoChannelFactory::SubrequestChannel>) {
-        return newServiceStub(js,
-            ServiceTarget(IoContext::current().addObject(kj::addRef(*channel)),
-                ServiceTarget::RequiresHostAndProtocol::NO, InHouse::YES));
-      }
-    }
-    KJ_UNREACHABLE;
-  }();
+  auto fetcher = clientChannel.newServiceStub(js);
 
   // getRpcMethodInternal skips the `rpc` compatibility gate, which matters because R2 bindings must
   // keep working on compat dates older than that flag. The lookup is lazy and never fails for a
@@ -814,14 +761,8 @@ jsg::Ref<R2Bucket> R2Bucket::deserialize(
   auto& cap = KJ_REQUIRE_NONNULL(frankenvalueHandler.get(deserializer.readRawUint32()),
       "serialized R2Bucket had invalid cap table index");
 
-  KJ_IF_SOME(channel, kj::tryDowncast<IoChannelFactory::SubrequestChannel>(cap)) {
-    // Decoding dynamic ctx.props: the cap is a live subrequest channel.
-    return js.alloc<R2Bucket>(FeatureFlags(workerd::FeatureFlags::get(js)),
-        IoContext::current().addObject(channel.addRef()));
-  } else KJ_IF_SOME(channel, kj::tryDowncast<IoChannelCapTableEntry>(cap)) {
-    // Decoding dynamic isolate env: the cap is a numbered I/O channel.
-    return js.alloc<R2Bucket>(workerd::FeatureFlags::get(js),
-        channel.getChannelNumber(IoChannelCapTableEntry::Type::SUBREQUEST));
+  KJ_IF_SOME(channel, BindingChannel::tryFromCap(cap)) {
+    return js.alloc<R2Bucket>(FeatureFlags(workerd::FeatureFlags::get(js)), kj::mv(channel));
   } else {
     KJ_FAIL_REQUIRE("R2Bucket capability in Frankenvalue is not a SubrequestChannel?");
   }
@@ -1144,8 +1085,8 @@ jsg::Promise<kj::Maybe<jsg::Ref<R2Bucket::HeadResult>>> R2Bucket::put(jsg::Lock&
     kj::StringPtr components[1];
     auto path = fillR2Path(components, adminBucket);
     auto client = getHttpClient(context, traceContext);
-    auto promise = doR2HTTPPutRequest(
-        js, kj::mv(client), kj::mv(value), kj::none, kj::mv(requestJson), path, jwt);
+    auto promise =
+        doR2HTTPPutRequest(js, kj::mv(client), kj::mv(value), kj::mv(requestJson), path, jwt);
 
     return context.awaitIo(js, kj::mv(promise),
         [sentHttpMetadata = kj::mv(sentHttpMetadata),
@@ -1256,8 +1197,7 @@ jsg::Promise<jsg::Ref<R2MultipartUpload>> R2Bucket::createMultipartUpload(jsg::L
     kj::StringPtr components[1];
     auto path = fillR2Path(components, adminBucket);
     auto client = getHttpClient(context, traceContext);
-    auto promise =
-        doR2HTTPPutRequest(js, kj::mv(client), kj::none, kj::none, kj::mv(requestJson), path, jwt);
+    auto promise = doR2HTTPPutRequest(js, kj::mv(client), kj::none, kj::mv(requestJson), path, jwt);
 
     return context.awaitIo(js, kj::mv(promise),
         [&errorType, key = kj::mv(key), weakThis = JSG_THIS_WEAK(js),
@@ -1319,8 +1259,7 @@ jsg::Promise<void> R2Bucket::delete_(jsg::Lock& js,
     kj::StringPtr components[1];
     auto path = fillR2Path(components, adminBucket);
     auto client = getHttpClient(context, traceContext);
-    auto promise =
-        doR2HTTPPutRequest(js, kj::mv(client), kj::none, kj::none, kj::mv(requestJson), path, jwt);
+    auto promise = doR2HTTPPutRequest(js, kj::mv(client), kj::none, kj::mv(requestJson), path, jwt);
 
     return context.awaitIo(js, kj::mv(promise),
         [&errorType, traceContext = kj::mv(traceContext)](
@@ -1937,8 +1876,8 @@ kj::ArrayPtr<kj::StringPtr> fillR2Path(
 }
 
 kj::Maybe<kj::Own<jsg::Wrappable>> R2Bucket::snapshotClone() const {
-  KJ_IF_SOME(channel, clientChannel.tryGet<uint>()) {
-    return ownAsWrappable(kj::refcounted<R2Bucket>(snapshot_clone_tag_t{}, *this, channel));
+  KJ_IF_SOME(number, clientChannel.tryGetNumber()) {
+    return ownAsWrappable(kj::refcounted<R2Bucket>(snapshot_clone_tag_t{}, *this, number));
   }
   return kj::none;
 }

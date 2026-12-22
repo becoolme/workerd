@@ -8,13 +8,13 @@
 #include <workerd/io/io-context.h>
 #include <workerd/io/on-hibernate-event.h>
 #include <workerd/io/trace-stream.h>
+#include <workerd/io/tracer-test-util.h>
 #include <workerd/io/tracer.h>
 #include <workerd/io/worker.h>
 #include <workerd/tests/test-fixture.h>
 
 #include <capnp/compat/byte-stream.h>
 #include <capnp/compat/http-over-capnp.h>
-#include <capnp/message.h>
 #include <kj/async.h>
 #include <kj/test.h>
 
@@ -97,12 +97,12 @@ KJ_TEST("request trace scopes capture both roots and restore enclosing tracing a
           kj::Array<kj::String>(), kj::none, ExecutionModel::STATELESS);
       auto workerTracer =
           kj::rc<WorkerTracer>(kj::none, kj::mv(trace), PipelineLogLevel::NONE, kj::none, kj::none);
-      workerTracer->setMakeUserRequestSpanFunc(
-          [](tracing::TraceId, kj::Maybe<tracing::TraceFlags>) { return traceScopeParent(22); });
+      workerTracer->setUserSpanSubmitter(kj::refcounted<NullSpanSubmitter>(tracing::SpanId(0x77)));
       tracer = kj::Rc<BaseTracer>(kj::mv(workerTracer));
     }
     auto request = fixture.newUndeliveredIncomingRequest(*context, kj::mv(tracer));
     request->delivered();
+    auto expectedUserSpanId = request->getInvocationSpanContext().getSpanId().getId();
     fixture.enterContext(*request, [&](const TestFixture::Environment& env) {
       auto key = kj::arc<jsg::AsyncContextFrame::StorageKey>();
       jsg::AsyncContextFrame::StorageScope storageScope(
@@ -116,7 +116,7 @@ KJ_TEST("request trace scopes capture both roots and restore enclosing tracing a
         auto userParent = context->getCurrentUserTraceSpan();
         KJ_EXPECT(userParent.isObserved() == observeUser);
         if (observeUser) {
-          KJ_EXPECT(traceScopeSpanId(kj::mv(userParent)) == 22);
+          KJ_EXPECT(traceScopeSpanId(kj::mv(userParent)) == expectedUserSpanId);
         }
         auto& current = KJ_ASSERT_NONNULL(jsg::AsyncContextFrame::current(env.js));
         auto value = KJ_ASSERT_NONNULL(current.get(*key)).getHandle(env.js);
@@ -632,15 +632,11 @@ KJ_TEST("cancelPendingWorkForHibernation() logs a throwing destructor and keeps 
 
 // Constructs the fixture's actor from `source`, a Durable Object class with an onHibernate
 // handler that appends to `globalThis.events`, then calls `body`. The fixture is set up with
-// `params`, apart from its feature flags, module and actor, which this sets.
+// `params`, apart from its module and actor, which this sets.
 void withOnHibernateActor(kj::StringPtr source,
     kj::StringPtr actorId,
     kj::FunctionParam<void(TestFixture&, IoContext&, Worker::Actor&)> body,
     TestFixture::SetupParams params = {}) {
-  capnp::MallocMessageBuilder flagsMessage;
-  auto flags = flagsMessage.initRoot<CompatibilityFlags>();
-  flags.setWorkerdExperimental(true);
-  params.featureFlags = flags.asReader();
   params.mainModuleSource = source;
   params.actorId = Worker::Actor::Id(kj::str(actorId));
   params.actorClassName = "default"_kj;

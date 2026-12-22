@@ -227,7 +227,7 @@ impl Cluster {
     pub(crate) fn over(bucket: Bucket, setup: Setup) -> Rc<Self> {
         let timing = setup.timing;
         Self::with(bucket.clone(), setup, |registry| {
-            Lessee::Here(Keeper::new(bucket, Rc::clone(registry), timing))
+            Lessee::Here(Box::new(Keeper::new(bucket, Rc::clone(registry), timing)))
         })
     }
 
@@ -551,7 +551,10 @@ impl Cluster {
     /// The MAC a peer call carries. The cluster key is used only through
     /// labelled derivations, so no two uses share a key: this, with each
     /// message labelled, and the channel token key.
-    pub fn mac(&self, data: &[u8]) -> Vec<u8> {
+    ///
+    /// # Errors
+    /// Returns an error if `BoringSSL` cannot compute the MAC.
+    pub fn mac(&self, data: &[u8]) -> std::io::Result<Vec<u8>> {
         hmac_sha256(&self.key, data)
     }
 }
@@ -595,6 +598,13 @@ impl Cluster {
             tokio::time::sleep(TIER_INTERVAL).await;
             self.tier().await;
         }
+    }
+
+    /// Updates the `namespace_hash` values configured on this instance and
+    /// wakes the lease loop to publish them so peers only assign it dead-node
+    /// alarms for namespaces it serves.
+    pub fn publish_namespaces(&self, namespaces: Vec<String>) {
+        self.lessee.publish_namespaces(namespaces);
     }
 
     /// Stops claiming before the claim reaches the bucket. The lease is
