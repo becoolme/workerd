@@ -1,0 +1,122 @@
+name: OF test
+
+# Runs the tests that cover the fork's patches. `OF build` only compiles and smoke-tests the
+# release binary, so without this job the fork's own tests (limits, loader quotas, the Rust
+# server crate) never run in CI.
+#
+# - pull_request: on changes to the files the fork patches most.
+# - workflow_dispatch: run by hand, e.g. after a sync PR lands on `of`.
+#
+# The test config differs from the release config, so a cold run is a full build of the
+# test targets (an hour or more); the disk cache keeps later runs to minutes.
+
+on:
+  pull_request:
+    branches: [of]
+    paths:
+      - 'src/workerd/server/**'
+      - 'src/workerd/io/limit-enforcer.h'
+      - 'src/workerd/io/io-context.*'
+      - 'src/workerd/io/worker-interface.*'
+      - 'src/workerd/api/tests/worker-loader-*'
+      - '.github/workflows/of-test.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: of-test-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  BAZELISK_VERSION: v1.30.0
+
+jobs:
+  test:
+    name: test (linux-x64)
+    runs-on: ubuntu-24.04
+    # A PR opened by the sync bot arrives as `github-actions[bot]` and its run is parked in
+    # `action_required`; dispatch this workflow by hand instead.
+    if: github.event_name != 'pull_request' || github.actor != 'github-actions[bot]'
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          show-progress: false
+
+      # Same cleanup as `OF build`: the preinstalled toolchains leave too little disk.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL /usr/local/lib/node_modules /opt/az /usr/lib/heroku \
+            /usr/local/lib/android
+          {
+            echo "ANDROID_HOME="
+            echo "ANDROID_SDK_ROOT="
+          } >> "$GITHUB_ENV"
+          df -h /
+
+      # Ubuntu pipes core dumps to apport, which runs even under RLIMIT_CORE=0; a process that
+      # SIGQUIT ends then outlives the REPL terminal test's 10 s deadline. Plain `core` files
+      # obey the limit.
+      - name: Disable apport core dumps
+        run: echo core | sudo tee /proc/sys/kernel/core_pattern
+
+      - name: Install Bazelisk
+        run: |
+          set -euo pipefail
+          url="https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}"
+          curl -fsSL -o /tmp/bazelisk "${url}/bazelisk-linux-amd64"
+          curl -fsSL -o /tmp/bazelisk.sha256 "${url}/bazelisk-linux-amd64.sha256"
+          (cd /tmp && echo "$(awk '{print $1}' bazelisk.sha256)  bazelisk" | shasum -a 256 -c -)
+          sudo install -m 0755 /tmp/bazelisk /usr/local/bin/bazel
+          bazel version | head -3
+
+      # Restore and save separately: `actions/cache` skips the save when the job fails, and a
+      # failing test would then leave the next run cold.
+      - name: Restore Bazel cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/bazel-disk-cache
+          key: bazel-test-${{ runner.os }}-linux-x64-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'build/ci.bazelrc') }}
+          restore-keys: |
+            bazel-test-${{ runner.os }}-linux-x64-
+
+      # The server package holds the fork's limit enforcers, the Rust server crate and its
+      # tests (bindings, config, loader quotas) and upstream's memory-limit tests, which now
+      # back the fork's `limits.memoryMb`. The loader tests cover the fork's dynamic-Worker
+      # limits and `maxWorkers`.
+      - name: Test
+        run: |
+          set -euo pipefail
+          bazel test \
+            --config=ci-disable-benchmarks \
+            --disk_cache="$HOME/bazel-disk-cache" \
+            --jobs=4 \
+            --keep_going \
+            --test_output=errors \
+            --test_summary=terse \
+            --show_progress_rate_limit=30 \
+            -- \
+            //src/workerd/server/... \
+            //src/workerd/api/tests:worker-loader-of-limits-test@ \
+            //src/workerd/api/tests:worker-loader-quota-test@ \
+            //src/workerd/api/tests:worker-loader-limits-test@
+
+      - name: Trim Bazel cache
+        if: always()
+        run: |
+          if [ -d "$HOME/bazel-disk-cache" ]; then
+            find "$HOME/bazel-disk-cache" -size +100M -type f -delete || true
+            du -sh "$HOME/bazel-disk-cache" || true
+          fi
+
+      - name: Save Bazel cache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: ~/bazel-disk-cache
+          key: bazel-test-${{ runner.os }}-linux-x64-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel', 'build/ci.bazelrc') }}-${{ github.run_id }}
