@@ -728,12 +728,14 @@ class StartupJsScope final {
       kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime,
       kj::Duration start,
       kj::Own<OfInvocationLimitState> invocation,
-      OfLimitWatchdog::Token token)
+      OfLimitWatchdog::Token token,
+      kj::Duration budget)
       : state(kj::mv(state)),
         limitErrorOrTime(limitErrorOrTime),
         start(start),
         invocation(kj::mv(invocation)),
-        token(token) {}
+        token(token),
+        budget(budget) {}
 
   ~StartupJsScope() noexcept(false) {
     OfLimitWatchdog::instance().finishTurn(token);
@@ -748,7 +750,7 @@ class StartupJsScope final {
     // inspector path runs JS after a startup failure).
     state->cancelPendingLimitTerminations();
 
-    if (invocation->cpuExceeded() || elapsed >= OF_STARTUP_CPU_BUDGET) {
+    if (invocation->cpuExceeded() || elapsed >= budget) {
       limitErrorOrTime = ofStartupCpuLimitException();
       return;
     }
@@ -764,20 +766,21 @@ class StartupJsScope final {
   kj::Duration start;
   kj::Own<OfInvocationLimitState> invocation;
   OfLimitWatchdog::Token token;
+  kj::Duration budget;
 };
 
 }  // namespace
 
 kj::Own<void> OfIsolateLimitEnforcer::enterStartupScope(
-    kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const {
+    kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime, kj::Duration budget) const {
   // Fail closed: a startup budget that cannot be measured must not silently run unbounded.
   KJ_IF_SOME(start, OfLimitWatchdog::currentThreadCpu()) {
     auto invocation = kj::atomicRefcounted<OfInvocationLimitState>(kj::atomicAddRef(*state));
-    auto token = OfLimitWatchdog::instance().registerTurn(
-        kj::atomicAddRef(*invocation), start, OF_STARTUP_CPU_BUDGET);
+    auto token =
+        OfLimitWatchdog::instance().registerTurn(kj::atomicAddRef(*invocation), start, budget);
     if (token.valid) {
       return kj::heap<StartupJsScope>(
-          kj::atomicAddRef(*state), limitErrorOrTime, start, kj::mv(invocation), token);
+          kj::atomicAddRef(*state), limitErrorOrTime, start, kj::mv(invocation), token, budget);
     }
   }
 
@@ -792,13 +795,15 @@ kj::Own<void> OfIsolateLimitEnforcer::enterStartupScope(
 kj::Own<void> OfIsolateLimitEnforcer::enterStartupJs(
     jsg::Lock& lock, kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const {
   auto innerScope = inner->enterStartupJs(lock, limitErrorOrTime);
-  return combineScopes(kj::mv(innerScope), enterStartupScope(limitErrorOrTime));
+  return combineScopes(
+      kj::mv(innerScope), enterStartupScope(limitErrorOrTime, OF_STARTUP_CPU_BUDGET));
 }
 
 kj::Own<void> OfIsolateLimitEnforcer::enterStartupPython(
     jsg::Lock& lock, kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const {
   auto innerScope = inner->enterStartupPython(lock, limitErrorOrTime);
-  return combineScopes(kj::mv(innerScope), enterStartupScope(limitErrorOrTime));
+  return combineScopes(
+      kj::mv(innerScope), enterStartupScope(limitErrorOrTime, OF_PYTHON_STARTUP_CPU_BUDGET));
 }
 
 kj::Own<void> OfIsolateLimitEnforcer::enterDynamicImportJs(
