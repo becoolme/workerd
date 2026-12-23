@@ -32,6 +32,13 @@ Custom Bazel rules (`wd_*` macros) for C++, TypeScript, Rust, Cap'n Proto, and t
 - Variant generation controllable per-test via `generate_*_variant` booleans
 - `BUILD.*` files: overlay build files for third-party deps (sqlite3, zlib, simdutf, pyodide, wpt)
 
+## WHAT CLANG-TIDY LINTS
+
+`tools/cross/lint.sh` lints what ships. `//tools/clang-tidy:released` (a `clang_tidy_lint`
+target, see `build/tools/clang_tidy/lint_rule.bzl`) starts from the released binary and follows
+its dependencies, so a file is linted only if the binary is built from it; tests and test-only
+targets are never linted. To lint any other target, name it: `just clang-tidy <target>`.
+
 ## CLANG-TIDY PLUGIN
 
 `//tools/clang-tidy:workerd-lint` builds a shared-object clang-tidy plugin
@@ -144,6 +151,26 @@ To run a filtered check everywhere during development:
 ```bash
 bazel build --config=clang-tidy-unsafe-continuation-capture //src/...
 ```
+
+### Slow files
+
+clang-tidy runs all of a file's checks in one process. Where a few checks each take longer on a
+file than parsing it does, `CHECK_SPLITS` in `build/tools/clang_tidy/check_splits.bzl` gives
+groups of the file's checks an action each, and one more to the checks in no group, which Bazel
+runs in parallel:
+
+```python
+CHECK_SPLITS = {
+    "src/workerd/server/workerd-api.c++": [
+        ["bugprone-use-after-move", "workerd-use-after-move", "clang-analyzer-*"],
+    ],
+}
+```
+
+Every check that the file's configuration enables still runs exactly once. Each action parses
+the file again, so a split only pays for a file on which a group takes longer than the parse;
+the comment in `check_splits.bzl` says how to measure that. Test:
+`//tools/clang-tidy:split-checks-test`.
 
 ## DEPENDENCY MANAGEMENT
 
