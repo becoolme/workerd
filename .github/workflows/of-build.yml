@@ -117,6 +117,21 @@ jobs:
           } >> "$GITHUB_ENV"
           df -h /
 
+      # bindgen (boring-sys's build script) asks clang-sys for a `clang` on PATH and adds that
+      # compiler's own header search paths to the hermetic toolchain's. The runner image ships
+      # clang-16/17/18 in /usr/bin, and mixing its resource headers into the Bazel sysroot
+      # breaks `#include <stdint.h>` ("unknown type name 'uint32_t'"). Upstream never sees this
+      # because its Linux builds run remotely without a host clang. Removing the host clang
+      # is enough: the build itself only uses the toolchains_llvm compiler.
+      - name: Remove host clang
+        if: matrix.os == 'linux'
+        run: |
+          sudo rm -f /usr/bin/clang /usr/bin/clang++ /usr/bin/clang-[0-9]* /usr/bin/clang++-[0-9]* \
+            /usr/bin/llvm-config /usr/bin/llvm-config-[0-9]* /usr/local/bin/clang*
+          if command -v clang >/dev/null || command -v llvm-config >/dev/null; then
+            echo "::error::host clang still on PATH"; exit 1
+          fi
+
       - name: Install Bazelisk
         run: |
           set -euo pipefail

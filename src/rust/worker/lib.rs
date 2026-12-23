@@ -127,9 +127,8 @@ pub trait Interface: kj::http::Service {
         not_supported(event).await
     }
 
-    /// Convert `self` into the structure suitable for passing to C++ through FFI layer
-    /// To obtain `workerd::WorkerInterface` on C++ side finish wrapping with `fromRust()`
-    /// call defined in `bridge.h`.
+    /// Convert `self` into the structure suitable for passing to C++ through the FFI layer. To get
+    /// a C++ `workerd::WorkerInterface` instead, call [`Interface::into_kj`].
     fn into_ffi(self) -> Box<ffi::Wrapper>
     where
         Self: Sized + 'static,
@@ -169,6 +168,9 @@ pub struct AlarmResult {
     pub retry_counts_against_limit: bool,
     pub outcome: EventOutcome,
     pub error_description: Option<String>,
+    /// Whether this delivery waited for another delivery of the alarm for the same scheduled
+    /// time, rather than running the handler itself.
+    pub deduplicated: bool,
 }
 
 impl AlarmResult {
@@ -192,6 +194,7 @@ impl From<AlarmOutcome> for AlarmResult {
             retry_counts_against_limit: outcome.retry_counts_against_limit,
             outcome: outcome.outcome,
             error_description: None,
+            deduplicated: false,
         }
     }
 }

@@ -20,6 +20,8 @@ use std::path::PathBuf;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use capnp::message::ReaderOptions;
@@ -81,7 +83,11 @@ use crate::otlp_export::OtlpExporter;
 use crate::services::DiskDirectoryService;
 use crate::services::assets::Assets;
 use crate::services::bucket::Home;
+use crate::services::kv_blob_cache::KV_BLOB_CACHE_SWEEP_TARGET_BYTES;
+use crate::services::kv_blob_cache::clean_stale_blob_cache_generations;
+use crate::services::kv_blob_cache::sweep_blob_cache_dirs;
 use crate::standby::Standby;
+use crate::tasks::TaskHandle;
 use crate::worker::FirstWithProps;
 use crate::worker::LinkedChannels;
 use crate::worker::WorkerService;
@@ -300,6 +306,25 @@ impl Factory {
     #[must_use]
     pub fn tail_workers(&self) -> bool {
         ffi::factory_tail_workers(&self.inner)
+    }
+
+    /// The process UUID shared by bundled server Workers via `workerd:bundled`.
+    #[must_use]
+    pub fn bundled_process_id(&self) -> String {
+        ffi::factory_bundled_process_id(&self.inner)
+    }
+
+    /// Committed on-disk byte count tracked for KV `BLOB_CACHE` admission before a sweep scan.
+    #[must_use]
+    pub fn committed_blob_cache_bytes(&self) -> u64 {
+        ffi::factory_committed_blob_cache_bytes(&self.inner)
+    }
+
+    /// Reconciles the shared KV `BLOB_CACHE` committed byte counter to the on-disk size measured
+    /// by a sweep, preserving commits that finished after `committed_before_scan` and leaving
+    /// in-flight PUT reservations untouched.
+    pub fn reconcile_blob_cache_bytes(&self, committed_before_scan: u64, disk_bytes: u64) {
+        ffi::factory_reconcile_blob_cache_bytes(&self.inner, committed_before_scan, disk_bytes);
     }
 
     /// The reading of the factory's `kj::Timer`, which the server's own delays run on, as the
@@ -838,6 +863,8 @@ pub struct Server {
     /// populated once after Pass 3 linking (`finalize_workers`).
     namespaces_by_unique_key: OnceCell<HashMap<String, Rc<ActorNamespace>>>,
     worker_loaders: RefCell<WorkerLoaders>,
+    /// Periodic sweeper enforcing the disk budget for KV `BLOB_CACHE` directories (`<root>/c`).
+    blob_cache_sweeper: OnceCell<TaskHandle>,
     /// This instance's cluster, in cluster mode.
     cluster: Option<Rc<ClusterNode>>,
     /// Whether this server is part of a `--multithreaded` run.
@@ -1359,10 +1386,12 @@ fn init_workflows(
     services: &LinkedHashMap<String, Service>,
     actor_configs: &ActorConfigs,
     report: &Reporter,
-    cluster: Option<&Rc<ClusterNode>>,
 ) -> Result<()> {
     for service_conf in config.get_services().map_err(capnp_error)? {
         let name = text(service_conf.get_name())?;
+        if report.is_refused(&name) {
+            continue;
+        }
         let Ok(service::Which::Worker(worker_conf)) = service_conf.which() else {
             continue;
         };
@@ -1371,7 +1400,7 @@ fn init_workflows(
                 return Ok(());
             }
             let conf = worker_conf.get_workflows_engine().map_err(capnp_error)?;
-            init_service_workflows(&name, conf, services, actor_configs, report, cluster)
+            init_service_workflows(&name, conf, services, actor_configs, report)
         });
         tolerate_deployment(report, &name, result)?;
     }
@@ -1385,7 +1414,6 @@ fn init_service_workflows(
     services: &LinkedHashMap<String, Service>,
     actor_configs: &ActorConfigs,
     report: &Reporter,
-    cluster: Option<&Rc<ClusterNode>>,
 ) -> Result<()> {
     let Some(Service::Worker(app)) = services.get(name) else {
         report.service_error(
@@ -1405,7 +1433,7 @@ fn init_service_workflows(
         else {
             continue;
         };
-        engine.init_workflow(workflow, key, config, cluster)?;
+        engine.init_workflow(workflow, key, config)?;
     }
     Ok(())
 }
@@ -1476,6 +1504,10 @@ impl<'a> WorkflowEngine<'a> {
             );
             return Ok(None);
         };
+        if report.is_refused(&engine_name) {
+            report.warn_binds_refused(Some(name), &engine_name);
+            return Ok(None);
+        }
         let Service::Worker(engine) = engine_service else {
             report.service_reference_error(
                 name,
@@ -1501,13 +1533,7 @@ impl<'a> WorkflowEngine<'a> {
 
     /// Creates the namespace backing `workflow`, keyed `key`, on the app worker; or reports why it
     /// cannot.
-    fn init_workflow(
-        &self,
-        workflow: &Workflow,
-        key: &str,
-        config: &ActorConfig,
-        cluster: Option<&Rc<ClusterNode>>,
-    ) -> Result<()> {
+    fn init_workflow(&self, workflow: &Workflow, key: &str, config: &ActorConfig) -> Result<()> {
         let (workflow_name, class_name) = (workflow.name.as_str(), workflow.class_name.as_str());
         if self.app.has_actor_class(key) {
             self.report.service_error(
@@ -1588,8 +1614,8 @@ impl<'a> WorkflowEngine<'a> {
             actor_class,
             storage_path,
             self.engine,
-            cluster,
-        )
+        );
+        Ok(())
     }
 
     /// The `localDisk` storage service of the worker a Workflow's `bindingService` names (which
@@ -1608,6 +1634,11 @@ impl<'a> WorkflowEngine<'a> {
             );
             return None;
         };
+        if self.report.is_refused(binding_name) {
+            self.report
+                .warn_binds_refused(Some(self.name), binding_name);
+            return None;
+        }
         let Service::Worker(binding) = binding_service else {
             self.report.service_reference_error(
                 self.name,
@@ -1904,10 +1935,15 @@ impl Server {
         }
 
         if !services.0.contains_key("internet") {
-            let internet = crate::services::make_default_network_service(&factory)?;
-            services
-                .0
-                .insert("internet".to_owned(), Service::Leaf(internet));
+            let internet = crate::services::make_default_network_service(
+                &factory,
+                config.get_internet_proxy().map_err(capnp_error)?,
+                &report,
+            );
+            services.0.insert(
+                "internet".to_owned(),
+                invalid_on_error("internet", &report, internet.map(Service::Leaf)),
+            );
         }
 
         let cluster = match cluster_init {
@@ -1932,16 +1968,9 @@ impl Server {
 
         let multithreaded = multithread.is_some() || !matches!(workers, WorkerConfigs::Eager(_));
 
-        // Every service exists: wire each worker's Workflows to the engine that runs them.
-        if !multithreaded {
-            init_workflows(
-                config,
-                &services.0,
-                &actor_configs,
-                &report,
-                cluster.as_ref(),
-            )?;
-        }
+        // Every service exists: wire each worker's Workflows to the engine that runs them before
+        // attaching multithreaded roles and linking namespaces in Pass 3.
+        init_workflows(config, &services.0, &actor_configs, &report)?;
         if let Some(role) = &multithread {
             for worker in services.0.values().filter_map(Service::as_worker) {
                 for (_, namespace) in worker.namespaces() {
@@ -1968,6 +1997,7 @@ impl Server {
             services,
             namespaces_by_unique_key: OnceCell::new(),
             worker_loaders: RefCell::new(WorkerLoaders::default()),
+            blob_cache_sweeper: OnceCell::new(),
             cluster,
             multithreaded,
             factory,
@@ -2006,6 +2036,20 @@ impl Server {
 
         server.finalize_workers(broken_services, cluster_winners);
         server.report.report_broken();
+        if !server.report.refuses()
+            && multithread
+                .as_ref()
+                .is_none_or(MultithreadRole::is_coordinator)
+        {
+            let message = server.factory.config()?;
+            let config = message.get_root::<config::Reader>().map_err(capnp_error)?;
+            let dirs = kv_blob_cache_dirs(config, &server.services, &server.report)?;
+            if !dirs.is_empty() {
+                let current_gen = server.factory.bundled_process_id();
+                let task = spawn_kv_blob_cache_sweeper(&server.factory, dirs, current_gen);
+                let _ = server.blob_cache_sweeper.set(task);
+            }
+        }
         Ok(server)
     }
 
@@ -2450,7 +2494,12 @@ impl ServerHandle {
         let entrypoint: Option<&str> = entrypoint.into();
         self.server()?
             .stub_worker(service_name)?
-            .entrypoint(entrypoint, Some(props), persistent, ffi::WorkerLimits::default())
+            .entrypoint(
+                entrypoint,
+                Some(props),
+                persistent,
+                ffi::WorkerLimits::default(),
+            )
             .map(SubrequestChannel::new)
             .ok_or_else(|| {
                 kj::failed!(
@@ -2471,7 +2520,12 @@ impl ServerHandle {
         let class_name: Option<&str> = class_name.into();
         self.server()?
             .stub_worker(service_name)?
-            .actor_class(class_name, Some(props), persistent, ffi::WorkerLimits::default())
+            .actor_class(
+                class_name,
+                Some(props),
+                persistent,
+                ffi::WorkerLimits::default(),
+            )
             .map(ActorClassChannel::new)
             .ok_or_else(|| {
                 kj::failed!(
@@ -2814,6 +2868,163 @@ fn cluster_services(
         services.0.insert(name, Service::Leaf(channel));
     }
     Ok(())
+}
+
+/// How often the server sweeps KV `BLOB_CACHE` directories to enforce
+/// [`KV_BLOB_CACHE_SWEEP_TARGET_BYTES`] across all roots via periodic FIFO-by-mtime eviction
+/// (not exact LRU).
+const KV_BLOB_CACHE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Age after which an orphaned `Temporary::beside` `.tmp` file in a KV `BLOB_CACHE` directory is
+/// removed during a periodic sweep.
+const KV_BLOB_CACHE_TMP_MAX_AGE: Duration = Duration::from_secs(300);
+
+/// Collects writable `<root>/c` directories bound as `BLOB_CACHE` by any healthy KV worker
+/// (any worker whose modules include `bundled = "/workerd/kv.js"`).
+fn kv_blob_cache_dirs(
+    config: config::Reader<'_>,
+    services: &Services,
+    report: &Reporter,
+) -> Result<Vec<PathBuf>> {
+    // Under `--watch` tolerant mode, duplicate service names keep the last definition (matching
+    // `Server::start`).
+    let mut winning_services: HashMap<String, service::Reader<'_>> = HashMap::new();
+    for service_conf in config.get_services().map_err(capnp_error)? {
+        winning_services.insert(text(service_conf.get_name())?, service_conf);
+    }
+    let mut dirs = BTreeSet::new();
+    for (name, service_conf) in winning_services {
+        let Ok(service::Which::Worker(worker_conf)) = service_conf.which() else {
+            continue;
+        };
+        if report.is_broken(&name)
+            || report.is_refused(&name)
+            || services.0.get(&name).and_then(Service::as_worker).is_none()
+        {
+            continue;
+        }
+        let worker_conf = worker_conf.map_err(capnp_error)?;
+        let Ok(worker::Which::Modules(modules)) = worker_conf.which() else {
+            continue;
+        };
+        let is_kv = modules.map_err(capnp_error)?.iter().any(|module| {
+            matches!(
+                module.which(),
+                Ok(worker::module::Which::Bundled(Ok(path))) if path == "/workerd/kv.js"
+            )
+        });
+        if !is_kv {
+            continue;
+        }
+        if let Ok(bindings) = worker_conf.get_bindings() {
+            for binding in bindings {
+                if binding.get_name().ok().and_then(|n| n.to_str().ok()) != Some("BLOB_CACHE") {
+                    continue;
+                }
+                let Ok(worker::binding::Which::Service(Ok(designator))) = binding.which() else {
+                    continue;
+                };
+                let Some(disk_name) = designator.get_name().ok().and_then(|n| n.to_str().ok())
+                else {
+                    continue;
+                };
+                if let Some(Service::Disk(disk)) = services.0.get(disk_name)
+                    && let Some(root) = disk.writable_root()
+                {
+                    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+                    dirs.insert(root.join("c"));
+                }
+            }
+        }
+    }
+    Ok(dirs.into_iter().collect())
+}
+
+/// Signals cooperative cancellation to an in-flight blocking sweep when the sweeper task drops.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Spawns one background task that removes stale generation entries under `<root>/c` on startup
+/// (retrying on subsequent ticks any directory whose cleanup failed, while avoiding synchronous
+/// cache rotation or sweeping during `Server::start()`) and enforces one combined
+/// [`KV_BLOB_CACHE_SWEEP_TARGET_BYTES`] budget across all `<root>/c/<current_gen>` directories
+/// every [`KV_BLOB_CACHE_SWEEP_INTERVAL`] thereafter via FIFO-by-mtime eviction (not exact LRU),
+/// reconciling the shared `BLOB_CACHE` byte counter only when every directory sweeps cleanly.
+fn spawn_kv_blob_cache_sweeper(
+    factory: &Rc<Factory>,
+    dirs: Vec<PathBuf>,
+    current_gen: String,
+) -> TaskHandle {
+    let factory_weak = Rc::downgrade(factory);
+    let dirs: Arc<[PathBuf]> = dirs.into();
+    let current_gen: Arc<str> = current_gen.into();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
+    factory.spawn(async move {
+        let _cancel_guard = cancel_guard;
+        let mut pending_stale: Vec<PathBuf> = dirs.to_vec();
+        let gen_startup = Arc::clone(&current_gen);
+        let cancelled_startup = Arc::clone(&cancelled);
+        let Ok(remaining) = tokio::task::spawn_blocking(move || {
+            pending_stale.retain(|dir| {
+                cancelled_startup.load(Ordering::Relaxed)
+                    || !clean_stale_blob_cache_generations(dir, &gen_startup, &cancelled_startup)
+            });
+            pending_stale
+        })
+        .await
+        else {
+            return;
+        };
+        let mut pending_stale = remaining;
+        loop {
+            let committed_before = {
+                let Some(factory) = factory_weak.upgrade() else {
+                    return;
+                };
+                factory.sleep(KV_BLOB_CACHE_SWEEP_INTERVAL).await;
+                if cancelled.load(Ordering::Relaxed) {
+                    return;
+                }
+                factory.committed_blob_cache_bytes()
+            };
+            let dirs_run = Arc::clone(&dirs);
+            let gen_run = Arc::clone(&current_gen);
+            let cancelled_run = Arc::clone(&cancelled);
+            let Ok((remaining_stale, swept_bytes)) = tokio::task::spawn_blocking(move || {
+                if !pending_stale.is_empty() {
+                    pending_stale.retain(|dir| {
+                        cancelled_run.load(Ordering::Relaxed)
+                            || !clean_stale_blob_cache_generations(dir, &gen_run, &cancelled_run)
+                    });
+                }
+                let swept_bytes = sweep_blob_cache_dirs(
+                    &dirs_run,
+                    &gen_run,
+                    KV_BLOB_CACHE_SWEEP_TARGET_BYTES,
+                    KV_BLOB_CACHE_TMP_MAX_AGE,
+                    &cancelled_run,
+                );
+                (pending_stale, swept_bytes)
+            })
+            .await
+            else {
+                return;
+            };
+            pending_stale = remaining_stale;
+            if let Some(total_bytes) = swept_bytes
+                && !cancelled.load(Ordering::Relaxed)
+                && let Some(factory) = factory_weak.upgrade()
+            {
+                factory.reconcile_blob_cache_bytes(committed_before, total_bytes);
+            }
+        }
+    })
 }
 
 /// The cluster of `Config.cluster`, joined at `address`. `None` after reporting a config error.

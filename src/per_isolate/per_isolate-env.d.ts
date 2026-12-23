@@ -86,14 +86,6 @@ declare const primordials: {
   // result then reads.
   readonly captureJsgGetter: <T>(proto: object, name: string) => T;
 
-  // Response's readonly properties, as captureJsgGetter() captures them.
-  readonly ResponseOkGet: (response: Response) => boolean;
-  readonly ResponseStatusGet: (response: Response) => number;
-  readonly ResponseHeadersGet: (response: Response) => Headers;
-  readonly ResponseRedirectedGet: (response: Response) => boolean;
-  readonly ResponseUrlGet: (response: Response) => string;
-  readonly ResponseBodyGet: (response: Response) => ReadableStream | null;
-
   // Promise.resolve and Promise.reject, bound to the captured constructor.
   readonly PromiseResolve: {
     (): Promise<void>;
@@ -424,6 +416,9 @@ interface NativeOpsByName {
     // name (jsg::JsObject::getPrivate() and setPrivate()). V8-private
     // properties are neither reflected by JavaScript nor inherited.
     getPrivateSymbol(name: string): symbol;
+    // The key of a new V8-private property with no name, which no other code
+    // can reach: only code given the key reads or writes it.
+    newPrivateSymbol(): symbol;
     // Calls fn as a reaction to an already-resolved promise, through V8's
     // Promise::Then(), so scheduling runs no user code (no species lookup). A
     // throw rejects the reaction's promise, reported as unhandled.
@@ -455,7 +450,27 @@ interface NativeOpsByName {
     // module.
     getBuffer(): unknown;
     getProcess(): unknown;
+    // A new instance of the C++ GlobalNestedTypes (api/global-scope.h), whose
+    // prototype has each class of the global scope that is still C++, by
+    // name, whatever the flags. main-post.ts installs them, and
+    // runtime-primordials.ts captures some. Throws in the main phase, as
+    // getCompatFlags() does.
+    getGlobalNestedTypes(): GlobalNestedTypes;
   };
+}
+
+// The classes of an instance of the C++ GlobalNestedTypes. Only those a
+// script uses directly are typed.
+interface GlobalNestedTypes {
+  readonly [name: string]: unknown;
+  readonly AbortController: typeof AbortController;
+  readonly AbortSignal: typeof AbortSignal;
+  readonly Blob: typeof Blob;
+  readonly Crypto: typeof Crypto;
+  readonly EventTarget: typeof EventTarget;
+  readonly Response: typeof Response;
+  readonly TextDecoder: typeof TextDecoder;
+  readonly WorkerGlobalScope: { readonly prototype: object };
 }
 
 /**

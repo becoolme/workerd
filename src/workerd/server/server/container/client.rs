@@ -3,8 +3,7 @@
 //     https://opensource.org/licenses/Apache-2.0
 
 //! The Docker client of one Durable Object's container: the methods of `rpc::Container`
-//! (io/container.capnp), which the C++ shim in `factory/worker-factory-container.c++` forwards
-//! here.
+//! (io/container.capnp), which [`super::rpc::ContainerServer`] serves.
 //!
 //! The container runs in the network namespace of a sidecar (`<name>-proxy`, the configured
 //! `containerEgressInterceptorImage`), which publishes the container's ports on the host through
@@ -196,7 +195,7 @@ pub fn signal_name(signo: u32) -> &'static str {
 /// A random version 4 UUID, in its canonical form.
 #[must_use]
 pub fn random_uuid() -> String {
-    let mut bytes: [u8; 16] = rand::random();
+    let mut bytes: [u8; 16] = crate::random_bytes();
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let hex = bytes.iter().fold(String::with_capacity(32), |mut hex, b| {

@@ -108,6 +108,14 @@ constexpr OfWorkerLimits ofLowerOf(OfWorkerLimits a, OfWorkerLimits b) {
 // therefore unmodified workerd behavior.
 constexpr kj::Duration OF_STARTUP_CPU_BUDGET = 1000 * kj::MILLISECONDS;
 
+// The budget for a Python Worker's startup entry point (`enterStartupPython()`). A Python top level
+// first boots Pyodide inside the isolate, and without a memory snapshot that interpreter bootstrap
+// alone costs more than one second of CPU before any Worker code runs. Like the isolate bootstrap
+// the JS budget already leaves out, that is the runtime's fixed cost, not the Worker's, so Python
+// startup gets a wider runaway guard: still measured and enforced by the same watchdog, and still
+// failing closed, but sized for the interpreter bootstrap rather than for Cloudflare's JS limit.
+constexpr kj::Duration OF_PYTHON_STARTUP_CPU_BUDGET = 10 * kj::SECONDS;
+
 // The stable exception Cloudflare's embedder throws for the CPU limit: an `Error` carrying the
 // detail id that turns a termination into the matching `EventOutcome`.
 kj::Exception ofCpuLimitException();
@@ -384,11 +392,12 @@ class OfIsolateLimitEnforcer final: public IsolateLimitEnforcer {
   }
 
  private:
-  // Opens one startup scope under the isolate's startup CPU budget. Shared by
-  // `enterStartupJs()` and `enterStartupPython()`. Throws (and records the error in
-  // `limitErrorOrTime`) when the budget is already spent or cannot be measured.
+  // Opens one startup scope under `budget` (`OF_STARTUP_CPU_BUDGET` for JS,
+  // `OF_PYTHON_STARTUP_CPU_BUDGET` for Python). Shared by `enterStartupJs()` and
+  // `enterStartupPython()`. Throws (and records the error in `limitErrorOrTime`) when the budget is
+  // already spent or cannot be measured.
   kj::Own<void> enterStartupScope(
-      kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime) const;
+      kj::OneOf<kj::Exception, kj::Duration>& limitErrorOrTime, kj::Duration budget) const;
 
   kj::Own<IsolateLimitEnforcer> inner;
   // Mutable: the startup scopes are opened from the const `enterStartupJs()` / `enterStartupPython()`

@@ -154,7 +154,15 @@ ActorStorage::Impl::Impl(const WorkerFactory& factory,
                        })),
       sqliteDirectory(actors->replicated() ? newClusterDirectory(vfsDirectory->clone(), *actors)
                                            : vfsDirectory->clone()),
-      vfs(*sqliteDirectory, {.sync = factory.getImpl().options->syncStorage}),
+      vfs(*sqliteDirectory,
+          [&]() {
+            SqliteDatabase::VfsOptions options{.sync = factory.getImpl().options->syncStorage};
+            if (actors->replicated()) {
+              // Cluster capture checks the frame header for a commit when the page arrives.
+              options.deviceCharacteristics |= SqliteDatabase::VfsOptions::WAL_HEADER_FIRST;
+            }
+            return options;
+          }()),
       uniqueKey(kj::mv(uniqueKey)) {}
 
 kj::Maybe<kj::Own<FacetTreeIndex>> ActorStorage::Impl::getFacetTreeIndexIfNotEmpty(
@@ -658,7 +666,7 @@ kj::Own<ActorHandle> worker_new_actor(const CompiledWorker& worker,
     ::rust::Box<ActorHooks> hooks,
     kj::Maybe<kj::Rc<HibernationManager>> hibernationManager,
     kj::Maybe<const ContainerRef&> container,
-    kj::Maybe<kj::Own<ContainerCapability>> containerClient) {
+    kj::Maybe<kj::Rc<capnp::ClientHook>> containerClient) {
   auto& impl = worker.getImpl();
   auto actorId = Worker::Actor::cloneId(*id);
 
@@ -694,7 +702,7 @@ kj::Own<ActorHandle> worker_new_actor(const CompiledWorker& worker,
   }
   kj::Maybe<rpc::Container::Client> containerCap;
   KJ_IF_SOME(client, containerClient) {
-    containerCap = kj::mv(client->client);
+    containerCap = rpc::Container::Client(kj::mv(client));
   }
 
   auto actorHooks = kj::refcounted<ActorHooksImpl>(kj::mv(hooks));

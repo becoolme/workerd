@@ -87,6 +87,9 @@ class StoredExternalHandler;
 // can run after the actor is destroyed.
 struct NonHibernatableWebSocketCount: public kj::Refcounted {
   uint32_t count = 0;
+  // Replaces the limit in tests (see DurableObjectState::setMaxNonHibernatableWebSocketsForTest()),
+  // so they don't have to open tens of thousands of WebSockets to reach it.
+  kj::Maybe<uint32_t> limitForTest;
 };
 
 // Type signature of an entrypoint implementation class (Durable Object or stateless service).
@@ -1171,9 +1174,9 @@ class Worker::Actor final: public kj::Refcounted {
   // support publicly).
   void ensureConstructed(IoContext&);
 
-  // Whether the actor's class instance has an onHibernate handler that can still run. Always false
-  // without the experimental compatibility flag, and once the actor has lost its IoContext, e.g. to
-  // an abort. Reads state that requests modify, so only call it while the actor is idle.
+  // Whether the actor's class instance has an onHibernate handler that can still run. False when
+  // the instance defines no handler, or once the actor has lost its IoContext, e.g. to an abort.
+  // Reads state that requests modify, so only call it while the actor is idle.
   bool hasOnHibernateHandler();
 
   // Runs the actor's onHibernate handler in `incomingRequest`, and returns its outcome.

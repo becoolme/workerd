@@ -38,9 +38,6 @@ pub use crate::cluster::ResultTask;
 pub use crate::cluster::result_task_run;
 pub use crate::config::HostFactory;
 pub use crate::config::host_factory_header_table;
-pub use crate::container::handle::ContainerHandle;
-pub use crate::container::handle::ContainerPort;
-pub use crate::container::handle::ContainerProcess;
 pub use crate::entry::PendingCommand;
 pub use crate::entry::drain_signal;
 pub use crate::entry::run_pending_command;
@@ -52,7 +49,7 @@ pub use crate::log::ThreadBody;
 pub use crate::log::thread_body_run;
 pub use crate::otlp_export::OtlpExportHandle;
 pub use crate::otlp_export::otlp_export;
-pub use crate::pyodide::pyodide_bundle_fetch;
+pub use crate::pyodide::pyodide_bundle_load;
 pub use crate::services::udp::UdpEgress;
 pub use crate::tasks::SpawnedTask;
 pub use crate::tasks::task_run;
@@ -112,6 +109,12 @@ pub mod ffi {
         type ConnectResponse = kj::http::ffi::ConnectResponse;
     }
 
+    #[namespace = "capnp"]
+    unsafe extern "C++" {
+        include!("workerd/rust/capnp-kj/ffi.h");
+        type ClientHook = capnp_kj::ClientHook;
+    }
+
     #[namespace = "workerd::io_context"]
     unsafe extern "C++" {
         include!("workerd/io/io-context/ffi.h");
@@ -160,7 +163,8 @@ pub mod ffi {
         /// The `allow_irrevocable_stub_storage` compatibility flag: whether channel tokens the
         /// worker hands out may outlive the process.
         persistent_self_tokens: bool,
-        /// Config workers that can start without Pyodide or a module fallback service.
+        /// Config workers that can compile lazily on demand (including Python workers, unless
+        /// creating snapshots or using a module fallback service).
         lazy_eligible: bool,
         /// The URL of the main module, under which the bundle's modules resolve; empty for a
         /// script that is not a module.
@@ -216,84 +220,6 @@ pub mod ffi {
     struct ContainerRef {
         service_index: u32,
         namespace_index: u32,
-    }
-
-    /// A label of a container.
-    struct ContainerLabel {
-        name: String,
-        value: String,
-    }
-
-    /// A directory snapshot `start()` restores.
-    struct ContainerSnapshotRestore {
-        snapshot_id: String,
-        restore_path: String,
-    }
-
-    /// Where `start()` takes the image from: `source_text` names it. `Default` is the config's
-    /// image (the union's `containerSnapshotId` member, unset).
-    enum ContainerSource {
-        Default,
-        Image,
-        Snapshot,
-    }
-
-    /// `rpc::Container::StartParams`. A list the params do not have is empty and not `has_`.
-    struct ContainerStart {
-        entrypoint: Vec<String>,
-        has_entrypoint: bool,
-        environment: Vec<String>,
-        has_environment: bool,
-        enable_internet: bool,
-        labels: Vec<ContainerLabel>,
-        directory_snapshots: Vec<ContainerSnapshotRestore>,
-        source: ContainerSource,
-        source_text: String,
-        /// The `containers_pid_namespace` compatibility flag.
-        pid_namespace: bool,
-    }
-
-    /// `rpc::Container::ExecOptions` and the command. A field the params do not have is empty
-    /// and not `has_`; the PTY's size is meaningful with `pty`.
-    struct ContainerExec {
-        cmd: Vec<String>,
-        env: Vec<String>,
-        has_env: bool,
-        working_directory: String,
-        has_working_directory: bool,
-        user: String,
-        has_user: bool,
-        combined_output: bool,
-        pty: bool,
-        pty_cols: u16,
-        pty_rows: u16,
-    }
-
-    /// How a container's egress mapping proxies what it matches.
-    enum EgressProtocol {
-        Http,
-        Https,
-        Tcp,
-    }
-
-    /// `rpc::Container::DirectorySnapshot`, without the name, which the shim copies.
-    struct ContainerDirectorySnapshot {
-        id: String,
-        size: u64,
-        dir: String,
-    }
-
-    /// `rpc::Container::ContainerSnapshot`, without the name, which the shim copies.
-    struct ContainerImageSnapshot {
-        id: String,
-        size: u64,
-    }
-
-    /// `rpc::Container::InspectInfo`: `started`, or none.
-    struct ContainerInspect {
-        started: bool,
-        labels: Vec<ContainerLabel>,
-        image: String,
     }
 
     /// A facet's id and class, as the actor that owns the facet resolved them.
@@ -631,6 +557,18 @@ pub mod ffi {
         /// Whether requests get tail workers (`WorkerFactory::Options::tailWorkers`): not under
         /// `workerd bench`, unless given `--trace`.
         fn factory_tail_workers(factory: &WorkerFactory) -> bool;
+        /// The process UUID shared by bundled server Workers via `workerd:bundled`.
+        fn factory_bundled_process_id(factory: &WorkerFactory) -> String;
+        /// Committed on-disk byte count tracked for KV `BLOB_CACHE` admission before a sweep scan.
+        fn factory_committed_blob_cache_bytes(factory: &WorkerFactory) -> u64;
+        /// Reconciles the committed KV `BLOB_CACHE` byte count to `disk_bytes` while preserving
+        /// commits that completed after `committed_before_scan` and leaving in-flight PUT
+        /// reservations untouched.
+        fn factory_reconcile_blob_cache_bytes(
+            factory: &WorkerFactory,
+            committed_before_scan: u64,
+            disk_bytes: u64,
+        );
         /// Registers the server as the resolver of channel tokens and debug-port requests.
         /// Tokens cannot be decoded before this.
         fn factory_set_server(factory: &WorkerFactory, server: Box<ServerHandle>);
@@ -699,6 +637,16 @@ pub mod ffi {
             factory: &WorkerFactory,
             config_service: u32,
         ) -> Result<String>;
+        /// Identity key for this factory's effective `PyodideBundleManager`.
+        fn factory_pyodide_bundle_manager_id(factory: &WorkerFactory) -> usize;
+        /// Whether `version` is already registered in this factory's `PyodideBundleManager`.
+        fn factory_has_pyodide_bundle(factory: &WorkerFactory, version: &str) -> bool;
+        /// Registers `bytes` under `version` in this factory's `PyodideBundleManager` if absent.
+        fn factory_register_pyodide_bundle(
+            factory: &WorkerFactory,
+            version: &str,
+            bytes: &[u8],
+        ) -> Result<()>;
 
         /// A compiled worker: the isolate, script and `Worker` plus what was learned compiling
         /// them.
@@ -783,7 +731,8 @@ pub mod ffi {
         /// Constructs an actor of `class_name` whose storage lives in `storage`. `hooks` is the
         /// actor's way back to the server; `hibernation_manager` is the evicted predecessor's,
         /// whose WebSockets the actor adopts. `container` gives the actor its container's Docker
-        /// client: the one a live container with the actor's id already has, else a new one.
+        /// client: the one a live container with the actor's id already has, else a new one;
+        /// `container_client` is that client's `rpc::Container` capability.
         fn worker_new_actor(
             worker: &CompiledWorker,
             class_name: &str,
@@ -794,7 +743,7 @@ pub mod ffi {
             hooks: Box<ActorHooks>,
             hibernation_manager: KjMaybe<KjRc<HibernationManager>>,
             container: KjMaybe<&ContainerRef>,
-            container_client: KjMaybe<KjOwn<ContainerCapability>>,
+            container_client: KjMaybe<KjRc<ClientHook>>,
         ) -> Result<KjOwn<ActorHandle>>;
 
         /// A live actor.
@@ -936,19 +885,31 @@ pub mod ffi {
             tunnel: KjOwn<AsyncIoStream>,
         ) -> Result<()>;
 
-        /// A Worker's `ByteStream` a process's output goes to: `capnp::ExplicitEndOutputStream`.
-        type ExecOutput;
-        async fn exec_output_write(output: Pin<&mut ExecOutput>, data: &[u8]) -> Result<()>;
+        /// A Worker's `ByteStream` that Rust writes, a process's output or a tunnel's downstream:
+        /// `capnp::ExplicitEndOutputStream`.
+        type ByteStreamOutput;
+        async fn byte_stream_output_write(
+            output: Pin<&mut ByteStreamOutput>,
+            data: &[u8],
+        ) -> Result<()>;
         /// Ends the stream, and drops it once it has ended.
-        async fn exec_output_end(output: KjOwn<ExecOutput>) -> Result<()>;
-        fn exec_output_abort(output: Pin<&mut ExecOutput>, reason: KjException);
+        async fn byte_stream_output_end(output: KjOwn<ByteStreamOutput>) -> Result<()>;
+        fn byte_stream_output_abort(output: Pin<&mut ByteStreamOutput>, reason: KjException);
 
-        /// A container's client as the `rpc::Container::Client` an actor holds.
-        type ContainerCapability;
-        fn new_container_capability(
+        /// `writer`, a stream the Worker writes (a process's stdin or a tunnel's upstream), as a
+        /// `ByteStream` capability, made by the factory's `capnp::ByteStreamFactory`. Its `end()`
+        /// shuts down `writer`'s write side; dropped without `end()`, it drops `writer` alone.
+        fn factory_byte_stream(
             factory: &WorkerFactory,
-            client: Box<ContainerHandle>,
-        ) -> KjOwn<ContainerCapability>;
+            writer: KjOwn<AsyncIoStream>,
+        ) -> KjRc<ClientHook>;
+        /// A Worker's `ByteStream` capability as a stream Rust writes, made by the factory's
+        /// `capnp::ByteStreamFactory`.
+        fn factory_byte_stream_output(
+            factory: &WorkerFactory,
+            stream: KjRc<ClientHook>,
+        ) -> KjOwn<ByteStreamOutput>;
+
         /// Gives `metadata` what made it when an actor's work makes it: the actor's
         /// `ActorHooks::stamp_cause`.
         fn stamp_current_actor_cause(metadata: Pin<&mut RequestMetadata>);
@@ -1326,64 +1287,6 @@ pub mod ffi {
         /// between them took. The factory times the phases of a throwaway start with it.
         fn bench_clock_now() -> StartupPhaseTiming;
 
-        /// A container's client (container/handle.rs), behind the C++ shim's
-        /// `rpc::Container::Server`, which keeps the handle alive while a call runs.
-        type ContainerHandle;
-        async unsafe fn status<'a>(self: &'a ContainerHandle) -> Result<bool>;
-        async unsafe fn start<'a>(
-            self: &'a ContainerHandle,
-            params: &'a ContainerStart,
-        ) -> Result<()>;
-        async unsafe fn monitor<'a>(self: &'a ContainerHandle) -> Result<i32>;
-        async unsafe fn destroy<'a>(self: &'a ContainerHandle) -> Result<()>;
-        async unsafe fn signal<'a>(self: &'a ContainerHandle, signo: u32) -> Result<()>;
-        async unsafe fn exec<'a>(
-            self: &'a ContainerHandle,
-            params: &'a ContainerExec,
-            // Not `stdout` and `stderr`, which are macros on Windows.
-            out: KjMaybe<KjOwn<ExecOutput>>,
-            err: KjMaybe<KjOwn<ExecOutput>>,
-        ) -> Result<Box<ContainerProcess>>;
-        async unsafe fn tcp_port<'a>(
-            self: &'a ContainerHandle,
-            port: u16,
-        ) -> Result<Box<ContainerPort>>;
-        async unsafe fn set_inactivity_timeout<'a>(
-            self: &'a ContainerHandle,
-            duration_ms: i64,
-        ) -> Result<()>;
-        async unsafe fn set_egress<'a>(
-            self: &'a ContainerHandle,
-            protocol: EgressProtocol,
-            host_port: &'a str,
-            token: &'a [u8],
-        ) -> Result<()>;
-        async unsafe fn snapshot_directory<'a>(
-            self: &'a ContainerHandle,
-            dir: &'a str,
-        ) -> Result<ContainerDirectorySnapshot>;
-        async unsafe fn snapshot_container<'a>(
-            self: &'a ContainerHandle,
-        ) -> Result<ContainerImageSnapshot>;
-        async unsafe fn inspect<'a>(self: &'a ContainerHandle) -> Result<ContainerInspect>;
-        async unsafe fn set_labels<'a>(
-            self: &'a ContainerHandle,
-            labels: &'a [ContainerLabel],
-        ) -> Result<()>;
-
-        /// A process a container's `exec()` started, behind `rpc::Container::ProcessHandle`.
-        type ContainerProcess;
-        fn pid(self: &ContainerProcess) -> i32;
-        async unsafe fn wait<'a>(self: &'a ContainerProcess) -> Result<i32>;
-        /// The process's stdin; its `shutdownWrite()` ends it.
-        fn stdin_writer(self: &ContainerProcess) -> Result<KjOwn<AsyncIoStream>>;
-        async unsafe fn kill<'a>(self: &'a ContainerProcess, signo: u32) -> Result<()>;
-        async unsafe fn resize<'a>(self: &'a ContainerProcess, cols: u16, rows: u16) -> Result<()>;
-
-        /// A port of a container, behind `rpc::Container::Port`: `connect()` is a tunnel to it.
-        type ContainerPort;
-        async unsafe fn connect<'a>(self: &'a ContainerPort) -> Result<KjOwn<AsyncIoStream>>;
-
         /// A worker's handle on the server's OTLP exporter (otlp_export.rs). `otlp_export`
         /// queues an encoded request of `signal` holding `count` spans or log records; it never
         /// fails, and does nothing once the server has unlinked its exporter.
@@ -1399,17 +1302,16 @@ pub mod ffi {
         type SpawnedTask;
         async fn task_run(task: Box<SpawnedTask>) -> Result<()>;
 
-        /// The bytes of Pyodide bundle `version` (pyodide.rs): read from the disk cache in
-        /// `cache_dir`, else downloaded and written to the cache. Empty when there is no bundle
-        /// to be had; a bundle is never empty.
-        // TODO(cleanup): Return `KjMaybe<Vec<u8>>` rather than an empty `Vec` for no bundle, once
-        // the cxx fork's `KjMaybe` supports `Vec` (`check_type_kj_maybe` in
-        // src/rust/cxx/syntax/check.rs).
-        async unsafe fn pyodide_bundle_fetch<'a>(
+        /// Loads Pyodide bundle `version` (pyodide.rs) from the disk cache in `cache_dir` (or
+        /// downloads and caches it) and registers it into `factory`'s effective
+        /// `PyodideBundleManager`. Concurrent calls targeting the same bundle manager coalesce
+        /// both the download and registration so followers wait without copying bundle bytes.
+        async unsafe fn pyodide_bundle_load<'a>(
+            factory: &'a WorkerFactory,
             cache_dir: KjMaybe<&'a str>,
             version: &'a str,
             integrity: &'a str,
-        ) -> Result<Vec<u8>>;
+        ) -> Result<()>;
 
         /// The server, for the factory's callbacks: resolving channel tokens and debug-port
         /// requests to channels. A weak handle: the server owns the factory, and every call

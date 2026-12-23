@@ -91,6 +91,8 @@ KJ_TEST("of limits: actor top-up starts a new budget") {
 KJ_TEST("of limits: startup budget is Cloudflare's one second") {
   // Fixed by design: this mirrors the platform limit rather than the Worker's own configuration.
   KJ_EXPECT(OF_STARTUP_CPU_BUDGET == 1000 * kj::MILLISECONDS);
+  // Python startup boots Pyodide first, so it runs under its own, wider runaway guard.
+  KJ_EXPECT(OF_PYTHON_STARTUP_CPU_BUDGET > OF_STARTUP_CPU_BUDGET);
 }
 
 KJ_TEST("of limits: startup violation maps to EXCEEDED_CPU") {

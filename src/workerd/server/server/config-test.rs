@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::convert::Infallible;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::LazyLock;
 use std::sync::Mutex;
@@ -758,7 +759,12 @@ fn init_workflow_binding(mut svc: service::Builder<'_>, name: &str, disk: &str) 
         .set_es_module(MINIMAL_WORKFLOW_BINDING);
 }
 
-fn init_workflow_app(mut svc: service::Builder<'_>, name: &str, spec: &WorkflowAppSpec<'_>) {
+fn init_workflow_app_with_binding(
+    mut svc: service::Builder<'_>,
+    name: &str,
+    spec: &WorkflowAppSpec<'_>,
+    binding_service: &str,
+) {
     svc.set_name(name);
     let mut worker = svc.init_worker();
     worker.set_compatibility_date("2025-02-23");
@@ -775,7 +781,7 @@ fn init_workflow_app(mut svc: service::Builder<'_>, name: &str, spec: &WorkflowA
         let mut wf = workflows.reborrow().get(0);
         wf.set_class_name("Flow");
         wf.set_name(spec.workflow_name);
-        wf.init_binding_service().set_name("wf-binding");
+        wf.init_binding_service().set_name(binding_service);
     }
     if spec.missing_binding {
         let mut bindings = worker.reborrow().init_bindings(1);
@@ -789,6 +795,10 @@ fn init_workflow_app(mut svc: service::Builder<'_>, name: &str, spec: &WorkflowA
         .reborrow()
         .get(0)
         .set_es_module(MINIMAL_WORKFLOW_APP);
+}
+
+fn init_workflow_app(svc: service::Builder<'_>, name: &str, spec: &WorkflowAppSpec<'_>) {
+    init_workflow_app_with_binding(svc, name, spec, "wf-binding");
 }
 
 fn quiet_reporter(deployments: &[(&str, &str)]) -> Reporter {
@@ -1360,6 +1370,15 @@ fn cluster_test_words(endpoint: &str, disk_path: &str) -> Vec<u64> {
     })
 }
 
+async fn own_record_namespaces(node: &ClusterNode) -> Option<Vec<String>> {
+    let peers = node.cluster.peers(::cluster::now_ms()).await.unwrap();
+    peers
+        .into_iter()
+        .find(|p| p.node == node.cluster.node())
+        .expect("node record should exist")
+        .namespaces
+}
+
 #[test]
 fn register_cluster_alarms_registers_only_healthy_disk_namespaces_on_coordinator() {
     let s3 = FakeS3::start();
@@ -1411,6 +1430,25 @@ fn register_cluster_alarms_registers_only_healthy_disk_namespaces_on_coordinator
         assert!(coord.worker("bad-disk").unwrap().namespace("Box").is_some());
         assert!(coord_cluster.namespace("broken-disk-key").is_none());
 
+        // `join()` publishes an explicit empty list (never omitted/`None`) so peers never treat a
+        // starting node as legacy before `publish_namespaces` runs.
+        let disk_hash = ::cluster::namespace_hash("disk-key");
+        assert_eq!(own_record_namespaces(coord_cluster).await, Some(Vec::new()));
+        assert_eq!(
+            coord_cluster.configured_namespaces(),
+            vec![disk_hash.clone()]
+        );
+
+        coord_cluster.publish_namespaces();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while own_record_namespaces(coord_cluster).await != Some(vec![disk_hash.clone()]) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "coordinator record never published configured namespaces"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
         // A worker thread sharing the cluster never registers namespaces with `ClusterNode`.
         let (alarm_hub, _rx) = AlarmHub::new();
         let worker_role = MultithreadRole::Worker {
@@ -1432,13 +1470,9 @@ fn register_cluster_alarms_registers_only_healthy_disk_namespaces_on_coordinator
         .await
         .unwrap();
         assert!(worker_server.namespace_by_unique_key("disk-key").is_some());
-        assert!(
-            worker_server
-                .cluster()
-                .unwrap()
-                .namespace("disk-key")
-                .is_none()
-        );
+        let worker_cluster = worker_server.cluster().unwrap();
+        assert!(worker_cluster.namespace("disk-key").is_none());
+        assert!(worker_cluster.configured_namespaces().is_empty());
 
         let _ = coord_cluster.cluster.deregister().await;
         drop(worker_server);
@@ -1678,6 +1712,439 @@ fn refused_targets_fail_calls_and_warn_each_referrer_once() {
     );
 }
 
+fn cluster_workflows_config(s3_endpoint: &str, storage_dir: &str) -> Vec<u64> {
+    config_words(|mut root| {
+        init_cluster_config(root.reborrow(), s3_endpoint);
+        let mut services = root.init_services(5);
+        init_disk_service(services.reborrow().get(0), "storage", storage_dir);
+        init_do_worker(
+            services.reborrow().get(1),
+            "wf-engine",
+            &DoWorkerSpec {
+                local_disk: Some("storage"),
+                ..DoWorkerSpec::default()
+            },
+        );
+        init_workflow_binding(services.reborrow().get(2), "wf-binding", "storage");
+        init_workflow_app(
+            services.reborrow().get(3),
+            "wf-good",
+            &WorkflowAppSpec {
+                engine_service: "wf-engine",
+                workflow_name: "good-wf",
+                missing_binding: false,
+            },
+        );
+        init_workflow_app(
+            services.reborrow().get(4),
+            "wf-broken",
+            &WorkflowAppSpec {
+                engine_service: "wf-engine",
+                workflow_name: "broken-wf",
+                missing_binding: true,
+            },
+        );
+    })
+}
+
+fn assert_cluster_workflow_wiring(
+    coord: &Server,
+    worker_server: &Server,
+    good_key: &str,
+    broken_key: &str,
+    good_marker: &Path,
+    broken_ns_dir: &Path,
+) {
+    let coord_cluster = coord.cluster().expect("coordinator should join cluster");
+    let good_ns = coord
+        .worker("wf-good")
+        .unwrap()
+        .namespace(good_key)
+        .unwrap();
+    assert!(good_ns.is_linked());
+    assert!(good_ns.cluster().is_some());
+    assert!(good_marker.exists());
+    assert!(!broken_ns_dir.join(".cluster").exists());
+    assert!(!broken_ns_dir.join("metadata.sqlite").exists());
+    assert!(
+        good_ns
+            .apply_forwarded_alarm("deadbeef", None, None)
+            .is_ok(),
+        "coordinator must own metadata.sqlite for workflow namespace"
+    );
+    let registered = coord_cluster
+        .namespace(good_key)
+        .expect("healthy workflow namespace should register for cluster alarms");
+    assert!(Rc::ptr_eq(&registered, &good_ns));
+    assert!(coord.namespace_by_unique_key(good_key).is_some());
+    assert!(coord.namespace_by_unique_key(broken_key).is_none());
+    assert!(coord_cluster.namespace(broken_key).is_none());
+
+    let worker_ns = worker_server
+        .worker("wf-good")
+        .unwrap()
+        .namespace(good_key)
+        .unwrap();
+    assert!(worker_ns.is_linked());
+    assert!(worker_ns.cluster().is_some());
+    assert!(
+        worker_ns
+            .apply_forwarded_alarm("deadbeef", None, None)
+            .is_err(),
+        "worker thread must not open metadata.sqlite for workflow namespace"
+    );
+    assert!(worker_server.namespace_by_unique_key(good_key).is_some());
+    assert!(
+        worker_server
+            .cluster()
+            .unwrap()
+            .namespace(good_key)
+            .is_none()
+    );
+
+    let expected = invalid_config_error();
+    let expected_err = expected.description();
+    for server in [coord, worker_server] {
+        let broken_ns = server
+            .worker("wf-broken")
+            .unwrap()
+            .namespace(broken_key)
+            .unwrap();
+        assert!(broken_ns.is_broken());
+        assert!(!broken_ns.is_linked());
+        let Err(err) = broken_ns
+            .channel(ffi::actor_id_from_name("broken-id"), false)
+            .start_request(dummy_metadata())
+        else {
+            panic!("broken workflow namespace must reject channel requests");
+        };
+        assert_eq!(err.description(), expected_err);
+        let Err(alarm_err) = broken_ns.actor_for_alarm_local(ffi::actor_id_from_name("broken-id"))
+        else {
+            panic!("broken workflow namespace must reject alarms");
+        };
+        assert_eq!(alarm_err.description(), expected_err);
+    }
+}
+
+#[test]
+fn multithreaded_cluster_workflows_wire_coordinator_and_worker_roles() {
+    let s3 = FakeS3::start();
+    let dir = TempDir::new("mt-cluster-wf");
+    let good_key = workflow_namespace_key("good-wf");
+    let broken_key = workflow_namespace_key("broken-wf");
+    // Pre-cluster SQLite database in the broken deployment's workflow directory: if `set_cluster`
+    // ran before `mark_broken_workers` / `attach_cluster_namespaces`, `claim_directory` would fail
+    // or write a `.cluster` marker for the broken workflow.
+    let broken_ns_dir = dir.0.join(&broken_key);
+    std::fs::create_dir_all(&broken_ns_dir).unwrap();
+    std::fs::write(broken_ns_dir.join("preexisting.sqlite"), b"").unwrap();
+
+    let words = cluster_workflows_config(&s3.endpoint, dir.path_str());
+    let mut runtime = kj_rs_tokio::Runtime::new().unwrap();
+    let io = ffi::loop_io_new(runtime.context()).unwrap();
+    let config = ffi::encoded_config_new(words);
+    let coord_factory = Rc::new(Factory::new(
+        ffi::factory_new(
+            &PROCESS,
+            io.clone(),
+            config.clone(),
+            &test_factory_options(true, true),
+        )
+        .unwrap(),
+    ));
+    let worker_factory = Rc::new(Factory::new(
+        ffi::factory_new(
+            &PROCESS,
+            io.clone(),
+            config,
+            &test_factory_options(true, true),
+        )
+        .unwrap(),
+    ));
+
+    let deps = [("wf-broken", "broken-wf-dep")];
+    let good_marker = dir.0.join(&good_key).join(".cluster");
+    let result = runtime.block_on(async move {
+        let pool = WorkerPool::new(2);
+        let coord_role = MultithreadRole::Coordinator {
+            pool: Arc::clone(&pool),
+            sessions: Rc::new(LoopSessions::new()),
+        };
+        let coord = Server::start(
+            Rc::clone(&coord_factory),
+            &Overrides::default(),
+            quiet_reporter(&deps),
+            WorkerConfigs::Coordinator(HashMap::new()),
+            Some(ClusterInit::Coordinator {
+                address: "127.0.0.1:0".to_owned(),
+            }),
+            Some(coord_role),
+            &HashSet::new(),
+        )
+        .await
+        .unwrap();
+        let coord_cluster = coord.cluster().expect("coordinator should join cluster");
+        let (alarm_hub, _rx) = AlarmHub::new();
+        let worker_role = MultithreadRole::Worker {
+            worker_id: 0,
+            worker_count: 2,
+            pool,
+            alarm_hub,
+            sessions: Rc::new(LoopSessions::new()),
+        };
+        let worker_server = Server::start(
+            Rc::clone(&worker_factory),
+            &Overrides::default(),
+            quiet_reporter(&deps),
+            WorkerConfigs::Eager(HashMap::new()),
+            Some(ClusterInit::Worker(coord_cluster.shared())),
+            Some(worker_role),
+            &coord.report().broken_services(),
+        )
+        .await
+        .unwrap();
+
+        assert_cluster_workflow_wiring(
+            &coord,
+            &worker_server,
+            &good_key,
+            &broken_key,
+            &good_marker,
+            &broken_ns_dir,
+        );
+
+        let _ = coord_cluster.cluster.deregister().await;
+        drop(worker_server);
+        drop(coord);
+        crate::entry::shutdown(worker_factory).await.unwrap();
+        crate::entry::shutdown(coord_factory).await.unwrap();
+        drop(io);
+    });
+    drop(runtime);
+    result.unwrap();
+}
+
+fn refused_workflows_config(storage_dir: &str) -> Vec<u64> {
+    config_words(|root| {
+        let mut services = root.init_services(8);
+        init_disk_service(services.reborrow().get(0), "storage", storage_dir);
+        // Refused engine: uses inMemory Durable Object storage.
+        init_do_worker(
+            services.reborrow().get(1),
+            "refused-engine",
+            &DoWorkerSpec::default(),
+        );
+        init_workflow_binding(services.reborrow().get(2), "wf-binding", "storage");
+        // Healthy app referencing the refused engine.
+        init_workflow_app(
+            services.reborrow().get(3),
+            "app-with-refused-engine",
+            &WorkflowAppSpec {
+                engine_service: "refused-engine",
+                workflow_name: "refused-engine-wf",
+                missing_binding: false,
+            },
+        );
+        // Refused app (also has inMemory DO storage + workflowsEngine).
+        let mut refused_app = services.reborrow().get(4);
+        init_workflow_app(
+            refused_app.reborrow(),
+            "refused-app",
+            &WorkflowAppSpec {
+                engine_service: "refused-engine",
+                workflow_name: "refused-app-wf",
+                missing_binding: false,
+            },
+        );
+        if let Ok(service::Which::Worker(Ok(worker))) = refused_app.which() {
+            worker.init_durable_object_storage().set_in_memory(());
+        }
+        // Healthy engine paired with a refused bindingService.
+        init_do_worker(
+            services.reborrow().get(5),
+            "healthy-engine",
+            &DoWorkerSpec {
+                local_disk: Some("storage"),
+                ..DoWorkerSpec::default()
+            },
+        );
+        init_do_worker(
+            services.reborrow().get(6),
+            "refused-binding",
+            &DoWorkerSpec::default(),
+        );
+        init_workflow_app_with_binding(
+            services.reborrow().get(7),
+            "app-with-refused-binding",
+            &WorkflowAppSpec {
+                engine_service: "healthy-engine",
+                workflow_name: "refused-binding-wf",
+                missing_binding: false,
+            },
+            "refused-binding",
+        );
+    })
+}
+
+#[test]
+fn multithreaded_workflows_handle_refused_app_and_engine() {
+    let dir = TempDir::new("mt-refused-wf");
+    let words = refused_workflows_config(dir.path_str());
+
+    let deployments = Deployments {
+        services: HashMap::from([
+            ("refused-engine".to_owned(), "dep-engine".to_owned()),
+            ("refused-app".to_owned(), "dep-app".to_owned()),
+            ("app-with-refused-engine".to_owned(), "dep-good".to_owned()),
+            ("refused-binding".to_owned(), "dep-binding".to_owned()),
+            (
+                "app-with-refused-binding".to_owned(),
+                "dep-good-binding".to_owned(),
+            ),
+        ]),
+        ..Deployments::default()
+    };
+    let (report, errors, logged) = cluster_reporter(deployments);
+
+    let mut runtime = kj_rs_tokio::Runtime::new().unwrap();
+    let io = ffi::loop_io_new(runtime.context()).unwrap();
+    let raw = ffi::factory_new(
+        &PROCESS,
+        io.clone(),
+        ffi::encoded_config_new(words),
+        &test_factory_options(false, true),
+    )
+    .unwrap();
+    let factory = Rc::new(Factory::new(raw));
+    let result = runtime.block_on(async move {
+        let message = factory.config().unwrap();
+        let config = message.get_root::<config::Reader>().unwrap();
+        crate::multithread::refuse_obstacles(&factory, config, &report).unwrap();
+        let server = Server::start(
+            Rc::clone(&factory),
+            &Overrides::default(),
+            report,
+            WorkerConfigs::Coordinator(HashMap::new()),
+            None,
+            None,
+            &HashSet::new(),
+        )
+        .await
+        .unwrap();
+        assert!(!server.report().refuses());
+        assert!(!server.report().is_broken("app-with-refused-engine"));
+        assert!(
+            server
+                .worker("app-with-refused-engine")
+                .unwrap()
+                .namespace(&workflow_namespace_key("refused-engine-wf"))
+                .is_none()
+        );
+        assert!(!server.report().is_broken("app-with-refused-binding"));
+        assert!(
+            server
+                .worker("app-with-refused-binding")
+                .unwrap()
+                .namespace(&workflow_namespace_key("refused-binding-wf"))
+                .is_none()
+        );
+        drop(server);
+        crate::entry::shutdown(factory).await.unwrap();
+        drop(io);
+    });
+    drop(runtime);
+    result.unwrap();
+    assert!(errors.borrow().is_empty(), "{:?}", errors.borrow());
+    let logged = logged.borrow();
+    assert!(
+        logged.iter().any(|l| {
+            l.contains("service app-with-refused-engine: binds refused service refused-engine")
+        }),
+        "{logged:?}"
+    );
+    assert!(
+        logged.iter().any(|l| {
+            l.contains("service app-with-refused-binding: binds refused service refused-binding")
+        }),
+        "{logged:?}"
+    );
+    assert!(
+        !logged
+            .iter()
+            .any(|l| l.contains("is not a Worker") || l.contains("could not initialize")),
+        "{logged:?}"
+    );
+}
+
+#[test]
+fn single_threaded_auto_wires_workflow_namespace() {
+    let dir = TempDir::new("single-thread-auto-wf");
+    let good_key = workflow_namespace_key("auto-wf");
+    let words = config_words(|root| {
+        let mut services = root.init_services(4);
+        init_disk_service(services.reborrow().get(0), "storage", dir.path_str());
+        init_do_worker(
+            services.reborrow().get(1),
+            "wf-engine",
+            &DoWorkerSpec {
+                local_disk: Some("storage"),
+                ..DoWorkerSpec::default()
+            },
+        );
+        init_workflow_binding(services.reborrow().get(2), "wf-binding", "storage");
+        init_workflow_app(
+            services.reborrow().get(3),
+            "wf-good",
+            &WorkflowAppSpec {
+                engine_service: "wf-engine",
+                workflow_name: "auto-wf",
+                missing_binding: false,
+            },
+        );
+    });
+
+    let mut runtime = kj_rs_tokio::Runtime::new().unwrap();
+    let io = ffi::loop_io_new(runtime.context()).unwrap();
+    let factory = Rc::new(Factory::new(
+        ffi::factory_new(
+            &PROCESS,
+            io.clone(),
+            ffi::encoded_config_new(words),
+            &test_factory_options(false, true),
+        )
+        .unwrap(),
+    ));
+    let result = runtime.block_on(async move {
+        let server = Server::start(
+            Rc::clone(&factory),
+            &Overrides::default(),
+            quiet_reporter(&[]),
+            WorkerConfigs::Coordinator(HashMap::new()),
+            None,
+            None,
+            &HashSet::new(),
+        )
+        .await
+        .unwrap();
+        let ns = server
+            .worker("wf-good")
+            .unwrap()
+            .namespace(&good_key)
+            .expect("SingleThreadedAuto must initialize workflow namespace");
+        assert!(ns.is_linked());
+        assert!(
+            ns.apply_forwarded_alarm("deadbeef", None, None).is_ok(),
+            "SingleThreadedAuto must own metadata.sqlite for workflow namespace"
+        );
+        drop(server);
+        crate::entry::shutdown(factory).await.unwrap();
+        drop(io);
+    });
+    drop(runtime);
+    result.unwrap();
+}
+
 #[test]
 fn refused_node_services_are_never_built_even_with_a_tolerant_reporter() {
     let (strict, _, _) = deployment_reporter();
@@ -1707,4 +2174,416 @@ fn refused_node_services_are_never_built_even_with_a_tolerant_reporter() {
             "service router: binds refused service main",
         ]
     );
+}
+
+fn init_kv_worker(
+    mut service: service::Builder<'_>,
+    name: &str,
+    unique_key: &str,
+    blobs_disk: &str,
+    cache_disk: &str,
+    wrapper: bool,
+) {
+    service.set_name(name);
+    let mut w = service.init_worker();
+    w.set_compatibility_date("2026-01-01");
+    if wrapper {
+        let mut modules = w.reborrow().init_modules(2);
+        let mut m0 = modules.reborrow().get(0);
+        m0.set_name("wrapper.js");
+        m0.set_es_module("export { default, KVNamespace } from './kv.js';");
+        let mut m1 = modules.get(1);
+        m1.set_name("kv.js");
+        m1.set_bundled("/workerd/kv.js");
+    } else {
+        let mut m = w.reborrow().init_modules(1).get(0);
+        m.set_name("kv.js");
+        m.set_bundled("/workerd/kv.js");
+    }
+    let mut bindings = w.reborrow().init_bindings(3);
+    let mut shard = bindings.reborrow().get(0);
+    shard.set_name("SHARD");
+    shard
+        .init_durable_object_namespace()
+        .set_class_name("KVNamespace");
+    let mut blobs = bindings.reborrow().get(1);
+    blobs.set_name("BLOBS");
+    blobs.init_service().set_name(blobs_disk);
+    let mut cache = bindings.get(2);
+    cache.set_name("BLOB_CACHE");
+    cache.init_service().set_name(cache_disk);
+    let mut ns = w.reborrow().init_durable_object_namespaces(1).get(0);
+    ns.set_class_name("KVNamespace");
+    ns.set_unique_key(unique_key);
+    ns.set_enable_sql(true);
+    w.get_durable_object_storage().set_local_disk(blobs_disk);
+}
+
+#[test]
+fn kv_blob_cache_dirs_finds_direct_and_wrapped_kv_workers_and_deduplicates() {
+    let base = TempDir::new("kv-blob-cache-dirs");
+    let cache_a = base.0.join("cache-a");
+    let cache_b = base.0.join("cache-b");
+    let readonly = base.0.join("readonly");
+    let non_kv = base.0.join("non-kv");
+    for dir in [&cache_a, &cache_b, &readonly, &non_kv] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let words = {
+        let mut message = capnp::message::Builder::new_default();
+        let config = message.init_root::<config::Builder>();
+        let mut services = config.init_services(9);
+
+        let set_disk = |mut s: service::Builder<'_>, name: &str, path: &PathBuf, writable: bool| {
+            s.set_name(name);
+            let mut d = s.init_disk();
+            d.set_path(path.to_str().unwrap());
+            d.set_writable(writable);
+        };
+        set_disk(services.reborrow().get(0), "disk-a", &cache_a, true);
+        set_disk(services.reborrow().get(1), "disk-b", &cache_b, true);
+        set_disk(services.reborrow().get(2), "disk-ro", &readonly, false);
+        set_disk(services.reborrow().get(3), "disk-non-kv", &non_kv, true);
+
+        init_kv_worker(
+            services.reborrow().get(4),
+            "kv-direct",
+            "kv-direct-ns",
+            "disk-a",
+            "disk-a",
+            false,
+        );
+        init_kv_worker(
+            services.reborrow().get(5),
+            "kv-dup",
+            "kv-dup-ns",
+            "disk-a",
+            "disk-a",
+            false,
+        );
+        init_kv_worker(
+            services.reborrow().get(6),
+            "kv-wrapped",
+            "kv-wrapped-ns",
+            "disk-b",
+            "disk-b",
+            true,
+        );
+        init_kv_worker(
+            services.reborrow().get(7),
+            "kv-ro",
+            "kv-ro-ns",
+            "disk-a",
+            "disk-ro",
+            false,
+        );
+
+        let mut plain = services.get(8);
+        plain.set_name("plain");
+        let mut w = plain.init_worker();
+        w.set_compatibility_date("2026-01-01");
+        let mut m = w.reborrow().init_modules(1).get(0);
+        m.set_name("index.js");
+        m.set_es_module("export default { fetch() { return new Response('ok'); } };");
+        let mut cache = w.init_bindings(1).get(0);
+        cache.set_name("BLOB_CACHE");
+        cache.init_service().set_name("disk-non-kv");
+
+        to_words(&message)
+    };
+
+    let (report, errors) = collecting_reporter();
+    let mut expected = vec![
+        std::fs::canonicalize(&cache_a).unwrap().join("c"),
+        std::fs::canonicalize(&cache_b).unwrap().join("c"),
+    ];
+    expected.sort();
+    start_test_server(
+        words,
+        report,
+        StartOptions {
+            experimental: true,
+            ..StartOptions::default()
+        },
+        move |server| {
+            let message = server.factory().config().unwrap();
+            let config = message.get_root::<config::Reader>().unwrap();
+            let dirs = kv_blob_cache_dirs(config, &server.services, server.report()).unwrap();
+            assert_eq!(dirs, expected);
+            assert!(server.blob_cache_sweeper.get().is_some());
+        },
+    );
+    assert!(errors.borrow().is_empty(), "{:?}", errors.borrow());
+}
+
+#[test]
+fn kv_blob_cache_dirs_uses_winning_duplicate_service() {
+    let base = TempDir::new("kv-blob-cache-dup");
+    let shadowed_dir = base.0.join("shadowed");
+    let winning_dir = base.0.join("winning");
+    std::fs::create_dir_all(&shadowed_dir).unwrap();
+    std::fs::create_dir_all(&winning_dir).unwrap();
+
+    let words = config_words(|root| {
+        let mut services = root.init_services(4);
+        init_disk_service(
+            services.reborrow().get(0),
+            "disk-shadowed",
+            shadowed_dir.to_str().unwrap(),
+        );
+        init_disk_service(
+            services.reborrow().get(1),
+            "disk-winning",
+            winning_dir.to_str().unwrap(),
+        );
+        init_kv_worker(
+            services.reborrow().get(2),
+            "kv",
+            "kv-dup-ns",
+            "disk-shadowed",
+            "disk-shadowed",
+            false,
+        );
+        init_kv_worker(
+            services.reborrow().get(3),
+            "kv",
+            "kv-dup-ns",
+            "disk-winning",
+            "disk-winning",
+            false,
+        );
+    });
+
+    let (report, _) = collecting_reporter();
+    let expected = vec![std::fs::canonicalize(&winning_dir).unwrap().join("c")];
+    start_test_server(
+        words,
+        report,
+        StartOptions {
+            experimental: true,
+            ..StartOptions::default()
+        },
+        move |server| {
+            let message = server.factory().config().unwrap();
+            let config = message.get_root::<config::Reader>().unwrap();
+            let dirs = kv_blob_cache_dirs(config, &server.services, server.report()).unwrap();
+            assert_eq!(dirs, expected);
+        },
+    );
+}
+
+#[test]
+fn factory_bundled_process_id_shares_only_when_requested() {
+    let words = config_words(|_| {});
+    let mut runtime = kj_rs_tokio::Runtime::new().unwrap();
+    let io = ffi::loop_io_new(runtime.context()).unwrap();
+    let encoded = ffi::encoded_config_new(words);
+
+    let shared_opts = test_factory_options(false, false);
+    let mut private_opts = test_factory_options(false, false);
+    private_opts.share_process_state = false;
+
+    let f_shared_a = Factory::new(
+        ffi::factory_new(&PROCESS, io.clone(), encoded.clone(), &shared_opts).unwrap(),
+    );
+    let f_shared_b = Factory::new(
+        ffi::factory_new(&PROCESS, io.clone(), encoded.clone(), &shared_opts).unwrap(),
+    );
+    let f_private_a = Factory::new(
+        ffi::factory_new(&PROCESS, io.clone(), encoded.clone(), &private_opts).unwrap(),
+    );
+    let f_private_b =
+        Factory::new(ffi::factory_new(&PROCESS, io.clone(), encoded, &private_opts).unwrap());
+
+    let shared_a = f_shared_a.bundled_process_id();
+    let shared_b = f_shared_b.bundled_process_id();
+    let private_a = f_private_a.bundled_process_id();
+    let private_b = f_private_b.bundled_process_id();
+
+    assert_eq!(shared_a.len(), 36);
+    assert_eq!(shared_a, shared_b);
+    assert_eq!(private_a.len(), 36);
+    assert_eq!(private_b.len(), 36);
+    assert_ne!(private_a, shared_a);
+    assert_ne!(private_b, shared_a);
+    assert_ne!(private_a, private_b);
+
+    drop((f_shared_a, f_shared_b, f_private_a, f_private_b));
+    drop(io);
+    drop(runtime);
+}
+
+#[test]
+fn server_start_cleans_stale_kv_blob_cache_generations_in_background() {
+    let base = TempDir::new("kv-blob-cache-clean");
+    let root = base.0.join("cache");
+    let cache = root.join("c");
+    let old_gen = cache.join("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+    let stale_flat = cache.join(format!("{}-b-{}", "a".repeat(64), "b".repeat(64)));
+    std::fs::create_dir_all(&old_gen).unwrap();
+    std::fs::write(old_gen.join("old-blob"), b"prior-gen-blob").unwrap();
+    std::fs::write(&stale_flat, b"prior-flat-blob").unwrap();
+
+    let words = config_words(|cfg| {
+        let mut services = cfg.init_services(2);
+        init_disk_service(services.reborrow().get(0), "disk", root.to_str().unwrap());
+        init_kv_worker(
+            services.reborrow().get(1),
+            "kv",
+            "kv-clean-ns",
+            "disk",
+            "disk",
+            false,
+        );
+    });
+
+    let (report, errors) = collecting_reporter();
+    let mut runtime = kj_rs_tokio::Runtime::new().unwrap();
+    let io = ffi::loop_io_new(runtime.context()).unwrap();
+    let raw = ffi::factory_new(
+        &PROCESS,
+        io.clone(),
+        ffi::encoded_config_new(words),
+        &test_factory_options(true, false),
+    )
+    .unwrap();
+    let factory = Rc::new(Factory::new(raw));
+    let current_gen_dir = cache.join(factory.bundled_process_id());
+    std::fs::create_dir_all(&current_gen_dir).unwrap();
+    let active_blob = current_gen_dir.join(format!("{}-b-{}", "c".repeat(64), "d".repeat(64)));
+    std::fs::write(&active_blob, b"current-gen-blob").unwrap();
+
+    let result = runtime.block_on(async move {
+        let server = Server::start(
+            Rc::clone(&factory),
+            &Overrides::default(),
+            report,
+            WorkerConfigs::Eager(HashMap::new()),
+            None,
+            None,
+            &HashSet::new(),
+        )
+        .await
+        .unwrap();
+        assert!(server.blob_cache_sweeper.get().is_some());
+
+        for _ in 0..200 {
+            if !old_gen.exists() && !stale_flat.exists() {
+                break;
+            }
+            factory.sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!old_gen.exists(), "stale generation should be cleaned");
+        assert!(!stale_flat.exists(), "stale flat blob should be cleaned");
+        assert!(active_blob.exists(), "active generation must be preserved");
+
+        drop(server);
+        crate::entry::shutdown(factory).await.unwrap();
+        drop(io);
+    });
+    drop(runtime);
+    result.unwrap();
+    assert!(errors.borrow().is_empty(), "{:?}", errors.borrow());
+}
+
+#[cfg(unix)]
+#[test]
+fn server_start_tolerates_symlinked_kv_blob_cache_without_touching_target() {
+    let base = TempDir::new("kv-blob-cache-symlink");
+    // Name the symlinked root before the real root so `kv_blob_cache_dirs` (sorted `BTreeSet`)
+    // visits `a-symlink-cache/c` before `z-real-cache/c`: waiting for `z-real-cache`'s stale
+    // generation to be cleaned deterministically proves the startup pass ran past the symlink.
+    let symlink_root = base.0.join("a-symlink-cache");
+    let real_root = base.0.join("z-real-cache");
+    let ext = base.0.join("external");
+    std::fs::create_dir_all(&symlink_root).unwrap();
+    std::fs::create_dir_all(&ext).unwrap();
+    let ext_file = ext.join("keep.txt");
+    std::fs::write(&ext_file, b"keep").unwrap();
+    let cache_link = symlink_root.join("c");
+    std::os::unix::fs::symlink(&ext, &cache_link).unwrap();
+
+    let real_old_gen = real_root
+        .join("c")
+        .join("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+    std::fs::create_dir_all(&real_old_gen).unwrap();
+    std::fs::write(real_old_gen.join("old-blob"), b"stale").unwrap();
+    assert!(
+        std::fs::canonicalize(&symlink_root).unwrap() < std::fs::canonicalize(&real_root).unwrap()
+    );
+
+    let words = config_words(|cfg| {
+        let mut services = cfg.init_services(4);
+        init_disk_service(
+            services.reborrow().get(0),
+            "disk-symlink",
+            symlink_root.to_str().unwrap(),
+        );
+        init_disk_service(
+            services.reborrow().get(1),
+            "disk-real",
+            real_root.to_str().unwrap(),
+        );
+        init_kv_worker(
+            services.reborrow().get(2),
+            "kv-symlink",
+            "kv-symlink-ns",
+            "disk-symlink",
+            "disk-symlink",
+            false,
+        );
+        init_kv_worker(
+            services.reborrow().get(3),
+            "kv-real",
+            "kv-real-ns",
+            "disk-real",
+            "disk-real",
+            false,
+        );
+    });
+
+    let (report, errors) = collecting_reporter();
+    let mut runtime = kj_rs_tokio::Runtime::new().unwrap();
+    let io = ffi::loop_io_new(runtime.context()).unwrap();
+    let raw = ffi::factory_new(
+        &PROCESS,
+        io.clone(),
+        ffi::encoded_config_new(words),
+        &test_factory_options(true, false),
+    )
+    .unwrap();
+    let factory = Rc::new(Factory::new(raw));
+    let result = runtime.block_on(async move {
+        let server = Server::start(
+            Rc::clone(&factory),
+            &Overrides::default(),
+            report,
+            WorkerConfigs::Eager(HashMap::new()),
+            None,
+            None,
+            &HashSet::new(),
+        )
+        .await
+        .unwrap();
+        assert!(server.blob_cache_sweeper.get().is_some());
+        for _ in 0..200 {
+            if !real_old_gen.exists() {
+                break;
+            }
+            factory.sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !real_old_gen.exists(),
+            "stale generation in second root should be cleaned"
+        );
+        assert!(cache_link.symlink_metadata().is_ok());
+        assert_eq!(std::fs::read(&ext_file).unwrap(), b"keep");
+        drop(server);
+        crate::entry::shutdown(factory).await.unwrap();
+        drop(io);
+    });
+    drop(runtime);
+    result.unwrap();
+    assert!(errors.borrow().is_empty(), "{:?}", errors.borrow());
 }

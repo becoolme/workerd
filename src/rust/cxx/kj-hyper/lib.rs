@@ -18,8 +18,8 @@
 //!   and asks it for paths ([`client::Peer::Origin`]) or, of an HTTP proxy, for absolute URLs
 //!   sent whole ([`client::Peer::Proxy`]); `pool.client(table).tunnel(host)` is an HTTP CONNECT
 //!   through that peer, handed to C++ as a `kj::AsyncIoStream`;
-//!   `ClientPool::internet(settings, tls, connect)` reaches whatever authority a request's URL
-//!   names through `connect(host, port)`, the caller's connection to it
+//!   `ClientPool::internet(settings, tls, proxy, connect)` reaches a request URL through the
+//!   selected proxy or directly through `connect(host, port)`
 //!   (`connect_allowed(host, port, allow)` is the usual one: resolve, then the first address
 //!   `allow` admits that accepts).
 //! - `body`: message bodies in both directions, and outgoing headers laid out as kj writes them.
@@ -56,7 +56,7 @@
 //! # Dropped kj settings
 //!
 //! No `HttpServerErrorHandler` or `HttpClientErrorHandler`, no caller-supplied `EntropySource`
-//! (handshake keys and frame masks come from `rand`), no pipeline timeout or cancelled-upload
+//! (handshake keys and frame masks come from `BoringSSL`), no pipeline timeout or cancelled-upload
 //! grace period, and no cipher list (`TlsOptions.cipherList` is not applied; see [`tls`]); hyper
 //! answers unparsable requests itself (see [`server`]).
 

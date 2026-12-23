@@ -428,6 +428,7 @@ wd_cc_library(
     implementation_deps = [
         "//src/workerd/util:entropy",
         "//src/workerd/util:thread-scopes",
+        "@capnp-cpp//src/capnp/compat:http-over-capnp",
     ],
     visibility = ["//visibility:public"],
     deps = [
@@ -852,6 +853,13 @@ wd_cc_library(
     deps = [":trace"],
 )
 
+wd_cc_library(
+    name = "tracer-test-util",
+    testonly = True,
+    hdrs = ["tracer-test-util.h"],
+    deps = [":io"],
+)
+
 kj_test(
     src = "otlp-span-submitter-test.c++",
     deps = [
@@ -1025,14 +1033,16 @@ kj_test(
 )
 
 kj_test(
+    # Most cases start a fresh TestFixture isolate (some compiling Durable Object modules). Under
+    # @all-autogates in arm64 debug builds, compiling the per-isolate bootstrap from source can
+    # push a shard past the 15s medium-test timeout on loaded executors.
+    size = "large",
     src = "incoming-request-test.c++",
-    # Most cases start a fresh TestFixture isolate (some compiling Durable Object modules); running
-    # them all in one process can exceed the 15s medium-test timeout in debug builds with all
-    # autogates enabled.
     shard_count = 4,
     deps = [
         ":io",
         ":on-hibernate-event",
+        ":tracer-test-util",
         "//src/workerd/tests:test-fixture",
         "@capnp-cpp//src/kj:kj-async-core",
         "@capnp-cpp//src/kj:kj-async-io",
@@ -1043,6 +1053,7 @@ kj_test(
     src = "trace-scope-test.c++",
     deps = [
         ":io",
+        ":tracer-test-util",
         "//src/workerd/tests:test-fixture",
     ],
 )
@@ -1109,6 +1120,9 @@ kj_test(
 
 kj_test(
     src = "io-context-timer-test.c++",
+    # Each case creates a fresh TestFixture isolate; running them all in one process can exceed
+    # the 15s medium-test timeout in debug builds with all autogates enabled.
+    shard_count = 8,
     deps = [":timer-test-fixture"],
 )
 
