@@ -12,6 +12,7 @@
 #endif
 #include <workerd/api/hibernatable-web-socket.h>
 #include <workerd/api/http.h>
+#include <workerd/api/js-event-target.h>
 #include <workerd/api/navigator-bootstrap.h>
 #include <workerd/api/per-isolate-bootstrap.h>
 #include <workerd/api/restore.h>
@@ -345,18 +346,25 @@ IsRetryableHandler ExportedHandler::isFetchRetryable(jsg::Lock& js) {
 }
 
 ServiceWorkerGlobalScope::ServiceWorkerGlobalScope()
+    // The handler only stores this callback, and runs it once V8 reports a rejected promise.
+    // NOLINTNEXTLINE(workerd-ctor-initializer-this-capture)
     : unhandledRejections([this](jsg::Lock& js,
                               v8::PromiseRejectEvent event,
                               jsg::V8Ref<v8::Promise> promise,
                               jsg::Value value) {
         // If async context tracking is enabled, then we need to ensure that we enter the frame
         // associated with the promise before we invoke the unhandled rejection callback handling.
-        auto ev = js.alloc<PromiseRejectionEvent>(event, kj::mv(promise), kj::mv(value));
-        dispatchEventImpl(js, kj::mv(ev));
+        JsEventTarget::from(js, *this).dispatch(
+            js, JsEvent::createPromiseRejectionEvent(js, event, kj::mv(promise), kj::mv(value)));
       }) {}
 
-void ServiceWorkerGlobalScope::clear() {
-  removeAllHandlers();
+void ServiceWorkerGlobalScope::clear(jsg::Lock& js) {
+  // Under TS_EVENT_TARGET the listeners are state of the context's bootstrap, which goes with the
+  // context and has already been cleaned up when it is disposed, and which a zygote's snapshot of
+  // the context must keep.
+  if (!util::Autogate::isEnabled(util::AutogateKey::TS_EVENT_TARGET)) {
+    JsEventTarget::from(js, *this).removeAllListeners(js);
+  }
   unhandledRejections.clear();
 }
 
@@ -537,7 +545,7 @@ kj::Promise<DeferredProxy<void>> ServiceWorkerGlobalScope::request(kj::HttpMetho
     kj::Maybe<kj::StringPtr> cfBlobJson,
     Worker::Lock& lock,
     kj::Maybe<ExportedHandler&> exportedHandler,
-    kj::Maybe<jsg::Ref<AbortSignal>> abortSignal) {
+    kj::Maybe<JsAbortSignal> abortSignal) {
   TRACE_EVENT("workerd", "ServiceWorkerGlobalScope::request()");
   // To construct a ReadableStream object, we're supposed to pass in an Own<AsyncInputStream>, so
   // that it can drop the reference whenever it gets GC'ed. But in this case the stream's lifetime
@@ -656,7 +664,7 @@ kj::Promise<DeferredProxy<void>> ServiceWorkerGlobalScope::request(kj::HttpMetho
     }
   } else {
     // Fire off the handlers.
-    useDefaultHandling = dispatchEventImpl(lock, event.addRef()).result;
+    useDefaultHandling = JsEventTarget::from(lock, *this).dispatch(lock, event.addRef()).result;
   }
 
   if (useDefaultHandling) {
@@ -765,8 +773,9 @@ void ServiceWorkerGlobalScope::sendTraces(kj::ArrayPtr<kj::Own<Trace>> traces,
     // We only create both events here.
     auto tailEvent = js.alloc<TailEvent>(lock, "tail"_kjc, traces);
     auto traceEvent = js.alloc<TailEvent>(lock, "trace"_kjc, traces);
-    dispatchEventImpl(lock, tailEvent.addRef());
-    dispatchEventImpl(lock, traceEvent.addRef());
+    auto target = JsEventTarget::from(lock, *this);
+    target.dispatch(lock, tailEvent.addRef());
+    target.dispatch(lock, traceEvent.addRef());
 
     // We assume no action is necessary for "default" trace handling.
   }
@@ -806,14 +815,15 @@ void ServiceWorkerGlobalScope::startScheduled(kj::Date scheduledTime,
     }
   } else {
     // Fire off the handlers after confirming there is at least one.
-    if (getHandlerCount("scheduled") == 0) {
+    auto target = JsEventTarget::from(lock, *this);
+    if (target.getListenerCount(lock, "scheduled"_kj) == 0) {
       lock.logWarningOnce(
           "Received a ScheduledEvent but we lack an event listener for scheduled events "
           "(a.k.a. Cron Triggers). Did you remember to call addEventListener(\"scheduled\", ...)?");
       context.setNoRetryScheduled();
       JSG_FAIL_REQUIRE(Error, "No event listener registered for scheduled events.");
     }
-    dispatchEventImpl(lock, event.addRef());
+    target.dispatch(lock, event.addRef());
   }
 }
 
@@ -1211,13 +1221,29 @@ void ServiceWorkerGlobalScope::sendHibernatableWebSocketError(IoContext& context
   }
 }
 
+namespace {
+
+constexpr kj::StringPtr REJECTION_EVENT_TYPES[] = {"unhandledrejection"_kj, "rejectionhandled"_kj};
+
+}  // namespace
+
+void ServiceWorkerGlobalScope::restoreRejectionListenerCount(jsg::Lock& js) {
+  if (util::Autogate::isEnabled(util::AutogateKey::TS_EVENT_TARGET)) {
+    rejectionListenerCount =
+        JsEventTarget::from(js, *this).getListenerCount(js, REJECTION_EVENT_TYPES);
+  }
+}
+
 void ServiceWorkerGlobalScope::emitPromiseRejection(jsg::Lock& js,
     v8::PromiseRejectEvent event,
     jsg::V8Ref<v8::Promise> promise,
     jsg::Value value) {
 
-  const auto hasHandlers = [this] {
-    return getHandlerCount("unhandledrejection"_kj) + getHandlerCount("rejectionhandled"_kj);
+  const auto hasHandlers = [this, &js] {
+    if (util::Autogate::isEnabled(util::AutogateKey::TS_EVENT_TARGET)) {
+      return rejectionListenerCount > 0;
+    }
+    return JsEventTarget::from(js, *this).getListenerCount(js, REJECTION_EVENT_TYPES) > 0;
   };
 
   const auto hasInspector = [] {
@@ -1372,10 +1398,6 @@ TimeoutId::NumberType ServiceWorkerGlobalScope::setInterval(jsg::Lock& js,
   return timeoutId.toNumber();
 }
 
-void ServiceWorkerGlobalScope::clearInterval(jsg::Lock& js, kj::Maybe<jsg::JsNumber> timeoutId) {
-  clearTimeout(js, kj::mv(timeoutId));
-}
-
 jsg::Promise<jsg::Ref<Response>> ServiceWorkerGlobalScope::fetch(jsg::Lock& js,
     kj::OneOf<jsg::Ref<Request>, kj::String> requestOrUrl,
     jsg::Optional<Request::Initializer> requestInit) {
@@ -1514,11 +1536,119 @@ void ServiceWorkerGlobalScope::reportError(jsg::Lock& js, jsg::JsValue error) {
     .error = jsg::JsRef(js, error),
   };
   setErrorEventLocation(js, init, message);
-  auto event = js.alloc<ErrorEvent>(kj::mv(init));
-  if (dispatchEventImpl(
-          js, kj::mv(event), effectiveExceptionPolicy(js, DispatchExceptionPolicy::REPORT))
+  auto policy =
+      JsEventTarget::effectiveExceptionPolicy(js, JsEventTarget::DispatchExceptionPolicy::REPORT);
+  if (JsEventTarget::from(js, *this)
+          .dispatch(js, JsEvent::createErrorEvent(js, kj::mv(init)), policy)
           .result) {
     logError(error);
+  }
+}
+
+jsg::JsValue ServiceWorkerGlobalScope::getBuffer(jsg::Lock& js) {
+  KJ_IF_SOME(p, bufferValue) {
+    return p.getHandle(js);
+  }
+  constexpr auto kSpecifier = "node:buffer"_kj;
+  // This loads the module on first access. With the new module registry, a require() at
+  // evaluation depth 0 drains the microtask queue, so a first access during a request would run
+  // the Worker's pending microtasks inside this getter. node:buffer is a synchronous built-in
+  // that settles without a drain, so it is resolved as if nested in a module evaluation.
+  kj::Maybe<jsg::Lock::ModuleEvaluationScope> scope;
+  if (isNewModuleRegistryEnabled(FeatureFlags::get(js))) {
+    scope.emplace(js);
+  }
+  KJ_IF_SOME(module, js.resolveModule(kSpecifier)) {
+    KJ_IF_SOME(p, bufferValue) {
+      // There's a chance that resolving the module caused side-effects
+      // that set the bufferValue, we let's check again.
+      return p.getHandle(js);
+    }
+    // When requireReturnsDefaultExport flag is enabled, resolveModule returns the
+    // default export directly. Otherwise it returns the module namespace.
+    auto obj = module.has(js, "default"_kj)
+        ? KJ_ASSERT_NONNULL(module.get(js, "default"_kj).tryCast<jsg::JsObject>())
+        : module;
+    auto buffer = obj.get(js, "Buffer"_kj);
+    JSG_REQUIRE(buffer.isFunction(), TypeError, "Invalid node:buffer implementation");
+    bufferValue = jsg::JsRef(js, buffer);
+    return buffer;
+  } else {
+    // If we are unable to resolve the node:buffer module here, it likely
+    // means that we don't actually have a module registry installed. Just
+    // return undefined in this case.
+    bufferValue = jsg::JsRef(js, js.undefined());
+    return js.undefined();
+  }
+}
+
+kj::Maybe<jsg::JsObject> ServiceWorkerGlobalScope::getSnapshotState(jsg::Lock& js) {
+  if (processValue == kj::none && bufferValue == kj::none) return kj::none;
+  auto state = js.objNoProto();
+  KJ_IF_SOME(p, processValue) {
+    state.set(js, "process"_kj, p.getHandle(js));
+  }
+  KJ_IF_SOME(b, bufferValue) {
+    state.set(js, "Buffer"_kj, b.getHandle(js));
+  }
+  return state;
+}
+
+void ServiceWorkerGlobalScope::restoreSnapshotState(jsg::Lock& js, jsg::JsObject state) {
+  if (state.has(js, "process"_kj)) {
+    processValue = jsg::JsRef(js, state.get(js, "process"_kj));
+  }
+  if (state.has(js, "Buffer"_kj)) {
+    bufferValue = jsg::JsRef(js, state.get(js, "Buffer"_kj));
+  }
+}
+
+void ServiceWorkerGlobalScope::setProcess(jsg::Lock& js, jsg::JsValue newProcess) {
+  processValue = jsg::JsRef(js, newProcess);
+}
+
+void ServiceWorkerGlobalScope::setBuffer(jsg::Lock& js, jsg::JsValue newBuffer) {
+  bufferValue = jsg::JsRef(js, newBuffer);
+}
+
+jsg::JsValue ServiceWorkerGlobalScope::getProcess(jsg::Lock& js) {
+  KJ_IF_SOME(p, processValue) {
+    return p.getHandle(js);
+  }
+  // Handle process module redirection based on enable_nodejs_process_v2 flag. This reads
+  // the process object's own module rather than node:process, whose named exports include
+  // the stdio streams and so force them to be built.
+  auto specifier = ([&]() -> kj::StringPtr {
+    if (FeatureFlags::get(js).getEnableNodeJsProcessV2()) {
+      return "node-internal:public_process"_kj;
+    } else {
+      return "node-internal:legacy_process"_kj;
+    }
+  })();
+
+  // Resolved as if nested in a module evaluation, for the reason given in getBuffer().
+  kj::Maybe<jsg::Lock::ModuleEvaluationScope> scope;
+  if (isNewModuleRegistryEnabled(FeatureFlags::get(js))) {
+    scope.emplace(js);
+  }
+  KJ_IF_SOME(module, js.resolveInternalModule(specifier)) {
+    KJ_IF_SOME(p, processValue) {
+      // There's a chance that resolving the module caused side-effects
+      // that set the processValue, we let's check again.
+      return p.getHandle(js);
+    }
+    // When requireReturnsDefaultExport flag is enabled, resolveInternalModule returns the
+    // default export directly. Otherwise it returns the module namespace.
+    auto def = module.has(js, "default"_kj) ? module.get(js, "default"_kj) : jsg::JsValue(module);
+    JSG_REQUIRE(def.isObject(), TypeError, "Invalid node:process implementation");
+    processValue = jsg::JsRef(js, def);
+    return def;
+  } else {
+    // If we are unable to resolve the internal module here, it likely
+    // means that we don't actually have a module registry installed. Just
+    // return undefined in this case.
+    processValue = jsg::JsRef(js, js.undefined());
+    return js.undefined();
   }
 }
 

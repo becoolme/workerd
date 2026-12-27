@@ -69,9 +69,15 @@ rust.toolchain(
 use_repo(
     rust,
     "rust_toolchains",
-    rust_nightly_linux_aarch64 = "rust_linux_aarch64__aarch64-unknown-linux-gnu__nightly_tools",
-    rust_nightly_linux_x86_64 = "rust_linux_x86_64__x86_64-unknown-linux-gnu__nightly_tools",
-    rust_nightly_macos_aarch64 = "rust_macos_aarch64__aarch64-apple-darwin__nightly_tools",
+    rust_nightly_linux_aarch64_cargo = "rust_linux_aarch64__nightly__cargo",
+    rust_nightly_linux_aarch64_rustc = "rust_linux_aarch64__nightly__rustc",
+    rust_nightly_linux_aarch64_std = "rust_linux_aarch64__aarch64-unknown-linux-gnu__nightly_std",
+    rust_nightly_linux_x86_64_cargo = "rust_linux_x86_64__nightly__cargo",
+    rust_nightly_linux_x86_64_rustc = "rust_linux_x86_64__nightly__rustc",
+    rust_nightly_linux_x86_64_std = "rust_linux_x86_64__x86_64-unknown-linux-gnu__nightly_std",
+    rust_nightly_macos_aarch64_cargo = "rust_macos_aarch64__nightly__cargo",
+    rust_nightly_macos_aarch64_rustc = "rust_macos_aarch64__nightly__rustc",
+    rust_nightly_macos_aarch64_std = "rust_macos_aarch64__aarch64-apple-darwin__nightly_std",
 )
 
 register_toolchains("@rust_toolchains//:all")
@@ -136,17 +142,6 @@ crate.annotation(
         "//:patches/rust/crates/hyper/parse-error-explanation.patch",
     ],
 )
-
-# Backport of https://github.com/trifectatechfoundation/zlib-rs/pull/610 (fixes #609, a 0.6.9
-# regression): when a stream is initialized with windowBits = 0 (or 32 for autodetect, as node:zlib
-# streaming createInflate()/createUnzip() use by default), validate the header's CINFO window size
-# against MAX_WBITS before calling Window::set_size() so a corrupt header declaring > 32 KiB
-# returns Z_DATA_ERROR instead of panicking across extern "C" fn inflate. Drop on zlib-rs >= 0.6.10.
-crate.annotation(
-    crate = "zlib-rs",
-    patch_args = ["-p1"],
-    patches = ["//:patches/rust/crates/zlib-rs/wbits-0-validate-window-size.patch"],
-)
 crate.annotation(
     # rust_icu's checked-in bindings and symbol-renaming macro are selected by this value. Keep it
     # synchronized with U_ICU_VERSION_MAJOR_NUM of the Chromium ICU commit pinned in
@@ -191,7 +186,9 @@ crate.annotation(
     patches = ["//:patches/rust/crates/boring-sys/err-lib.patch"],
 )
 
-# Give libclang its built-in headers explicitly so bindgen can run without the clang binary.
+# Give libclang its built-in headers explicitly. CLANG_PATH points bindgen's clang lookup at the
+# hermetic clang: bindgen adds the include paths of the clang it finds, and a clang on the runner's
+# PATH (GitHub's arm64 runners have one) brings built-in headers that shadow ours.
 # Keep the include paths in sync with the LLVM version in llvm.MODULE.bazel.
 inject_repo(
     crate,
@@ -204,6 +201,7 @@ inject_repo(
 
 crate.annotation_select(
     build_script_data = [
+        "@llvm_linux_aarch64_llvm//:bin/clang",
         "@llvm_linux_aarch64_llvm//:lib/clang/23/include",
         "@llvm_linux_aarch64_llvm//:libclang",
         "@sysroot_linux_aarch64//sysroot",
@@ -211,6 +209,7 @@ crate.annotation_select(
     build_script_env = {
         "BINDGEN_EXTRA_CLANG_ARGS": "-isystem $(execpath @llvm_linux_aarch64_llvm//:lib/clang/23/include)",
         "BORING_BSSL_SYSROOT": "$(execpath @sysroot_linux_aarch64//sysroot)",
+        "CLANG_PATH": "$(execpath @llvm_linux_aarch64_llvm//:bin/clang)",
         "LIBCLANG_PATH": "$(execpath @llvm_linux_aarch64_llvm//:libclang)",
     },
     crate = "boring-sys",
@@ -218,6 +217,7 @@ crate.annotation_select(
 )
 crate.annotation_select(
     build_script_data = [
+        "@llvm_linux_x86_64_llvm//:bin/clang",
         "@llvm_linux_x86_64_llvm//:lib/clang/23/include",
         "@llvm_linux_x86_64_llvm//:libclang",
         "@sysroot_linux_x86_64//sysroot",
@@ -225,6 +225,7 @@ crate.annotation_select(
     build_script_env = {
         "BINDGEN_EXTRA_CLANG_ARGS": "-isystem $(execpath @llvm_linux_x86_64_llvm//:lib/clang/23/include)",
         "BORING_BSSL_SYSROOT": "$(execpath @sysroot_linux_x86_64//sysroot)",
+        "CLANG_PATH": "$(execpath @llvm_linux_x86_64_llvm//:bin/clang)",
         "LIBCLANG_PATH": "$(execpath @llvm_linux_x86_64_llvm//:libclang)",
     },
     crate = "boring-sys",

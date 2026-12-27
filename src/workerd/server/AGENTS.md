@@ -160,6 +160,21 @@ Bazel labels: `//src/workerd/server:workerd`, `//src/workerd/server:workerd-cli`
   advances while it makes progress (`kj_rs_tokio::watch_progress`, which misses the busy
   stretches that `progress.rs` names) that stands still for three leases (`Timing::stall_ms`,
   `cluster_logic::watchdog`) fences the node the same way.
+- Cluster file work: a cluster node writes its namespaces' SQLite files with no syncs, as the bucket
+  holds each commit, holds an exclusive cross-process lock on `<namespace_dir>/.cluster` for the
+  lifetime of the namespace, and empties each namespace's directory of what it writes there as it
+  starts, refusing to start over anything else (`claim_directory` / `clear_directory` in
+  `server/actor.rs`, using `cluster::is_cluster_directory`; under `--multithreaded`, only the
+  coordinator claims, locks, and empties it). Local SQLite files are an ephemeral cache reused only
+  on same-epoch dormant resumes within the same process: advancing epochs discards dormant local
+  files and restores from the bucket so un-fsynced files never feed into a bucket snapshot, and
+  broken, aborted, reset, or failed-to-start actors (including facet SQLite open failures) discard
+  dormancy (flushing any pending captured records first via `flush_and_discard`) so the next
+  takeover clears local files and restores from the bucket. A takeover's file work (removing the
+  object's files, its restore's spool and replay, moving restored databases into place, writing the
+  epoch's snapshot) runs on tokio's blocking pool, each task keeping a share of the object's `Hold`
+  (`cluster/leader.rs`), so a cancelled takeover holds the object until its last task ends. SQLite
+  opening the files, numbering a restored facet and cloning a facet stay on the loop.
 - A worker with a `moduleFallback` has a fallback-service thread: `FallbackServiceClient`
   (`fallback-client/fallback-client.h`) starts it as a `kj::Thread`, so it logs as the thread
   that created it does (the JSON logger included), and runs the crate's worker
@@ -169,17 +184,21 @@ Bazel labels: `//src/workerd/server:workerd`, `//src/workerd/server:workerd-cli`
 - `workerd serve --multithreaded` rejects `--inspector-addr`, `--python-save-snapshot`, and
   `--python-save-baseline-snapshot` (unless `--loops=1`, matching `--inspector-addr`; read-only
   `--python-load-snapshot` and `--python-snapshot-dir` are supported). The coordinator and every
-  worker check services before building them (`server/multithread/obstacles.rs` inspects
-  config-level obstacles — `inMemory` Durable Object storage — while
-  `Factory::refused_in_multithreaded` checks compiled compatibility flags for
-  `enable_nodejs_inspector_local_dev`). Python Workers (static, cluster, and dynamic via
-  `workerLoader`) run under `--multithreaded`, sharing one process-wide `PyodideBundleManager` on
-  `ProcessState` so bundles and compiled Wasm modules load once per process. Workflows
-  (`workflowsEngine`) and the bundled `ratelimit` Worker (with per-worker-thread approximate counts)
-  run under `--multithreaded`. In the node's own config, any of these obstacles prevent startup
-  outside `--watch`. In cluster deployments, only the affected services are refused. They never run
-  and answer requests with 500. Other services can bind them with a warning, and calls through those
-  bindings fail.
+  worker check services before building them (`server/multithread/obstacles.rs` queries
+  `Factory::refused_in_multithreaded`, which inspects compiled compatibility flags for
+  `enable_nodejs_inspector_local_dev`). `inMemory` Durable Object storage is supported under
+  `--multithreaded`: actors are sharded deterministically across worker threads with per-actor
+  in-memory `ActorCache` state and in-memory alarms on the owning thread, and stay local
+  (non-replicated) in cluster mode. Idle eviction (10 seconds without requests, `server/actor.rs`)
+  discards an evictable `inMemory` actor's `ActorCache` and any pending in-memory alarm; setting
+  `preventEviction` on the namespace keeps them alive until shutdown. Python Workers (static,
+  cluster, and dynamic via `workerLoader`) run under `--multithreaded`, sharing one process-wide
+  `PyodideBundleManager` on `ProcessState` so bundles and compiled Wasm modules load once per
+  process. Workflows (`workflowsEngine`) and the bundled `ratelimit` Worker (with per-worker-thread
+  approximate counts) run under `--multithreaded`. In the node's own config, any of these obstacles
+  prevent startup outside `--watch`. In cluster deployments, only the affected services are refused.
+  They never run and answer requests with 500. Other services can bind them with a warning, and
+  calls through those bindings fail.
 - Durable and ephemeral namespaces support `preventEviction` on the worker pool. Their objects
   stay alive when idle and reject `unsafe.evict(stub)` (while bulk `evict_all_for_test` skips
   them). Cluster drain hands off durable objects regardless of that flag, and shutdown aborts all
@@ -189,26 +208,26 @@ Bazel labels: `//src/workerd/server:workerd`, `//src/workerd/server:workerd-cli`
   binds and accepts non-loopback stream sockets with pre-accept bounded per-worker backlogs (64) and
   dispatches connections via `Spread` (`server/listen/spread.rs`) to the least-loaded worker; the
   main thread acts as coordinator (serving `loopback:` and UDP sockets, supervising workers and the
-  acceptor, owning `cache` and local-disk `bucket` services, and solely owning each durable
-  namespace's `metadata.sqlite` and `AlarmScheduler`), while `WorkerPool` spawns a fixed pool sized
-  by `default_thread_cap()` to `min(available_parallelism(), memory_limit / 256 MiB)` clamped to
-  `1..=64` (falling back to single-threaded when `1`) with replicated `WorkerFactory`/`Server`
-  instances that serve both HTTP(S)/TCP connections and the Durable Objects deterministically
-  hashed to each worker index. The coordinator validates every Worker once at startup (preloading
-  any static Python Worker's Pyodide bundle into `ProcessState`'s shared `PyodideBundleManager`),
-  shares the validated export/binding metadata with worker threads, and releases validation isolates
-  for lazy-eligible Workers (all non-`moduleFallback` config Workers, including Python Workers);
-  each loop compiles an eligible Worker asynchronously on first dispatch on the loop's on-demand
-  compiler thread (`factory/lazy-compiler.c++`, shared by JS and Python Workers) that stops
-  cleanly on drain/shutdown, and each loop's `Factory` bounds live lazy-compiled isolates with a
-  soft per-loop LRU cache (counting JS and Python isolates uniformly as 1 slot each; process
-  budget `1024`, scaled down to `(memory_limit / 2) / 6 MiB` when a finite Linux cgroup memory
-  limit is set, divided across all loops—workers plus coordinator—with floor `1` when
-  memory-limited or `8` otherwise) that evicts idle isolates and sweeps periodically when busy
-  isolates temporarily push a loop over cap. Each worker thread runs its own
-  `kj_rs_tokio::Runtime` and `LoopIo` over the shared `ProcessState` (which sizes V8's default
-  background platform thread pool to `(default_thread_cap() - 1).clamp(1, 16)` and supplies a
-  process-wide channel token key, named `MemoryCacheProvider`, `BundledProcessState`, and
+  acceptor, owning `cache` and local-disk `bucket` services, and solely owning each disk-backed
+  durable namespace's `metadata.sqlite` and `AlarmScheduler`), while `WorkerPool` spawns a fixed
+  pool sized by `default_thread_cap()` to `min(available_parallelism(), memory_limit / 256 MiB)`
+  clamped to `1..=64` (falling back to single-threaded when `1`) with replicated
+  `WorkerFactory`/`Server` instances that serve both HTTP(S)/TCP connections and the Durable
+  Objects deterministically hashed to each worker index. The coordinator validates every Worker
+  once at startup (preloading any static Python Worker's Pyodide bundle into `ProcessState`'s
+  shared `PyodideBundleManager`), shares the validated export/binding metadata with worker threads,
+  and releases validation isolates for lazy-eligible Workers (all non-`moduleFallback` config
+  Workers, including Python Workers); each loop compiles an eligible Worker asynchronously on
+  first dispatch on the loop's on-demand compiler thread (`factory/lazy-compiler.c++`, shared by
+  JS and Python Workers) that stops cleanly on drain/shutdown, and each loop's `Factory` bounds
+  live lazy-compiled isolates with a soft per-loop LRU cache (counting JS and Python isolates
+  uniformly as 1 slot each; process budget `1024`, scaled down to `(memory_limit / 2) / 6 MiB`
+  when a finite Linux cgroup memory limit is set, divided across all loops—workers plus
+  coordinator—with floor `1` when memory-limited or `8` otherwise) that evicts idle isolates and
+  sweeps periodically when busy isolates temporarily push a loop over cap. Each worker thread runs
+  its own `kj_rs_tokio::Runtime` and `LoopIo` over the shared `ProcessState` (which sizes V8's
+  default background platform thread pool to `(default_thread_cap() - 1).clamp(1, 16)` and supplies
+  a process-wide channel token key, named `MemoryCacheProvider`, `BundledProcessState`, and
   `PyodideBundleManager`), with cross-thread DO calls and coordinator `cache` requests multiplexed
   over persistent `WorkerdDebugPort` loopback sessions (`LoopPortImpl`) and alarm updates
   forwarded asynchronously through `AlarmHub`'s coalescing FIFO outbox. In cluster mode, the

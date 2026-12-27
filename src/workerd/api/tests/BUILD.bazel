@@ -863,6 +863,22 @@ wd_test(
 )
 
 wd_test(
+    src = "sql-engine-test.wd-test",
+    args = ["--experimental"],
+    data = ["sql-engine-test.js"],
+)
+
+wd_test(
+    src = "sql-engine-ts-test.wd-test",
+    args = ["--experimental"],
+    data = ["sql-engine-test.js"],
+    # sql-engine-test@all-autogates covers it.
+    generate_all_autogates_variant = False,
+    # sql-engine-test already lints sql-engine-test.js.
+    lint = False,
+)
+
+wd_test(
     src = "sql-resizable-arraybuffer-test.wd-test",
     args = ["--experimental"],
     data = ["sql-resizable-arraybuffer-test.js"],
@@ -908,14 +924,38 @@ wd_test(
     data = ["abortable-fetch-test.js"],
 )
 
+# The C++ AbortSignal: the every-gate variant leaves out ts-abort-signal, which
+# the -ts cell enables, so that it runs the C++ signal under the TypeScript
+# EventTarget.
 wd_test(
     src = "abortsignal-test.wd-test",
+    all_autogates_variant_excludes = ["ts-abort-signal"],
     args = ["--experimental"],
     data = ["abortsignal-test.js"],
 )
 
 wd_test(
+    src = "abortsignal-test-ts.wd-test",
+    args = ["--experimental"],
+    data = ["abortsignal-test.js"],
+)
+
+# The C++ AbortSignal: the every-gate variant leaves out ts-abort-signal, which
+# the -ts cell enables, so that it runs the C++ signal under the TypeScript
+# EventTarget.
+wd_test(
     src = "abortsignal-rpc-test.wd-test",
+    all_autogates_variant_excludes = ["ts-abort-signal"],
+    args = ["--experimental"],
+    data = [
+        "abortsignal-rpc-test.js",
+        "abortsignal-rpc-test-callee.js",
+        "abortsignal-rpc-test-tail.js",
+    ],
+)
+
+wd_test(
+    src = "abortsignal-rpc-test-ts.wd-test",
     args = ["--experimental"],
     data = [
         "abortsignal-rpc-test.js",
@@ -1656,12 +1696,43 @@ wd_test(
     "transferable-v8-uses",
 ]]
 
-# Top-level event listeners across a startup snapshot. Only the @all-autogates variant runs the
-# pipeline.
+# Top-level event listeners across a startup snapshot, with the C++ EventTarget and with the
+# TypeScript one. Only the @all-autogates variants run the pipeline.
 wd_test(
     src = "startup-snapshot-listeners-test.wd-test",
+    # Its expectations are the C++ EventTarget's.
+    all_autogates_variant_excludes = ["ts-event-target"],
     args = ["--experimental"],
-    data = ["startup-snapshot-listeners-test.js"],
+    data = [
+        "startup-snapshot-listeners-services.capnp",
+        "startup-snapshot-listeners-test.js",
+    ],
+)
+
+wd_test(
+    src = "startup-snapshot-listeners-ts-test.wd-test",
+    args = ["--experimental"],
+    data = [
+        "startup-snapshot-listeners-services.capnp",
+        "startup-snapshot-listeners-test.js",
+    ],
+)
+
+# The TypeScript EventTarget with the C++ AbortSignal, whose listeners are state of its wrapper.
+# Only the @all-autogates variant differs from the target above: it leaves out ts-abort-signal.
+wd_test(
+    name = "startup-snapshot-listeners-ts-cpp-abort-signal-test",
+    src = "startup-snapshot-listeners-ts-test.wd-test",
+    all_autogates_variant_excludes = ["ts-abort-signal"],
+    args = ["--experimental"],
+    data = [
+        "startup-snapshot-listeners-services.capnp",
+        "startup-snapshot-listeners-test.js",
+    ],
+    generate_all_compat_flags_variant = False,
+    generate_default_variant = False,
+    generate_gc_stress_variant = False,
+    lint = False,
 )
 
 # Deferred module namespaces across a startup snapshot. Only the @all-autogates variant runs the
@@ -1740,6 +1811,13 @@ wd_test(
         "startup-snapshot-scheduler-case-test.js",
         "startup-snapshot-scheduler-test.js",
     ],
+)
+
+# A Worker Loader binding across a startup snapshot in every variant.
+wd_test(
+    src = "startup-snapshot-worker-loader-test.wd-test",
+    args = ["--experimental"],
+    data = ["startup-snapshot-bindings-test.js"],
 )
 
 # Functions implemented in C++ across a startup snapshot. Only the @all-autogates variant runs the
@@ -1868,6 +1946,18 @@ wd_test(
     src = "websocket-hibernation.wd-test",
     args = ["--experimental"],
     data = ["websocket-hibernation.js"],
+)
+
+wd_test(
+    src = "websocket-hibernation-attachments-test.wd-test",
+    args = ["--experimental"],
+    data = ["websocket-hibernation-attachments-test.js"],
+)
+
+wd_test(
+    src = "websocket-hibernation-registration-test.wd-test",
+    args = ["--experimental"],
+    data = ["websocket-hibernation-registration-test.js"],
 )
 
 js_binary(
@@ -2126,7 +2216,10 @@ wd_test(
 wd_test(
     src = "request-method-test.wd-test",
     args = ["--experimental"],
-    data = ["request-method-test.js"],
+    data = [
+        "request-method-rpc-test.js",
+        "request-method-test.js",
+    ],
 )
 
 wd_test(
@@ -2236,7 +2329,10 @@ wd_test(
 wd_test(
     src = "worker-loader-test.wd-test",
     args = ["--experimental"],
-    data = ["worker-loader-test.js"],
+    data = [
+        "worker-loader-test.js",
+        "worker-loader-wasm-add.js",
+    ],
     shard_count = 4,
     supports_sharding = True,
 )
@@ -2310,7 +2406,19 @@ wd_test(
 wd_test(
     src = "worker-loader-rab-test.wd-test",
     args = ["--experimental"],
-    data = ["worker-loader-rab-test.js"],
+    data = [
+        "worker-loader-rab-test.js",
+        "worker-loader-wasm-add.js",
+    ],
+)
+
+wd_test(
+    src = "worker-loader-validation-test.wd-test",
+    args = ["--experimental"],
+    data = [
+        "worker-loader-validation-test.js",
+        "worker-loader-wasm-add.js",
+    ],
 )
 
 wd_test(
@@ -2323,6 +2431,18 @@ wd_test(
     src = "worker-loader-quota-test.wd-test",
     args = ["--experimental"],
     data = ["worker-loader-quota-test.js"],
+)
+
+wd_test(
+    src = "worker-loader-no-experimental-test.wd-test",
+    args = ["--experimental"],
+    data = ["worker-loader-no-experimental-test.js"],
+)
+
+wd_test(
+    src = "worker-loader-hibernation-test.wd-test",
+    args = ["--experimental"],
+    data = ["worker-loader-hibernation-test.js"],
 )
 
 wd_test(

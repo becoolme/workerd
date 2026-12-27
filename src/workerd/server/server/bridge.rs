@@ -136,7 +136,7 @@ pub mod ffi {
     // =====================================================================================
     // Plain data
 
-    /// A TCP socket bound before the services start, so a worker can learn its own address
+    /// A TCP or UDP socket bound before the services start, so a worker can learn its own address
     /// (`Worker::Api::getInboundListeners()`).
     #[derive(Clone)]
     struct InboundListener {
@@ -185,7 +185,7 @@ pub mod ffi {
 
     struct WorkerSpec {
         name: String,
-        /// The worker's inbound TCP listeners, for `Worker::Api::getInboundListeners()`.
+        /// The worker's inbound TCP and UDP listeners, for `Worker::Api::getInboundListeners()`.
         inbound_listeners: Vec<InboundListener>,
         /// The `env` object: an encoded `Globals` message (compiled-bindings.capnp), in words.
         /// Unused for dynamic workers, whose env is a `Frankenvalue`.
@@ -866,7 +866,12 @@ pub mod ffi {
             name: &str,
         ) -> Result<KjMaybe<u32>>;
         /// Removes the root actor `root_key`'s databases, its facets', and their index.
+        /// Called on the event loop, through the namespace's storage handle, whereas a takeover
+        /// calls `actor_storage_clear_at` on the blocking pool, by the directory's path.
         fn actor_storage_clear(storage: &ActorStorage, root_key: &str) -> Result<()>;
+        /// `actor_storage_clear` on the namespace directory at `directory`, which it opens
+        /// itself: callable from any thread.
+        fn actor_storage_clear_at(directory: &str, root_key: &str) -> Result<()>;
 
         /// A channel a Worker gave a container's egress, decoded from its token.
         type EgressChannel;
@@ -940,6 +945,9 @@ pub mod ffi {
         fn request_metadata_from_handoff(metadata: &RequestMetadata) -> bool;
         /// The objects whose work made the request, as its maker said.
         fn request_metadata_caused_by(metadata: &RequestMetadata) -> Vec<String>;
+        /// How long from now the request's caller sends it again if it fails before it reaches
+        /// the actor, in nanoseconds; zero if it does not.
+        fn request_metadata_actor_retry_within_ns(metadata: &RequestMetadata) -> u64;
         /// Sets what made the request, also for a peer it is sent to.
         fn request_metadata_set_cause(
             metadata: Pin<&mut RequestMetadata>,
@@ -1144,6 +1152,9 @@ pub mod ffi {
         /// `JsgifyWebSocketErrors`: the WebSocket error handler whose exceptions reach JS as
         /// `Error`s, for every server and client the Rust server runs.
         fn new_jsgify_websocket_errors() -> KjOwn<WebSocketErrorHandler>;
+        /// Whether the `OTHER_HTTP_METHODS` autogate is enabled, so that listeners pass a request
+        /// whose method is outside kj's list to the socket's service.
+        fn other_http_methods_enabled() -> bool;
         /// A `connect()` event delivering one UDP flow, addressed as `address`.
         fn new_udp_connect_event(address: &str, flow: Box<UdpFlow>) -> KjOwn<CustomEvent>;
         fn is_udp_egress(event: Pin<&mut CustomEvent>) -> bool;
@@ -1617,6 +1628,7 @@ pub mod ffi {
         /// The next datagram, or `ended`. One call at a time.
         async unsafe fn receive<'a>(self: &'a UdpFlow) -> Result<UdpDatagram>;
         async unsafe fn send<'a>(self: &'a UdpFlow, datagram: &'a [u8]) -> Result<()>;
+        fn close(self: &UdpFlow);
 
         type UdpEgress;
         async unsafe fn udp_receive<'a>(self: &'a UdpEgress) -> Result<UdpDatagram>;

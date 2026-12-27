@@ -23,9 +23,6 @@ namespace workerd::api {
 using DefaultController = jsg::Ref<ReadableStreamDefaultController>;
 using ByobController = jsg::Ref<ReadableByteStreamController>;
 
-// Whether a pipe was started by pipeThrough(), whose pipe promise is marked as handled.
-WD_STRONG_BOOL(IsPipeThrough);
-
 namespace {
 struct ValueReadable;
 struct ByteReadable;
@@ -199,7 +196,7 @@ class WritableLockImpl {
     jsg::Ref<ReadableStream> readableStreamRef;
     kj::Ptr<ReadableStreamController::PipeController> source;
 
-    kj::Maybe<jsg::Ref<AbortSignal>> maybeSignal;
+    kj::Maybe<JsAbortSignal> maybeSignal;
 
     // Settles the promise returned by pipeTo(). The pipe loop's own outcome feeds it, but when
     // something outside the loop ends the pipe (the destination erroring or closing), shutDown()
@@ -249,7 +246,6 @@ class WritableLockImpl {
       uint8_t preventAbort : 1 = 0;
       uint8_t preventCancel : 1 = 0;
       uint8_t preventClose : 1 = 0;
-      uint8_t pipeThrough : 1 = 0;
     };
     Flags flags{};
 
@@ -260,7 +256,9 @@ class WritableLockImpl {
 
     JSG_MEMORY_INFO(PipeLocked) {
       tracker.trackField("readableStreamRef", readableStreamRef);
-      tracker.trackField("signal", maybeSignal);
+      KJ_IF_SOME(signal, maybeSignal) {
+        signal.trackField(tracker, "signal");
+      }
       tracker.trackField("resolver", resolver);
     }
   };
@@ -562,7 +560,6 @@ bool WritableLockImpl<Controller>::pipeLock(WritableStream& owner,
           .preventAbort = options.preventAbort.orDefault(false),
           .preventCancel = options.preventCancel.orDefault(false),
           .preventClose = options.preventClose.orDefault(false),
-          .pipeThrough = options.pipeThrough,
         },
   });
   return true;
@@ -598,25 +595,20 @@ void WritableLockImpl<Controller>::visitForGc(jsg::GcVisitor& visitor) {
 // with `reason` once the cancel completes, or with the cancel's error if it fails. Without the
 // pipe_to_backward_propagation compatibility flag, the pipe rejects with `reason` right away and
 // the cancel's outcome is ignored.
-jsg::Promise<void> rejectAfterCancel(jsg::Lock& js,
-    kj::Maybe<jsg::Promise<void>> maybeCancel,
-    jsg::JsValue reason,
-    IsPipeThrough isPipeThrough) {
-  bool pipeThrough = isPipeThrough.toBool();
+jsg::Promise<void> rejectAfterCancel(
+    jsg::Lock& js, kj::Maybe<jsg::Promise<void>> maybeCancel, jsg::JsValue reason) {
   if (!FeatureFlags::get(js).getPipeToBackwardPropagation()) {
-    return rejectedMaybeHandledPromise<void>(js, reason, pipeThrough);
+    return rejectedPipeStep(js, reason);
   }
   KJ_IF_SOME(cancel, maybeCancel) {
-    auto onSuccess =
-        JSG_VISITABLE_LAMBDA((reason = reason.addRef(js), pipeThrough), (reason), (jsg::Lock& js) {
-          return rejectedMaybeHandledPromise<void>(js, reason.getHandle(js), pipeThrough);
-        });
-    auto onFailure = [pipeThrough](jsg::Lock& js, jsg::Value error) {
-      return rejectedMaybeHandledPromise<void>(js, jsg::JsValue(error.getHandle(js)), pipeThrough);
+    auto onSuccess = JSG_VISITABLE_LAMBDA((reason = reason.addRef(js)), (reason),
+        (jsg::Lock& js) { return rejectedPipeStep(js, reason.getHandle(js)); });
+    auto onFailure = [](jsg::Lock& js, jsg::Value error) {
+      return rejectedPipeStep(js, jsg::JsValue(error.getHandle(js)));
     };
     return cancel.then(js, kj::mv(onSuccess), kj::mv(onFailure));
   }
-  return rejectedMaybeHandledPromise<void>(js, reason, pipeThrough);
+  return rejectedPipeStep(js, reason);
 }
 
 template <typename Controller>
@@ -624,7 +616,6 @@ void WritableLockImpl<Controller>::PipeLocked::shutDown(jsg::Lock& js, jsg::JsVa
   // Copy what we need first: the source's cancel algorithm can run user JS that re-enters the
   // controller and releases the write-side pipe lock, destroying *this.
   auto pipeResolver = resolver.addRef(js);
-  IsPipeThrough pipeThrough(flags.pipeThrough);
   auto cancel = flags.preventCancel ? releaseSource(js) : releaseSource(js, reason);
   if (!FeatureFlags::get(js).getPipeToBackwardPropagation()) {
     // Without the compatibility flag, the pipe promise is left to the pipe loop, which resolves
@@ -632,26 +623,26 @@ void WritableLockImpl<Controller>::PipeLocked::shutDown(jsg::Lock& js, jsg::JsVa
     return;
   }
   // Whatever the pipe loop later produces is ignored: a promise can only be resolved once.
-  pipeResolver.resolve(js, rejectAfterCancel(js, kj::mv(cancel), reason, pipeThrough));
+  pipeResolver.resolve(js, rejectAfterCancel(js, kj::mv(cancel), reason));
 }
 
 template <typename Controller>
 jsg::Promise<void> WritableLockImpl<Controller>::PipeLocked::finishAbortedPipe(
     jsg::Lock& js, Controller& self, jsg::JsValue reason, Flags flags) {
   if (!flags.preventAbort) {
-    return self.abort(js, reason).then(js, JSG_VISITABLE_LAMBDA((reason = reason.addRef(js), flags, ref = self.addRef()), (reason, ref), (jsg::Lock& js) {
-      return rejectedMaybeHandledPromise<void>(js, reason.getHandle(js), flags.pipeThrough);
+    return self.abort(js, reason).then(js, JSG_VISITABLE_LAMBDA((reason = reason.addRef(js), ref = self.addRef()), (reason, ref), (jsg::Lock& js) {
+      return rejectedPipeStep(js, reason.getHandle(js));
     }));
   }
-  return rejectedMaybeHandledPromise<void>(js, reason, flags.pipeThrough);
+  return rejectedPipeStep(js, reason);
 }
 
 template <typename Controller>
 kj::Maybe<jsg::Promise<void>> WritableLockImpl<Controller>::PipeLocked::checkSignal(
     jsg::Lock& js, Controller& self) {
   KJ_IF_SOME(signal, maybeSignal) {
-    if (signal->getAborted(js)) {
-      auto reason = signal->getReason(js);
+    if (signal.getAborted(js)) {
+      auto reason = signal.getReason(js);
       // Copy the flags before calling releaseSource(): with a cancel reason it runs the
       // source's cancel algorithm (arbitrary user JS) synchronously, and that JS may
       // re-enter the controller and release the write-side pipe lock, destroying *this.
@@ -1404,7 +1395,7 @@ kj::Own<typename ReadableImpl<Self>::Consumer> ReadableImpl<Self>::getConsumer(
 
 template <typename Self>
 WritableImpl<Self>::WritableImpl(
-    jsg::Lock& js, kj::Weak<WritableStream> owner, jsg::Ref<AbortSignal> abortSignal)
+    jsg::Lock& js, kj::Weak<WritableStream> owner, JsAbortSignal abortSignal)
     : owner(kj::mv(owner)),
       signal(kj::mv(abortSignal)) {
   flags.pedanticWpt = FeatureFlags::get(js).getPedanticWpt();
@@ -1422,7 +1413,7 @@ jsg::Promise<void> WritableImpl<Self>::abort(
     }
     return reason;
   }();
-  signal->triggerAbort(js, signalReason);
+  signal.triggerAbort(js, signalReason);
 
   // We have to check this again after the AbortSignal is triggered.
   if (state.isTerminal()) {
@@ -1557,17 +1548,22 @@ void WritableImpl<Self>::advanceQueueIfNeeded(jsg::Lock& js, jsg::Ref<Self> self
 }
 
 template <typename Self>
-jsg::Promise<void> WritableImpl<Self>::close(jsg::Lock& js, jsg::Ref<Self> self) {
+jsg::Promise<void> WritableImpl<Self>::close(
+    jsg::Lock& js, jsg::Ref<Self> self, bool markAsHandled) {
   if (state.template is<StreamStates::Closed>()) {
-    return js.rejectedPromise<void>(js.typeError("This WritableStream has been closed."_kj));
+    return rejectedMaybeHandledPromise<void>(
+        js, js.typeError("This WritableStream has been closed."_kj), markAsHandled);
   }
   KJ_IF_SOME(errored, state.template tryGetUnsafe<StreamStates::Errored>()) {
-    return js.rejectedPromise<void>(errored.getHandle(js));
+    return rejectedMaybeHandledPromise<void>(js, errored.getHandle(js), markAsHandled);
   }
   KJ_ASSERT(isWritable() || state.template is<StreamStates::Erroring>());
   JSG_REQUIRE(
       !isCloseQueuedOrInFlight(), TypeError, "Cannot close a writer that is already being closed");
   auto prp = js.newPromiseAndResolver<void>();
+  if (markAsHandled) {
+    prp.promise.markAsHandled(js);
+  }
   closeRequest = kj::mv(prp.resolver);
 
   if (flags.backpressure && isWritable()) {
@@ -4019,7 +4015,7 @@ kj::Promise<DeferredProxy<void>> ReadableStreamJsController::pumpTo(
 // ======================================================================================
 
 WritableStreamDefaultController::WritableStreamDefaultController(
-    jsg::Lock& js, kj::Weak<WritableStream> owner, jsg::Ref<AbortSignal> abortSignal)
+    jsg::Lock& js, kj::Weak<WritableStream> owner, JsAbortSignal abortSignal)
     : impl(js, kj::mv(owner), kj::mv(abortSignal)) {}
 
 jsg::Promise<void> WritableStreamDefaultController::abort(jsg::Lock& js, jsg::JsValue reason) {
@@ -4030,8 +4026,8 @@ void WritableStreamDefaultController::visitForGc(jsg::GcVisitor& visitor) {
   visitor.visit(impl);
 }
 
-jsg::Promise<void> WritableStreamDefaultController::close(jsg::Lock& js) {
-  return impl.close(js, JSG_THIS);
+jsg::Promise<void> WritableStreamDefaultController::close(jsg::Lock& js, bool markAsHandled) {
+  return impl.close(js, JSG_THIS, markAsHandled);
 }
 
 void WritableStreamDefaultController::error(jsg::Lock& js, jsg::Optional<jsg::JsValue> reason) {
@@ -4046,8 +4042,8 @@ kj::Maybe<ssize_t> WritableStreamDefaultController::getDesiredSize() {
   return impl.getDesiredSize();
 }
 
-jsg::Ref<AbortSignal> WritableStreamDefaultController::getSignal() {
-  return impl.signal.addRef();
+JsAbortSignal WritableStreamDefaultController::getSignal(jsg::Lock& js) {
+  return impl.signal.addRef(js);
 }
 
 kj::Maybe<jsg::JsValue> WritableStreamDefaultController::isErroring(jsg::Lock& js) {
@@ -4163,10 +4159,10 @@ jsg::Promise<void> WritableStreamJsController::close(jsg::Lock& js, bool markAsH
       return rejectedMaybeHandledPromise<void>(js, errored.getHandle(js), markAsHandled);
     }
     KJ_CASE_ONEOF(controller, Controller) {
-      auto promise = controller->close(js);
+      auto promise = controller->close(js, markAsHandled);
       // Retain the same promise for teardown without suppressing an unhandled public close error.
       maybeClosePromise = promise.whenResolved(js);
-      return promise;
+      return kj::mv(promise);
     }
   }
   KJ_UNREACHABLE;
@@ -4367,8 +4363,8 @@ void WritableStreamJsController::setup(jsg::Lock& js,
   // We account for the memory usage of the WritableStreamDefaultController and AbortSignal together
   // because their lifetimes are identical and memory accounting itself has a memory overhead.
   auto controller = js.allocAccounted<WritableStreamDefaultController>(
-      sizeof(WritableStreamDefaultController) + sizeof(AbortSignal), js, owner,
-      js.alloc<AbortSignal>());
+      sizeof(WritableStreamDefaultController) + JsAbortSignal::createdNativeSize(), js, owner,
+      JsAbortSignal::create(js));
   auto& controllerRef = *controller;
   state.transitionTo<Controller>(kj::mv(controller));
   controllerRef.setup(js, kj::mv(underlyingSink), kj::mv(queuingStrategy));
@@ -4406,14 +4402,13 @@ jsg::Promise<void> WritableStreamJsController::pipeLoop(jsg::Lock& js) {
   auto preventAbort = pipeLock.flags.preventAbort;
   auto preventCancel = pipeLock.flags.preventCancel;
   auto preventClose = pipeLock.flags.preventClose;
-  auto pipeThrough = pipeLock.flags.pipeThrough;
 
   if (pipeLock.isSourceReleased()) {
     // Whatever released the source stopped the pipe; finish tearing it down.
     auto reason = isErroredOrErroring(js).orDefault(
         [&] { return js.typeError("This pipe's source has already been released."_kj); });
     lock.releasePipeLock();
-    return rejectedMaybeHandledPromise<void>(js, reason, pipeThrough);
+    return rejectedPipeStep(js, reason);
   }
 
   // At the start of each pipe step, we check to see if either the source or
@@ -4433,37 +4428,33 @@ jsg::Promise<void> WritableStreamJsController::pipeLoop(jsg::Lock& js) {
     pipeLock.releaseSource(js);
     lock.releasePipeLock();
     if (!preventAbort) {
-      auto onSuccess = JSG_VISITABLE_LAMBDA(
-          (pipeThrough, reason = errored.addRef(js)), (reason), (jsg::Lock& js) {
-            return rejectedMaybeHandledPromise<void>(js, reason.getHandle(js), pipeThrough);
-          });
+      auto onSuccess = JSG_VISITABLE_LAMBDA((reason = errored.addRef(js)), (reason),
+          (jsg::Lock& js) { return rejectedPipeStep(js, reason.getHandle(js)); });
       return abort(js, errored).then(js, kj::mv(onSuccess));
     }
-    return rejectedMaybeHandledPromise<void>(js, errored, pipeThrough);
+    return rejectedPipeStep(js, errored);
   }
 
   KJ_IF_SOME(errored, state.tryGetUnsafe<StreamStates::Errored>()) {
     auto reason = errored.getHandle(js);
     auto cancel = preventCancel ? pipeLock.releaseSource(js) : pipeLock.releaseSource(js, reason);
     lock.releasePipeLock();
-    return rejectAfterCancel(js, kj::mv(cancel), reason, IsPipeThrough(pipeThrough));
+    return rejectAfterCancel(js, kj::mv(cancel), reason);
   }
 
   KJ_IF_SOME(erroring, isErroring(js)) {
     auto cancel = preventCancel ? pipeLock.releaseSource(js) : pipeLock.releaseSource(js, erroring);
     lock.releasePipeLock();
-    return rejectAfterCancel(js, kj::mv(cancel), erroring, IsPipeThrough(pipeThrough));
+    return rejectAfterCancel(js, kj::mv(cancel), erroring);
   }
 
   if (pipeLock.source->isClosed()) {
     pipeLock.releaseSource(js);
     lock.releasePipeLock();
     if (!preventClose) {
-      auto promise = close(js);
-      if (pipeThrough) {
-        promise.markAsHandled(js);
-      }
-      return kj::mv(promise);
+      // Like the rejected steps above, the close's promise is a step of the pipe: mark it as
+      // handled, since it may already be rejected (the destination closed) when it is returned.
+      return close(js, true);
     }
     return js.resolvedPromise();
   }
@@ -4472,7 +4463,7 @@ jsg::Promise<void> WritableStreamJsController::pipeLoop(jsg::Lock& js) {
     auto reason = js.typeError("This destination writable stream is closed."_kj);
     auto cancel = preventCancel ? pipeLock.releaseSource(js) : pipeLock.releaseSource(js, reason);
     lock.releasePipeLock();
-    return rejectAfterCancel(js, kj::mv(cancel), reason, IsPipeThrough(pipeThrough));
+    return rejectAfterCancel(js, kj::mv(cancel), reason);
   }
 
   // Assuming we get by that, we perform a read on the source. If the read errors,
@@ -4485,7 +4476,7 @@ jsg::Promise<void> WritableStreamJsController::pipeLoop(jsg::Lock& js) {
   // source (again, depending on options). If the write operation is successful,
   // we call pipeLoop again to move on to the next iteration.
 
-  auto onSuccess = JSG_VISITABLE_LAMBDA((this, ref = addRef(), preventCancel, pipeThrough), (ref),
+  auto onSuccess = JSG_VISITABLE_LAMBDA((this, ref = addRef(), preventCancel), (ref),
       (jsg::Lock & js, ReadResult result) mutable->jsg::Promise<void> {
         auto maybePipeLock = lock.tryGetPipe();
         if (maybePipeLock == kj::none) return js.resolvedPromise();
@@ -4504,7 +4495,7 @@ jsg::Promise<void> WritableStreamJsController::pipeLoop(jsg::Lock& js) {
 
         auto onSuccess = JSG_VISITABLE_LAMBDA((this, ref = addRef()),(ref) ,(jsg::Lock& js) { return pipeLoop(js); } );
 
-        auto onFailure = JSG_VISITABLE_LAMBDA((this, ref = addRef(), preventCancel, pipeThrough),(ref) ,(
+        auto onFailure = JSG_VISITABLE_LAMBDA((this, ref = addRef(), preventCancel),(ref) ,(
                          jsg::Lock& js, jsg::V8Ref<v8::Value> exception) mutable {
       // The write failed. We need to release the source if the pipe lock still exists.
       // The write-side pipe lock is left in place; doError() cleans it up when the
@@ -4514,7 +4505,7 @@ jsg::Promise<void> WritableStreamJsController::pipeLoop(jsg::Lock& js) {
       KJ_IF_SOME(pipeLock, lock.tryGetPipe()) {
         cancel = preventCancel ? pipeLock.releaseSource(js) : pipeLock.releaseSource(js, reason);
       } else {} // Trailing else() to squash compiler warning
-      return rejectAfterCancel(js, kj::mv(cancel), reason, IsPipeThrough(pipeThrough));
+      return rejectAfterCancel(js, kj::mv(cancel), reason);
     } );
 
         auto promise = write(js,
@@ -4996,7 +4987,7 @@ size_t WritableImpl<Self>::jsgGetMemorySelfSize() const {
 
 template <class Self>
 void WritableImpl<Self>::jsgGetMemoryInfo(jsg::MemoryTracker& tracker) const {
-  tracker.trackField("signal", signal);
+  signal.trackField(tracker, "signal");
 
   KJ_SWITCH_ONEOF(state) {
     KJ_CASE_ONEOF(closed, StreamStates::Closed) {}

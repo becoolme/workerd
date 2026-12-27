@@ -222,6 +222,7 @@ const ArrayPrototypeMap = uncurryThis(Array.prototype.map);
 const ArrayPrototypeFilter = uncurryThis(Array.prototype.filter);
 const ArrayPrototypeIncludes = uncurryThis(Array.prototype.includes);
 const ArrayPrototypeIndexOf = uncurryThis(Array.prototype.indexOf);
+const ArrayPrototypePop = uncurryThis(Array.prototype.pop);
 const ArrayPrototypePush = uncurryThis(Array.prototype.push);
 const ArrayPrototypeShift = uncurryThis(Array.prototype.shift);
 const ArrayPrototypeSlice = uncurryThis(Array.prototype.slice);
@@ -313,6 +314,7 @@ const ErrorCaptureStackTrace = (
 // Math / Number (statics - plain value captures)
 const MathMax = Math.max;
 const MathMin = Math.min;
+const MathTrunc = Math.trunc;
 const NumberIsFinite = Number.isFinite;
 const NumberIsNaN = Number.isNaN;
 
@@ -720,6 +722,7 @@ module.exports = ObjectFreeze({
   // Array
   ArrayIsArray,
   ArrayFrom,
+  ArrayPrototypePop,
   ArrayPrototypeForEach,
   ArrayPrototypeMap,
   ArrayPrototypeFilter,
@@ -784,6 +787,7 @@ module.exports = ObjectFreeze({
   // Math / Number
   MathMax,
   MathMin,
+  MathTrunc,
   NumberIsFinite,
   NumberIsNaN,
 

@@ -440,6 +440,7 @@ kj::Maybe<uint32_t> actor_storage_facet_id(const ActorStorage& storage,
     kj::Maybe<uint32_t> parentFacetId,
     ::rust::Str name);
 void actor_storage_clear(const ActorStorage& storage, ::rust::Str rootKey);
+void actor_storage_clear_at(::rust::Str directory, ::rust::Str rootKey);
 
 // A channel a Worker gave a container's egress (`interceptOutboundHttp()` and friends), decoded
 // from its token.
@@ -484,6 +485,7 @@ kj::Maybe<::rust::String> request_metadata_forwarded_by(const RequestMetadata& m
 void request_metadata_set_forwarded_by(RequestMetadata& metadata, ::rust::Str node);
 bool request_metadata_from_handoff(const RequestMetadata& metadata);
 ::rust::Vec<::rust::String> request_metadata_caused_by(const RequestMetadata& metadata);
+uint64_t request_metadata_actor_retry_within_ns(const RequestMetadata& metadata);
 void request_metadata_set_cause(
     RequestMetadata& metadata, bool fromHandoff, ::rust::Vec<::rust::String> causedBy);
 void request_metadata_set_actor_self_token(const WorkerFactory& factory,
@@ -640,6 +642,7 @@ kj::Own<kj::HttpService::Response> new_host_response(
 kj::Own<kj::HttpService::ConnectResponse> new_host_connect_response(
     const WorkerFactory& factory, kj::HttpService::ConnectResponse& inner);
 kj::Own<kj::WebSocketErrorHandler> new_jsgify_websocket_errors();
+bool other_http_methods_enabled();
 kj::Own<WorkerInterface::CustomEvent> new_udp_connect_event(
     ::rust::Str address, ::rust::Box<UdpFlow> flow);
 bool is_udp_egress(WorkerInterface::CustomEvent& event);

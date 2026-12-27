@@ -18,6 +18,7 @@
 #include <workerd/io/legacy-hibernation-manager.h>
 #include <workerd/io/worker-interface.h>
 #include <workerd/io/worker.h>
+#include <workerd/tests/forwarding-web-socket.h>
 #include <workerd/tests/test-fixture.h>
 
 #include <kj/compat/http.h>
@@ -1210,6 +1211,48 @@ KJ_TEST("HibernationManager: smoke (create, accept, query)") {
   fixture.drainAndDestroy(kj::mv(request));
 }
 
+KJ_TEST("HibernationManager: failed acceptance leaves only the original registration") {
+  DispatchStats stats;
+  TestFixture fixture(stubLoopbackParams(stats, kj::str("failed-acceptance")));
+  auto hm = makeTestHm(fixture);
+  auto request = fixture.newIncomingRequest();
+  auto pipe = kj::newWebSocketPipe();
+
+  fixture.enterContext(*request, [&](const TestFixture::Environment& env) {
+    auto ws = env.js.alloc<api::WebSocket>(env.js, kj::mv(pipe.ends[1]));
+    auto original = kj::arr(kj::str("original"));
+    hm->acceptWebSocket(ws.addRef(), original);
+
+    // The JS API rejects double acceptance before calling the manager. Exercise the
+    // manager directly with both a shared tag and a tag unique to the failed attempt.
+    auto rejected = kj::arr(kj::str("original"), kj::str("rejected"));
+    JSG_TRY(env.js) {
+      hm->acceptWebSocket(ws.addRef(), rejected);
+      KJ_FAIL_EXPECT("accepting the same socket twice must fail");
+    }
+    JSG_CATCH(exception) {
+      auto error = env.js.exceptionToKj(kj::mv(exception));
+      KJ_ASSERT(error.getDescription().contains("incompatible state"_kj), error);
+    }
+
+    KJ_EXPECT(hm->getWebSocketCount() == 1);
+    KJ_EXPECT(hm->getWebSockets(env.js, "rejected"_kj).size() == 0);
+    auto matches = hm->getWebSockets(env.js, "original"_kj);
+    KJ_EXPECT(matches.size() == 1 && matches[0].get() == ws.get());
+  });
+
+  fixture.enterWorkerLock([&](Worker::Lock& lock) { hm->hibernateWebSockets(lock); });
+  fixture.enterContext(*request, [&](const TestFixture::Environment& env) {
+    // Unfiltered enumeration must be able to revive every registered WebSocket.
+    auto sockets = hm->getWebSockets(env.js, kj::none);
+    KJ_ASSERT(sockets.size() == 1);
+    auto tagged = hm->getWebSockets(env.js, "original"_kj);
+    KJ_ASSERT(tagged.size() == 1);
+    KJ_EXPECT(tagged[0].get() == sockets[0].get());
+  });
+  fixture.drainAndDestroy(kj::mv(request));
+}
+
 KJ_TEST("HibernationManager: DO sends string message to eyeball") {
   DispatchStats stats;
   TestFixture fixture(stubLoopbackParams(stats, kj::str("do-send-string")));
@@ -1884,6 +1927,111 @@ KJ_TEST("HibernationManager: comm survives hibernation + actor eviction (cross-I
   KJ_ASSERT(msg2.is<kj::String>() && msg2.get<kj::String>() == "post-evict"_kj);
 
   fixture.drainAndDestroy(kj::mv(request2));
+}
+
+KJ_TEST("HibernationManager: hibernation transfers the attachment out of the old wrapper") {
+  DispatchStats stats;
+  TestFixture fixture(stubLoopbackParams(stats, kj::str("attachment-transfer")));
+  auto hm = makeTestHm(fixture);
+  auto request = fixture.newIncomingRequest();
+  auto pipe = kj::newWebSocketPipe();
+  kj::Maybe<jsg::Ref<api::WebSocket>> retained;
+  fixture.enterContext(*request, [&](const TestFixture::Environment& env) {
+    auto ws = env.js.alloc<api::WebSocket>(env.js, kj::mv(pipe.ends[1]));
+    auto tags = kj::arr(kj::str("tag"));
+    hm->acceptWebSocket(ws.addRef(), tags);
+    ws->serializeAttachment(env.js, env.js.str("original"_kj));
+    retained = kj::mv(ws);
+  });
+
+  fixture.enterWorkerLock([&](Worker::Lock& lock) { hm->hibernateWebSockets(lock); });
+  fixture.enterContext(*request, [&](const TestFixture::Environment& env) {
+    auto& js = env.js;
+    auto& old = KJ_ASSERT_NONNULL(retained);
+    KJ_EXPECT(old->deserializeAttachment(js) == kj::none);
+    auto sockets = hm->getWebSockets(js, kj::none);
+    KJ_ASSERT(sockets.size() == 1 && old.get() != sockets[0].get());
+    auto& revived = sockets[0];
+    auto tagged = hm->getWebSockets(js, "tag"_kj);
+    KJ_ASSERT(tagged.size() == 1);
+    KJ_EXPECT(tagged[0].get() == revived.get());
+    auto read = [&](api::WebSocket& ws) { return KJ_ASSERT_NONNULL(ws.deserializeAttachment(js)); };
+    KJ_EXPECT(read(*revived).strictEquals(js.str("original"_kj)));
+    revived->serializeAttachment(js, js.str("new"_kj));
+    KJ_EXPECT(old->deserializeAttachment(js) == kj::none);
+    // A retained wrapper can still store a local attachment without changing the live WebSocket.
+    old->serializeAttachment(js, js.str("local"_kj));
+    KJ_EXPECT(read(*old).strictEquals(js.str("local"_kj)));
+    KJ_EXPECT(read(*revived).strictEquals(js.str("new"_kj)));
+    retained = kj::none;
+  });
+  pipe.ends[0]->close(1000, "done").wait(fixture.getWaitScope());
+  fixture.pollEventLoop();
+  KJ_ASSERT(hm->getWebSocketCount() == 0);
+  fixture.drainAndDestroy(kj::mv(request));
+}
+
+class CountingWebSocket final: public ForwardingWebSocket {
+ public:
+  CountingWebSocket(kj::Own<kj::WebSocket> inner, size_t& sendCount)
+      : ForwardingWebSocket(kj::mv(inner)),
+        sendCount(sendCount) {}
+
+  kj::Promise<void> send(kj::ArrayPtr<const char> message) override {
+    ++sendCount;
+    return ForwardingWebSocket::send(message);
+  }
+  kj::Promise<void> send(kj::ArrayPtr<const kj::byte> message) override {
+    ++sendCount;
+    return ForwardingWebSocket::send(message);
+  }
+
+ private:
+  size_t& sendCount;
+};
+
+KJ_TEST("HibernationManager: a queued write cannot start after context abort") {
+  size_t sendCount = 0;
+  DispatchStats stats;
+  TestFixture fixture(stubLoopbackParams(stats, kj::str("post-abort")));
+  auto hm = makeTestHm(fixture);
+  auto request = fixture.newIncomingRequest();
+  auto pipe = kj::newWebSocketPipe();
+  auto& peer = *pipe.ends[0];
+  auto& waitScope = fixture.getWaitScope();
+  fixture.enterContext(*request, [&](const TestFixture::Environment& env) {
+    auto endpoint = kj::heap<CountingWebSocket>(kj::mv(pipe.ends[1]), sendCount);
+    auto ws = env.js.alloc<api::WebSocket>(env.js, kj::mv(endpoint));
+    hm->acceptWebSocket(ws.addRef(), nullptr);
+    ws->send(env.js, env.js.str("first"_kj));
+    ws->send(env.js, env.js.str("second"_kj));
+  });
+
+  // Both writes can pass their output gate. Only the first starts, and it stays blocked
+  // because the peer hasn't read yet.
+  fixture.pollEventLoop();
+  KJ_ASSERT(sendCount == 1);
+  auto& context = request->getContext();
+  KJ_ASSERT(context.hasPendingWebSocketPumps());
+  context.abort(KJ_EXCEPTION(DISCONNECTED, "test abort"));
+
+  auto first = peer.receive();
+  KJ_ASSERT(first.poll(waitScope));
+  KJ_ASSERT(first.wait(waitScope).get<kj::String>() == "first"_kj);
+
+  // A send canceled before delivery would be invisible to the peer.
+  fixture.pollEventLoop();
+  KJ_EXPECT(sendCount == 1);
+
+  // Stopping the pump leaves the peer's read pending while the manager holds the WebSocket.
+  // Releasing the WebSocket instead fails the read with DISCONNECTED. Neither delivers data.
+  auto secondDelivered =
+      peer.receive().then([](kj::WebSocket::Message&&) { return true; }, [](kj::Exception&& e) {
+    KJ_EXPECT(e.getType() == kj::Exception::Type::DISCONNECTED, e);
+    return false;
+  });
+  KJ_EXPECT(!secondDelivered.poll(waitScope) || !secondDelivered.wait(waitScope));
+  fixture.drainAndDestroy(kj::mv(request));
 }
 
 KJ_TEST("HibernationManager: in-flight DO close lost across IoContext destruction") {
