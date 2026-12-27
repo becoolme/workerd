@@ -7,6 +7,7 @@
 
 #include <workerd/api/actor-state.h>
 #include <workerd/api/global-scope.h>
+#include <workerd/api/js-event-target.h>
 #include <workerd/api/per-isolate-bootstrap.h>
 #include <workerd/api/sockets.h>
 #include <workerd/api/streams/common.h>  // for api::StreamEncoding
@@ -40,6 +41,7 @@
 #include <workerd/util/batch-queue.h>
 #include <workerd/util/color-util.h>
 #include <workerd/util/mimetype.h>
+#include <workerd/util/sentry.h>
 #include <workerd/util/stream-utils.h>
 #include <workerd/util/thread-scopes.h>
 #include <workerd/util/use-perfetto-categories.h>
@@ -699,7 +701,7 @@ struct Worker::Isolate::Impl {
       lock->withinHandleScope([&] {
         auto v8Context = context.getHandle(*lock);
         cleanupPerIsolateBootstrap(*lock, v8Context);
-        context->clear();
+        context->clear(*lock);
         KJ_IF_SOME(i, impl.inspector) {
           i.get()->contextDestroyed(v8Context);
         }
@@ -1398,6 +1400,9 @@ Worker::Isolate::Isolate(kj::Own<Api> apiParam,
         } catch (jsg::JsExceptionThrown&) {
           // V8 expects us to just return.
           return;
+        } catch (kj::Exception& e) {
+          // A C++ exception must not unwind through V8's frames.
+          LOG_EXCEPTION("promiseRejectCallback", e);
         }
       }
     });
@@ -1657,7 +1662,6 @@ Worker::Script::Script(kj::Own<const Isolate> isolateParam,
       if (modular) {
         // Modules can't be compiled for multiple contexts. We need to create the real context now.
         auto& mContext = impl->moduleContext.emplace(newContext(lock));
-        mContext->enableWarningOnSpecialEvents();
         context = mContext.getHandle(lock);
         recordedLock.setupContext(context);
 
@@ -1668,9 +1672,25 @@ Worker::Script::Script(kj::Own<const Isolate> isolateParam,
         // to be correctly placed.
         perIsolateBootstrapPostSnapshot(isolate->getApi(), lock, context);
 
+        // After the bootstrap, which under TS_EVENT_TARGET holds the global scope's listeners.
+        JSG_WITHIN_CONTEXT_SCOPE(lock, context, [&](jsg::Lock& js) {
+          api::JsEventTarget::from(js, *mContext).enableWarningOnSpecialEvents(js);
+        });
+
         if (lock.isStartingFromSnapshot()) {
           auto& isolateBase = jsg::IsolateBase::from(lock.v8Isolate);
           const auto& artifact = isolateBase.finalizedSnapshotArtifact();
+
+          // The zygote's global scope state (process, Buffer) carries over to the fresh one.
+          KJ_IF_SOME(index, artifact.globalScopeStateIndex) {
+            JSG_WITHIN_CONTEXT_SCOPE(lock, context, [&](jsg::Lock& js) {
+              mContext->restoreSnapshotState(
+                  js, jsg::JsObject(isolateBase.extractOnceFromSnapshot(context, index)));
+            });
+          }
+
+          JSG_WITHIN_CONTEXT_SCOPE(
+              lock, context, [&](jsg::Lock& js) { mContext->restoreRejectionListenerCount(js); });
 
           // Re-register the zygote's top-level event listeners on the fresh global scope, in
           // C++ and as they were registered: the callback and receiver the zygote's registration
@@ -2826,7 +2846,9 @@ Worker::Worker(kj::Own<const Script> scriptParam,
         // zygote's listener map, and clear() below drops the zygote global's listener map along
         // with its identity handles. Pin what each registration left (identity, callback,
         // receiver) and its options, so that the replay in the Script constructor re-registers
-        // it as it was.
+        // it as it was. Under TS_EVENT_TARGET the C++ map stays empty: the global scope's
+        // listeners are state of the per-isolate bootstrap, which the snapshot carries, and
+        // clear() leaves them be.
         auto canRestoreListeners =
             script->isolate->getApi().tryGetEventListenerCallbackTypeHandler(lock) != kj::none;
         (*jsContext)
@@ -2854,6 +2876,17 @@ Worker::Worker(kj::Own<const Script> scriptParam,
             "startup snapshot: a connect or DNS override was registered before the snapshot; "
             "the Worker started from it would not have the override");
 
+        // The global scope's own state for its JavaScript (process, Buffer), which the
+        // restored Worker's fresh global scope would otherwise lack.
+        JSG_WITHIN_CONTEXT_SCOPE(lock, context, [&](jsg::Lock& js) {
+          auto state = (*jsContext)->getSnapshotState(js);
+          if (state != kj::none) {
+            isolateBase.mutableSnapshotArtifact().globalScopeStateIndex =
+                isolateBase.pinIntoSnapshot(
+                    context, v8::Local<v8::Object>(KJ_ASSERT_NONNULL(state)));
+          }
+        });
+
         // Bundle the per-isolate bootstrap's JS-held state and pin it, the last of the record
         // steps. This also releases the bootstrap's C++ state, which createSnapshotBlob() would
         // otherwise reject as a live handle; a context the zygote abandons releases it when the
@@ -2880,7 +2913,7 @@ Worker::Worker(kj::Own<const Script> scriptParam,
       auto rustTemplateHandles =
           ::workerd::rust::jsg::pinResourceTemplatesIntoSnapshot(lock.v8Isolate);
       auto contextGlobal = jsContext->extractContextGlobalForSnapshot();
-      (*jsContext)->clear();
+      (*jsContext)->clear(lock);
       const_cast<Script&>(*script).impl->moduleContext = kj::none;
       impl->context = kj::none;
       isolateBase.createSnapshotBlob(kj::mv(contextGlobal), kj::mv(rustTemplateHandles),
@@ -2961,10 +2994,13 @@ kj::Maybe<RequestObserver&> Worker::Lock::TakeSynchronously::getRequest() {
 struct Worker::Lock::Impl {
   Isolate::Impl::Lock recordedLock;
   jsg::Lock& inner;
+  // Declared after the lock, so it is destroyed while the lock is still held.
+  jsg::AsyncContextFrame::RestoreScope frameRestore;
 
   Impl(const Worker& worker, LockType lockType, jsg::V8StackScope& stackScope)
       : recordedLock(worker.getIsolate(), lockType, stackScope),
-        inner(*recordedLock.lock) {}
+        inner(*recordedLock.lock),
+        frameRestore(inner) {}
 };
 
 Worker::Lock::Lock(const Worker& constWorker, LockType lockType, jsg::V8StackScope& stackScope)
@@ -3274,11 +3310,11 @@ void Worker::Lock::validateHandlers(ValidationErrorReporter& errorReporter) {
 
     KJ_IF_SOME(c, worker.impl->context) {
       // Service workers syntax.
-      auto handlerNames = c->getHandlerNames();
+      auto handlerNames = api::JsEventTarget::from(js, *c).getListenerTypes(js);
       kj::Vector<kj::String> handlers;
       for (auto& name: handlerNames) {
-        if (!ignoredHandlers.contains(name)) {
-          handlers.add(kj::str(name));
+        if (!ignoredHandlers.contains(kj::StringPtr(name))) {
+          handlers.add(kj::mv(name));
         }
       }
       if (handlers.empty()) {
@@ -4423,9 +4459,13 @@ struct Worker::Actor::Impl {
   // Handles output locks.
   OutputGate outputGate;
 
-  // All incoming requests are registered with this, so that work can be forcefully canceled when
-  // the Actor is aborted.
+  // Active actor events (request handlers, alarms, custom events, etc.) are registered with this
+  // so they can be forcefully canceled when the Actor is aborted.
   kj::Canceler abortCanceler;
+
+  // Covers the whole HTTP request including Stage 3 deferred proxies. See
+  // getDeferredProxyCanceler() in worker.h.
+  kj::Canceler deferredProxyCanceler;
 
   // `ioContext` is initialized upon delivery of the first request.
   kj::Maybe<kj::Own<IoContext>> ioContext;
@@ -4530,6 +4570,7 @@ struct Worker::Actor::Impl {
   ~Impl() noexcept(false) {
     // Don't cancel anything if we weren't actually aborted.
     abortCanceler.release();
+    deferredProxyCanceler.release();
   }
 };
 
@@ -4762,6 +4803,18 @@ void Worker::Actor::shutdownActorCache(kj::Maybe<const kj::Exception&> error) {
   }
 }
 
+namespace {
+
+kj::Exception makeInFlightActorError(const kj::Exception& error) {
+  // Every event the canceler holds had entered the actor, so its handler may have run: mark the
+  // failure so that callers do not retry it as one that was never delivered.
+  auto inFlightError = error.clone();
+  jsg::setActorDeliveryPosition(inFlightError, jsg::ActorDeliveryPosition::MAY_HAVE_RUN_USER_CODE);
+  return inFlightError;
+}
+
+}  // namespace
+
 void Worker::Actor::abort(const kj::Exception& error, uint16_t reasonCode) {
   KJ_IF_SOME(ctx, impl->ioContext) {
     if (ctx->getAbortReason() != kj::none) {
@@ -4779,16 +4832,13 @@ void Worker::Actor::abort(const kj::Exception& error, uint16_t reasonCode) {
   impl->abortedWith = error.clone();
   impl->shutdownFlag.signal();
 
-  // Now hard-cancel everything that might be using the actor. Every event the canceler holds had
-  // entered the actor, so its handler may have run: mark the failure so that callers do not retry
-  // it as one that was never delivered.
-  //
-  // Canceling tasks can queue more tasks (especially drain() tasks), so keep canceling until
-  // nothing more is queued.
-  auto inFlightError = error.clone();
-  jsg::setActorDeliveryPosition(inFlightError, jsg::ActorDeliveryPosition::MAY_HAVE_RUN_USER_CODE);
-  while (!impl->abortCanceler.isEmpty()) {
+  // Now hard-cancel everything that might be using the actor, including deferred proxies.
+  // Canceling tasks can queue more tasks (especially drain() tasks), so keep canceling across
+  // both cancelers until both are empty.
+  auto inFlightError = makeInFlightActorError(error);
+  while (!impl->abortCanceler.isEmpty() || !impl->deferredProxyCanceler.isEmpty()) {
     impl->abortCanceler.cancel(inFlightError);
+    impl->deferredProxyCanceler.cancel(inFlightError);
   }
 
   KJ_IF_SOME(ctx, impl->ioContext) {
@@ -4827,6 +4877,10 @@ kj::Promise<void> Worker::Actor::onBroken() {
 
 kj::Canceler& Worker::Actor::getAbortCanceler() {
   return impl->abortCanceler;
+}
+
+kj::Canceler& Worker::Actor::getDeferredProxyCanceler() {
+  return impl->deferredProxyCanceler;
 }
 
 const Worker::Actor::Id& Worker::Actor::getId() {

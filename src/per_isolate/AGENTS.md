@@ -41,8 +41,8 @@ at context creation, before any user code. C++ entry point:
   `module.exports = {...}`. The `src/node/` ESM-only rule does NOT apply
   here. Circular requires are a FATAL startup error — keep modules
   acyclic (e.g., `webstreams/ring-buffer` is a leaf, and
-  `webstreams/native` requires only `common`, `ring-buffer`, `queue` and
-  `view-extent`).
+  `webstreams/native` requires only `common`, `ring-buffer`, `queue`,
+  `view-extent` and `abort/abort-internals`).
 - TypeScript `import type` / `export type` are used freely for type
   plumbing (fully erased; the loader only sees `module.exports`).
 - `main-post.ts` installs the real stream globals (ReadableStream et al.)
@@ -122,13 +122,12 @@ at context creation, before any user code. C++ entry point:
 - `main-post.ts` installs `atob()` and `btoa()` (`atob-btoa.ts`) on the
   global scope's prototype; see `src/tests/atob-btoa/AGENTS.md`. Their types
   are in `types/defines/atob-btoa.d.ts`.
-- Under the `TS_TIMERS` autogate, `main.ts` installs the TypeScript
-  `setTimeout()`, `clearTimeout()`, `setInterval()`, `clearInterval()` and
-  `queueMicrotask()` (`timers.ts`), and `main-post.ts`, under
-  `nodejs_compat_v2`, `setImmediate()` and `clearImmediate()`, which replace
-  the C++ methods of the global scope and schedule through them
-  (`nativeOps('timers')`); see `src/tests/timers/AGENTS.md`. Their types are
-  in `types/defines/timers.d.ts`, but for `setImmediate()` and
+- `main.ts` installs `setTimeout()`, `clearTimeout()`, `setInterval()`,
+  `clearInterval()` and `queueMicrotask()` (`timers.ts`), and `main-post.ts`,
+  under `nodejs_compat_v2`, `setImmediate()` and `clearImmediate()`, on the
+  global scope's prototype. They schedule through the global scope's C++
+  methods (`nativeOps('timers')`); see `src/tests/timers/AGENTS.md`. Their
+  types are in `types/defines/timers.d.ts`, but for `setImmediate()` and
   `clearImmediate()`, which the global scope's `nodejs_compat_v2` override
   declares.
 - Under `global_navigator`, `main-post.ts` installs the `navigator` global.
@@ -156,6 +155,24 @@ at context creation, before any user code. C++ entry point:
   `main-post.ts`. `api/per-isolate-bootstrap-test.c++` fails if no flags
   install a class of `GlobalNestedTypes`, and lists the flags that install
   them all.
+  Under the `TS_EVENT_TARGET` autogate, `main-post.ts` then replaces the C++
+  `EventTarget`, `Event` and `CustomEvent`, and the classes of the runtime's
+  events with values of their own (`MessageEvent`, `OpenEvent`, `CloseEvent`,
+  `ErrorEvent`, `PromiseRejectionEvent`), with the TypeScript ones, keeping
+  their properties' places, and re-parents the runtime's C++ targets and
+  events onto them, the global scope's prototype chain included; see
+  `events/AGENTS.md`.
+- Under the `TS_ABORT_SIGNAL` autogate as well, `main-post.ts` installs the
+  TypeScript `AbortSignal` and `AbortController` (`abort/abort-signal.ts`),
+  which replace the C++ classes in `api/basics.h`. The gate does nothing
+  without `TS_EVENT_TARGET`, whose `EventTarget` they extend. A signal is an
+  ordinary object with its state under V8-private keys, which the runtime
+  reads and writes through `api/js-abort-signal.h`; its native consumers and
+  RPC clones are on its `AbortSignalHandle` (`nativeOps('abort')`). The
+  bootstrap's consumers of signals (streams, `scheduler.wait()`,
+  `EventSource`, the `signal` option) reach either class only through
+  `abort/abort-internals`. `src/tests/abort/AGENTS.md` describes the
+  behavior and keeps the ledger of differences.
 - Under the `TS_RPC_ENTRYPOINTS` autogate, `main-post.ts` loads
   `entrypoints.ts`, whose `WorkerEntrypoint`, `DurableObject` and
   `WorkflowEntrypoint` replace the C++ classes in `api/workers-module.h`.
@@ -167,14 +184,15 @@ at context creation, before any user code. C++ entry point:
   prototype chain reaches. `nativeOps('entrypoints')` checks the `ctx`
   argument as the C++ constructors' parameter types do.
   See `src/tests/entrypoints/AGENTS.md`.
-- Under `nodejs_compat_v2`, `main-post.ts` defines `Buffer` and `process` as
-  lazy data properties of the global, as `JSG_INSTANCE_PROPERTY` made them
-  native data properties before. `node-globals.ts` resolves each one's
-  module (`nativeOps('globals')`) when that global is first read. V8 then
-  holds the value, or what user code assigned, as a data property of the
-  global, so a startup snapshot carries it with the context.
-- EventTarget subclasses reach the (still C++) EventTarget they extend only
-  through `events/event-target-internals`; see `events/AGENTS.md`.
+- Under the `TS_SQL_STORAGE` autogate, `storage.sql` of a Durable Object is the
+  object `storage/sql.ts` makes, which C++ loads when a Durable Object first uses
+  it (`DurableObjectStorage::getSql()`). It is the API only: SQLite, the statement
+  cache and the conversion of values stay in C++ (`SqlStorage::Handle` in
+  `api/sql.h`), which returns rows in batches. `api/tests/sql-engine-test.js` and
+  `sql-test.js` run on both.
+- EventTarget subclasses reach the EventTarget they extend, C++ or
+  TypeScript as the `TS_EVENT_TARGET` autogate says, only through
+  `events/event-target-internals`; see `events/AGENTS.md`.
 - Files are auto-discovered (`BUILD.bazel` and `tsconfig.json` both glob
   `**/*.ts`). No registration needed for new files. A file can't share its
   name with a directory, such as `crypto.ts` beside `crypto/`: their
@@ -275,6 +293,10 @@ returns it from `Worker::Api::getEmbedderBootstrap()`.
   other intrinsics and no bootstrap state.
 - A module that keeps a C++ API's Illegal invocation error takes its message
   from `runtime-class.ts`.
+- A module that takes over a C++ method with an `int` or a
+  `jsg::USVString` argument, or a dictionary member of one of those types,
+  converts it with `jsg-convert.ts`, which runs user code and throws as
+  C++ JSG does.
 - A module that takes over a C++ method with a `jsg::Sequence` argument
   converts it with `tryConvertSequence()` (`jsg-sequence.ts`), which runs
   user code and throws as C++ JSG does. Its element converter must convert

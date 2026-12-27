@@ -106,7 +106,7 @@ namespace workerd::util {
   V(TS_CLOUDFLARE_GLOBAL)                                                                          \
   /* The `scheduler` global is the TypeScript implementation from the per-isolate bootstrap        \
      (src/per_isolate/scheduler.ts), a WebIDL layer over the same native timer and abort           \
-     handling, rather than the C++ Scheduler class in api/basics.h. */                             \
+     handling, rather than the C++ Scheduler class in api/scheduler.h. */                          \
   V(TS_SCHEDULER)                                                                                  \
   /* KILL SWITCH: unlike most autogates, enabling this one turns a feature OFF.                    \
      By default, each Durable Object instance can have at most 32768 non-hibernatable WebSockets   \
@@ -168,13 +168,6 @@ namespace workerd::util {
      TextDecoderStream (TypeScript streams), EventSource, and urlencoded parsing also use it;      \
      only the legacy C++ TextDecoderStream keeps the C++ decoder. */                               \
   V(TS_TEXT_DECODER)                                                                               \
-  /* The globals setTimeout(), clearTimeout(), setInterval(), clearInterval() and                  \
-     queueMicrotask(), and under nodejs_compat_v2 setImmediate() and clearImmediate(), are the     \
-     TypeScript functions from the per-isolate bootstrap (src/per_isolate/timers.ts) rather than   \
-     the C++ methods in api/global-scope.h. They schedule through those methods, so timer ids      \
-     stay unique across both, and setImmediate() returns the C++ Immediate, which node:timers'     \
-     clearImmediate() also accepts. */                                                             \
-  V(TS_TIMERS)                                                                                     \
   /* The continuations that record a Socket's `opened` outcome hold the Socket weakly, so a        \
      Socket whose request ended before `opened` settled can be collected. When disabled, they      \
      hold it strongly and keep it, with its streams, alive until its isolate is torn down. See     \
@@ -198,7 +191,41 @@ namespace workerd::util {
   /* KV namespace bindings are the TypeScript KvNamespace (src/per_isolate/kv/) over the Rust      \
      KvHandle (src/workerd/api/kv-handle/) rather than the C++ class in api/kv.h. The gate is read \
      when a binding is made. */                                                                    \
-  V(TS_KV_NAMESPACE)
+  V(TS_KV_NAMESPACE)                                                                               \
+  /* `storage.sql` of a Durable Object is TypeScript from the per-isolate bootstrap                \
+     (src/per_isolate/storage/sql.ts), which gets the rows of a result in batches, rather than the \
+     C++ class in api/sql.h. The gate is read when a Durable Object first uses it. */             \
+  V(TS_SQL_STORAGE)                                                                                \
+  /* node:async_hooks' AsyncLocalStorage and AsyncResource are the TypeScript classes in           \
+     src/node/internal/async_local_storage.ts rather than the C++ ones in                          \
+     api/node/async-hooks.h. Both use the same jsg::AsyncContextFrame, so stores propagate         \
+     through promises and I/O the same way. */                                                     \
+  V(TS_ASYNC_LOCAL_STORAGE)                                                                        \
+  /* Lets HTTP methods outside kj's list, such as BLOCK, into workerd. The name must be one        \
+     kj::HttpMethod::tryParse() accepts, which has no lowercase letters. workerd's own HTTP        \
+     sockets pass such requests to their services instead of answering 501; a request for "get" or \
+     "block" still gets 501. `new Request()` and `fetch()` accept such methods, after uppercasing  \
+     the name when upper_case_all_http_methods is set, except CONNECT, which the Fetch spec        \
+     forbids. A Request passed over JS RPC is rebuilt with `new Request()`, so the receiving       \
+     Worker accepts such a method only where this gate is enabled. Servers that embed workerd can  \
+     gate kj's HttpServerSettings::allowOtherMethods on it too. */                                 \
+  V(OTHER_HTTP_METHODS)                                                                            \
+  /* The globals EventTarget, Event and CustomEvent, and the classes of the runtime's events with  \
+     values of their own (MessageEvent, ...), are the TypeScript classes from the per-isolate      \
+     bootstrap (src/per_isolate/events/) rather than the C++ classes in api/basics.h and           \
+     api/events.h, and the runtime's own event targets and events inherit from them. A startup     \
+     snapshot holds the classes of the process that made it, which never uses it under other       \
+     autogates. */                                                                                 \
+  V(TS_EVENT_TARGET)                                                                               \
+  /* The globals AbortSignal and AbortController are the TypeScript classes from the per-isolate   \
+     bootstrap (src/per_isolate/abort/) rather than the C++ classes in api/basics.h, and the       \
+     runtime makes and reads its signals through them (api/js-abort-signal.h). Takes effect only   \
+     with TS_EVENT_TARGET, which the classes need: with that gate alone, the C++ AbortSignal       \
+     inherits from the TypeScript EventTarget instead. Enable it only once TS_EVENT_TARGET is      \
+     enabled; turning it off alone returns to that state. Signals the runtime sends over RPC are   \
+     the same bytes either way. A startup snapshot holds the signals of the process that made it,  \
+     which never uses it under other autogates. */                                                 \
+  V(TS_ABORT_SIGNAL)
 // clang-format on
 // --------------------------------------------------------------------------------------
 

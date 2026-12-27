@@ -913,7 +913,10 @@ kj::Maybe<jsg::Promise<ReadResult>> ReadableStreamInternalController::read(
             controller.doError(js, error);
           }
 
-          return js.rejectedPromise<ReadResult>(error);
+          // The read's promise adopts this one and carries the error to the caller. Mark it as
+          // handled: it is returned already rejected, and the handler that adopts it is attached
+          // only in a later microtask, so it could otherwise be reported as unhandled first.
+          return rejectedMaybeHandledPromise<ReadResult>(js, error, true);
         }));
       } else {
         return js.rejectedPromise<ReadResult>(
@@ -1061,7 +1064,9 @@ kj::Maybe<jsg::Promise<DrainingReadResult>> ReadableStreamInternalController::dr
           controller.doError(js, error);
         }
 
-        return js.rejectedPromise<DrainingReadResult>(error);
+        // Marked as handled for the same reason as the read() continuation above: the draining
+        // read's promise adopts this one, but only in a later microtask.
+        return rejectedMaybeHandledPromise<DrainingReadResult>(js, error, true);
       }));
     }
   }
@@ -1660,8 +1665,8 @@ kj::Maybe<jsg::Promise<void>> WritableStreamInternalController::tryPipeFrom(
   // If a signal is provided, we need to check that it is not already triggered. If it
   // is, we return a rejected promise using the signal's reason.
   KJ_IF_SOME(signal, options.signal) {
-    if (signal->getAborted(js)) {
-      return rejectedMaybeHandledPromise<void>(js, signal->getReason(js), pipeThrough);
+    if (signal.getAborted(js)) {
+      return rejectedMaybeHandledPromise<void>(js, signal.getReason(js), pipeThrough);
     }
   }
 
@@ -2384,7 +2389,7 @@ jsg::Promise<void> WritableStreamInternalController::writeLoopAfterFrontOutputLo
           return handlePromise(js,
               ioContext.awaitIo(js,
                   writable->canceler.wrap(
-                      AbortSignal::maybeCancelWrap(js, request->maybeSignal, kj::mv(promise)))));
+                      JsAbortSignal::maybeCancelWrap(js, request->maybeSignal, kj::mv(promise)))));
         } else {
           // The ReadableStream is JavaScript-backed. We can still pipe the data but it's going to be
           // a bit slower because we will be relying on JavaScript promises when reading the data
@@ -2460,8 +2465,8 @@ bool WritableStreamInternalController::Pipe::checkSignal(jsg::Lock& js) {
   // Returns true if the caller should bail out and stop processing.
   // The caller should return a resolved promise and not continue the pipe loop.
   KJ_IF_SOME(signal, maybeSignal) {
-    if (signal->getAborted(js)) {
-      auto reason = signal->getReason(js);
+    if (signal.getAborted(js)) {
+      auto reason = signal.getReason(js);
 
       // abort process might call parent.drain which will delete this,
       // move/copy everything we need after into temps.
@@ -2695,12 +2700,12 @@ jsg::Promise<void> WritableStreamInternalController::Pipe::pipeLoop(jsg::Lock& j
     releaseSource(js);
     if (!preventAbort && parentRef.state.isActive()) {
       parentRef.abortActiveWritable(js, errored);
-      return js.rejectedPromise<void>(errored);
+      return rejectedPipeStep(js, errored);
     }
 
     // If preventAbort was true, we're going to unlock the destination now.
     parentRef.writeState.transitionTo<Unlocked>();
-    return js.rejectedPromise<void>(errored);
+    return rejectedPipeStep(js, errored);
   }
 
   auto getReadableRef = [&]() -> kj::Maybe<jsg::Ref<ReadableStream>> {
@@ -2716,7 +2721,7 @@ jsg::Promise<void> WritableStreamInternalController::Pipe::pipeLoop(jsg::Lock& j
     parentRef.writeState.transitionTo<Unlocked>();
     if (!preventCancel) {
       releaseSource(js, reason);
-      return js.rejectedPromise<void>(reason);
+      return rejectedPipeStep(js, reason);
     }
     releaseSource(js);
     return js.resolvedPromise();
@@ -2762,7 +2767,7 @@ jsg::Promise<void> WritableStreamInternalController::Pipe::pipeLoop(jsg::Lock& j
       releaseSource(js);
     }
 
-    return js.rejectedPromise<void>(destClosed);
+    return rejectedPipeStep(js, destClosed);
   }
 
   // The read can run the source's pull algorithm, and that code can end this pipe, destroying
@@ -2845,7 +2850,9 @@ size_t WritableStreamInternalController::Pipe::jsgGetMemorySelfSize() const {
 void WritableStreamInternalController::Pipe::jsgGetMemoryInfo(jsg::MemoryTracker& tracker) const {
   tracker.trackField("readable", readable);
   tracker.trackField("promise", promise);
-  tracker.trackField("signal", maybeSignal);
+  KJ_IF_SOME(signal, maybeSignal) {
+    signal.trackField(tracker, "signal");
+  }
   tracker.trackField("capturedSourceError", capturedSourceError);
 }
 

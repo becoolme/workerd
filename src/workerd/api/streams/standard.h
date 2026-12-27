@@ -290,13 +290,13 @@ class WritableImpl {
     }
   };
 
-  WritableImpl(jsg::Lock& js, kj::Weak<WritableStream> owner, jsg::Ref<AbortSignal> abortSignal);
+  WritableImpl(jsg::Lock& js, kj::Weak<WritableStream> owner, JsAbortSignal abortSignal);
 
   jsg::Promise<void> abort(jsg::Lock& js, jsg::Ref<Self> self, jsg::JsValue reason);
 
   void advanceQueueIfNeeded(jsg::Lock& js, jsg::Ref<Self> self);
 
-  jsg::Promise<void> close(jsg::Lock& js, jsg::Ref<Self> self);
+  jsg::Promise<void> close(jsg::Lock& js, jsg::Ref<Self> self, bool markAsHandled);
 
   void dealWithRejection(jsg::Lock& js, jsg::Ref<Self> self, jsg::JsValue reason);
 
@@ -406,7 +406,7 @@ class WritableImpl {
   // that isn't allowed. GcTracing ends up with a stack overflow as the two jsg::Refs
   // try tracing each other.
   kj::Weak<WritableStream> owner;
-  jsg::Ref<AbortSignal> signal;
+  JsAbortSignal signal;
   State state = State::template create<Writable>();
   Algorithms algorithms;
 
@@ -648,19 +648,19 @@ class WritableStreamDefaultController: public jsg::Object {
   using WritableImpl = WritableImpl<WritableStreamDefaultController>;
 
   explicit WritableStreamDefaultController(
-      jsg::Lock& js, kj::Weak<WritableStream> owner, jsg::Ref<AbortSignal> abortSignal);
+      jsg::Lock& js, kj::Weak<WritableStream> owner, JsAbortSignal abortSignal);
 
   ~WritableStreamDefaultController() noexcept(false);
 
   jsg::Promise<void> abort(jsg::Lock& js, jsg::JsValue reason);
 
-  jsg::Promise<void> close(jsg::Lock& js);
+  jsg::Promise<void> close(jsg::Lock& js, bool markAsHandled);
 
   void error(jsg::Lock& js, jsg::Optional<jsg::JsValue> reason);
 
   kj::Maybe<ssize_t> getDesiredSize();
 
-  jsg::Ref<AbortSignal> getSignal();
+  JsAbortSignal getSignal(jsg::Lock& js);
 
   kj::Maybe<jsg::JsValue> isErroring(jsg::Lock& js);
 

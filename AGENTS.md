@@ -178,7 +178,7 @@ Be aware that workerd uses tcmalloc for memory allocation in the typical case. W
 - **`src/cloudflare/`** - Cloudflare-specific APIs (TypeScript)
 - **`src/node/`** - Node.js compatibility layer (TypeScript)
 - **`src/pyodide/`** - Python runtime support via Pyodide
-- **`src/rust/`** - Rust crates without a C++ home of their own and the in-tree cxx fork; see `src/rust/AGENTS.md` for the full macro reference and GC tracing guide (component crates such as the server live beside their C++)
+- **`src/rust/`** - Rust crates without a C++ home of their own and the in-tree cxx fork; see `src/rust/AGENTS.md`, and `src/rust/jsg-macros/README.md` for the full macro reference and GC tracing guide (component crates such as the server live beside their C++)
 - **`src/opentelemetry/`** - OTLP schemas vendored from opentelemetry-proto, for tests that decode the spans and logs workerd exports; see `src/opentelemetry/AGENTS.md` for how they are updated
 
 ### The Rust seam
@@ -300,6 +300,13 @@ C++ classes are exposed to JavaScript via JSG macros in `src/workerd/jsg/`. See 
   `kj::evalLater`, ...) that capture bare references, `[this]`, or non-owning
   views. See `docs/reference/detail/async-patterns.md` §Continuation Captures
   for the safe-capture pattern catalog.
+
+### Built-in JavaScript modules
+
+Keep internal JSG objects and internal module namespaces out of calls to user-overridable
+functions such as `Function.prototype.bind`. Built-in modules can initialize after user code has
+run, so this applies at module scope too. Use a plain wrapper that calls the method on its
+internal receiver, or use a direct function reference when the function does not need `this`.
 
 ### Feature Management
 
