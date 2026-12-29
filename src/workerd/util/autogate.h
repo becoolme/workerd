@@ -86,12 +86,6 @@ namespace workerd::util {
      related plumbing. Gates the refactor of hibernatable-WebSocket internals tracked by           \
      EW-10817. */                                                                                  \
   V(HIBERNATABLE_WEBSOCKET_REFACTOR)                                                               \
-  /* Route all zlib usage in the process to zlib-rs (libz-rs-sys), the memory-safe Rust            \
-     implementation, instead of chromium zlib. The unprefixed zlib symbols are owned by the        \
-     routing layer in util/zlib-router.c++, so this covers every consumer: node:zlib, web          \
-     CompressionStream, crypto crc32, kj-gzip/http (fetch and WebSocket compression), and V8's     \
-     compression utils. Chromium zlib remains the default. */                                      \
-  V(COMPRESSION_RS)                                                                                \
   /* Enables the V8 startup-snapshot pipeline: a throwaway zygote Worker is built to produce a     \
      startup snapshot, and the real Worker's isolate is then created from it. */                   \
   V(STARTUP_SNAPSHOT)                                                                              \
@@ -114,10 +108,6 @@ namespace workerd::util {
      opening one more fails with an Error. Enabling this gate removes that limit, making them      \
      unlimited. It doesn't affect Hibernatable WebSockets, which have their own limit. */          \
   V(DURABLE_OBJECT_WEBSOCKET_LIMIT_KILLSWITCH)                                                     \
-  /* When enabled, an embedder creates volatile cache bindings as the Rust MemoryCache             \
-     (src/workerd/api/memory-cache-api) instead of the C++ one (api/memory-cache.c++). workerd     \
-     itself doesn't check it: it always creates the Rust MemoryCache. */                           \
-  V(RUST_MEMORY_CACHE)                                                                             \
   /* KILL SWITCH: unlike most autogates, enabling this one turns a feature OFF.                    \
      By default a new isolate is created in V8's loading mode (v8::Isolate::SetIsLoading()),       \
      which defers full GCs for up to 7 seconds, and V8 is told that loading has ended the first    \
@@ -131,21 +121,9 @@ namespace workerd::util {
      time, the first included, to an isolate that was never in loading mode. Enabling this gate    \
      stops all but the one that ends loading mode. */                                              \
   V(NO_IDLE_GC)                                                                                    \
-  /* Counts the outgoing messages a WebSocket has queued but not yet written as the isolate's      \
-     external memory, so that the isolate's memory limit applies to them. See                      \
-     LegacyWebSocketAdapter::chargeOutgoing(). */                                                  \
-  V(WEBSOCKET_OUTGOING_QUEUE_MEMORY)                                                               \
   /* Reports each JSG object's shallow size, which is always counted, to V8 as external memory,  \
      so that garbage made of API objects triggers major GCs. See HeapTracer::chargeWrappable(). */ \
   V(WRAPPABLE_EXTERNAL_MEMORY)                                                                     \
-  /* An actor's outgoing calls use the I/O channels of its newest request that is still running,   \
-     rather than its newest request, which may have returned and be waiting only for background    \
-     work. See IoContext::getIncomingRequestForIoChannels(). */                                    \
-  V(IO_CHANNELS_FROM_RUNNING_REQUEST)                                                              \
-  /* Counts the bytes behind a Request or Response body built from in-memory data, such as a       \
-     string or BufferSource, as the isolate's external memory, so that they prompt GCs and the     \
-     isolate's memory limit applies to them. See JsReadableStream::Buffer. */                      \
-  V(BODY_BUFFER_EXTERNAL_MEMORY)                                                                   \
   /* WorkerEntrypoint::runAlarmImpl() hands the alarm event to Rust (io/entrypoint), which       \
      deduplicates it against the actor's other alarms, reports it to the tracer, delivers it,      \
      runs the handler, waits for the actor's output gate and settles the alarms that wait for it,  \
@@ -168,21 +146,19 @@ namespace workerd::util {
      TextDecoderStream (TypeScript streams), EventSource, and urlencoded parsing also use it;      \
      only the legacy C++ TextDecoderStream keeps the C++ decoder. */                               \
   V(TS_TEXT_DECODER)                                                                               \
-  /* The continuations that record a Socket's `opened` outcome hold the Socket weakly, so a        \
-     Socket whose request ended before `opened` settled can be collected. When disabled, they      \
-     hold it strongly and keep it, with its streams, alive until its isolate is torn down. See     \
-     Socket::trackOpenedState(). */                                                                \
-  V(SOCKET_OPENED_STATE_WEAK)                                                                      \
+  /* SQL storage reports rows read and written as 64-bit counts. Without it, a statement's count   \
+     wraps at 2^32 and is garbage from 2^31. */                                                    \
+  V(SQLITE_64BIT_ROW_COUNTS)                                                                       \
   /* node-internal:zlib, the native half of node:zlib, is the Rust module (src/rust/api/zlib.rs    \
-     and zlib_stream.rs) rather than the C++ ZlibUtil (api/node/zlib-util.h). The Rust module      \
-     always compresses with zlib-rs, whatever COMPRESSION_RS says. The gate is read when an        \
-     isolate's modules are registered, so a toggle applies to isolates created after it. */        \
+     and zlib_stream.rs) rather than the C++ ZlibUtil (api/node/zlib-util.h). Both compress with   \
+     chromium zlib. The gate is read when an isolate's modules are registered, so a toggle         \
+     applies to isolates created after it. */                                                      \
   V(NODE_ZLIB_RUST)                                                                                \
   /* The codec behind the TypeScript CompressionStream and DecompressionStream, which              \
      nativeOps('compression').newCompressionCodec() returns, is the Rust CompressionCodec          \
-     (src/rust/compression-codec) rather than the C++ one (api/compression.h). The Rust codec      \
-     always compresses with zlib-rs, whatever COMPRESSION_RS says. The gate is read when a         \
-     codec is created. The legacy C++ CompressionStream keeps the C++ codec. */                    \
+     (src/rust/compression-codec) rather than the C++ one (api/compression.h). Both compress       \
+     with chromium zlib. The gate is read when a codec is created. The legacy C++                  \
+     CompressionStream keeps the C++ codec. */                                                     \
   V(COMPRESSION_CODEC_RUST)                                                                        \
   /* WorkerEntrypoint, DurableObject and WorkflowEntrypoint, the base classes that                 \
      cloudflare:workers exports, are the TypeScript classes from the per-isolate bootstrap         \
@@ -225,7 +201,15 @@ namespace workerd::util {
      enabled; turning it off alone returns to that state. Signals the runtime sends over RPC are   \
      the same bytes either way. A startup snapshot holds the signals of the process that made it,  \
      which never uses it under other autogates. */                                                 \
-  V(TS_ABORT_SIGNAL)
+  V(TS_ABORT_SIGNAL)                                                                               \
+  /* V8 compiles the functions a Wasm module lists in its metadata.code.compilation_priority       \
+     section with Liftoff while the module compiles, instead of on their first call. When          \
+     disabled, V8 ignores the section. The gate is read when V8 is initialized, so a toggle        \
+     applies after the process restarts. See V8System::init(). */                                  \
+  V(WASM_COMPILATION_PRIORITY_HINTS)                                                               \
+  /* SQL storage reports no rows written for a statement that SQLite undid because it ran out of   \
+     memory, CPU time or space, or failed in another way that undoes it. */                        \
+  V(SQLITE_UNDONE_ROWS_NOT_COUNTED)
 // clang-format on
 // --------------------------------------------------------------------------------------
 

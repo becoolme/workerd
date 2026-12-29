@@ -811,6 +811,7 @@ kj_test(
         ],
     )
     for f in [
+        "headers-test.c++",
         "streams/draining-read-uaf-test.c++",
         "streams/streams-native-source-ownership-test.c++",
     ]
@@ -1120,8 +1121,12 @@ kj_test(
 
 kj_test(
     src = "container-test.c++",
+    # 45 cases each start an isolate; on a loaded ARM64 machine with all autogates on they can
+    # exceed 15s in a single process.
+    shard_count = 4,
     deps = [
         "//src/workerd/io",
+        "//src/workerd/tests:guarded-response",
         "//src/workerd/tests:test-fixture",
         "//src/workerd/util:stream-utils",
     ],
@@ -1161,6 +1166,15 @@ kj_test(
     src = "string-sandbox-test.c++",
     deps = [
         "//src/workerd/io",
+        "//src/workerd/tests:test-fixture",
+    ],
+)
+
+kj_test(
+    src = "restore-test.c++",
+    deps = [
+        "//src/workerd/io",
+        "//src/workerd/io:worker-interface",
         "//src/workerd/tests:test-fixture",
     ],
 )
@@ -1264,10 +1278,9 @@ kj_test(
 
 kj_test(
     src = "actor-fetch-retry-test.c++",
-    # The 40 cases start 46 isolates total; compiling the per-isolate bootstrap from source on a
-    # loaded ARM64 debug executor with all autogates on can exceed the 15s medium timeout with
-    # fewer shards.
-    shard_count = 10,
+    # The 40 cases start 46 isolates total, which can exceed the 15s medium timeout in one process
+    # on a loaded ARM64 debug executor with all autogates on.
+    shard_count = 3,
     deps = [
         "//src/workerd/io",
         "//src/workerd/io:worker-interface",
@@ -1286,8 +1299,8 @@ kj_test(
 
 kj_test(
     src = "jsrpc-call-plan-test.c++",
-    # Most cases start one or two TestFixture isolates; running them all in one process can exceed
-    # the 15s medium-test timeout in debug builds with all autogates enabled.
+    # Most cases start one or two TestFixture isolates. Four shards keep each run well within the
+    # 15s medium-test timeout on loaded ARM64 debug executors with all autogates enabled.
     shard_count = 4,
     deps = [
         "//src/workerd/io",
@@ -1306,9 +1319,9 @@ kj_test(
 
 kj_test(
     src = "jsrpc-call-retry-test.c++",
-    # Most cases start two isolates. Running them in two processes can still take 15s each on a
-    # loaded ARM64 machine with all autogates on.
-    shard_count = 4,
+    # Most cases start two isolates. Three shards keep each run well within the 15s medium-test
+    # timeout on a loaded ARM64 machine with all autogates on.
+    shard_count = 3,
     deps = [
         "//src/workerd/io",
         "//src/workerd/io:worker-interface",
@@ -1376,6 +1389,7 @@ kj_test(
     deps = [
         ":worker-loader",
         "//src/workerd/io",
+        "//src/workerd/io:bundle-fs",
         "//src/workerd/tests:test-fixture",
     ],
 )

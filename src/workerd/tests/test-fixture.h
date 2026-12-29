@@ -10,6 +10,7 @@
 #include <workerd/io/worker.h>
 #include <workerd/jsg/jsg.h>
 #include <workerd/server/workerd.capnp.h>
+#include <workerd/tests/termination-trigger.h>
 #include <workerd/util/autogate.h>
 
 #include <capnp/message.h>
@@ -282,7 +283,7 @@ struct TestFixture {
     waitUntilTasks.onEmpty().wait(getWaitScope());
   }
 
-  // Accessors for tests that want to construct objects (e.g. LegacyHibernationManagerImpl) outside
+  // Accessors for tests that want to construct objects (e.g. HibernationManagerImpl) outside
   // any IoContext, to keep their construction paths free of ambient state. Production usually
   // constructs such objects lazily inside an IoContext just because the trigger (a JS handler)
   // happens to run there, but the constructors themselves don't need one.
@@ -326,6 +327,21 @@ struct TestFixture {
   // Same, but the replacement actor answers to `id`, so a test can stand up a different Durable
   // Object rather than a new generation of the same one.
   void resetActor(Worker::Actor::Id id);
+
+  // Acquires the worker isolate lock and runs full V8 GC under DISALLOW_KJ_IO_DESTRUCTORS_SCOPE
+  // to verify no raw KJ I/O objects remain stranded on the V8 heap.
+  void expectNoKjIoOnV8Heap() {
+    enterWorkerLockSynchronously(
+        [](Worker::Lock& lock) { workerd::expectNoKjIoOnV8Heap(lock.getIsolate()); });
+  }
+
+  // Same as above, also resetting `termination`'s V8 handles under the isolate lock before GC.
+  void expectNoKjIoOnV8Heap(TerminationTrigger& termination) {
+    enterWorkerLockSynchronously([&](Worker::Lock& lock) {
+      termination.reset();
+      workerd::expectNoKjIoOnV8Heap(lock.getIsolate());
+    });
+  }
 
  private:
   kj::Maybe<kj::WaitScope&> waitScope;
