@@ -262,6 +262,9 @@ build --@rules_rust//:rustfmt.toml=//:rustfmt.toml
 # Windows, perhaps due to missing sandbox support.
 build:unix --@rules_rust//rust/settings:pipelined_compilation=True
 
+# Don't add rust crate deps based on proc-macro outputs in dependencies.
+build --@rules_rust//rust/settings:incompatible_do_not_propagate_proc_macro_build_infos
+
 # We default to not enabling debug assertions and unwinding for Rust. For debug builds this is not
 # the right setting, but unfortunately we can't set that directly.
 build:rust-debug --@rules_rust//:extra_rustc_flag=-Cdebug-assertions=y
@@ -522,12 +525,13 @@ build:windows --copt='/Zc:dllexportInlines-'
 
 # Configuration for header parsing. Requires bazel toolchain support (available for macOS, Linux).
 # The parsed_headers output group, provided by an aspect, contains all required actions and only
-# covers headers of the requested targets, not those of dependencies.
-build:parse_headers --features=parse_headers
+# covers headers of the requested targets, not those of dependencies. Only toggles an aspect and
+# output group, so toggling --config=parse_headers preserves the analysis cache.
 build:parse_headers --aspects=//:build/parse_headers.bzl%parse_headers_aspect
 build:parse_headers --output_groups=+parsed_headers
-# Silence some capnproto warnings/errors that are not relevant for header parsing
-build:parse_headers --per_file_copt='.*\.h@-Wno-unused-function,-Wno-pragma-system-header-outside-header'
+# Silence some capnproto warnings/errors that are not relevant for header parsing; matches only
+# .h files during parse_headers, so keeping it in default build preserves the analysis cache.
+build --per_file_copt='.*\.h$@-Wno-unused-function,-Wno-pragma-system-header-outside-header'
 
 # optimized configuration
 build:opt -c opt
@@ -719,6 +723,7 @@ build:native-arm64 --define=native_arm64_no_op=1
 build:werror --copt='-Werror'
 build:werror --copt='-Wno-error=#warnings'
 build:werror --copt='-Wno-error=deprecated-declarations'
+build:werror --@rules_rust//:extra_rustc_flag=-Dwarnings
 
 #
 # Remote execution on bazelflare (Cloudflare Containers), from a macOS or Linux client. Every

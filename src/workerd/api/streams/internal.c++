@@ -1153,6 +1153,8 @@ ReadableStreamController::Tee ReadableStreamInternalController::tee(jsg::Lock& j
       !isLockedToReader(), TypeError, "This ReadableStream is currently locked to a reader.");
   JSG_REQUIRE(
       !isPendingClosure, TypeError, "This ReadableStream belongs to an object that is closing.");
+  JSG_REQUIRE(!(readPending && state.is<Readable>()), TypeError,
+      "This ReadableStream only supports a single pending read request at a time.");
   readState.transitionTo<Locked>();
   disturbed = true;
   // The branches of a legacy stream are legacy streams by construction: they are built directly
@@ -3021,10 +3023,12 @@ void ReadableStreamInternalController::releasePipeLock(
 kj::Maybe<kj::Promise<void>> ReadableStreamInternalController::PipeLocked::tryPumpTo(
     kj::Ptr<WritableStreamSink> sink, bool end) {
   // This is safe because the caller should have already checked isClosed and tryGetErrored
-  // and handled those before calling tryPumpTo.
+  // and handled those before calling tryPumpTo. Retain a shared claim for the lifetime of the KJ
+  // pump so transitioning the controller's state cannot free the source mid-pump.
   auto& readable = KJ_ASSERT_NONNULL(inner->state.tryGetUnsafe<Readable>());
-  return pumpCanceler->wrap(
-      IoContext::current().waitForDeferredProxy(readable->pumpTo(kj::mv(sink), end)));
+  auto pumpSource = readable.addRef();
+  auto pump = IoContext::current().waitForDeferredProxy(pumpSource->pumpTo(kj::mv(sink), end));
+  return pumpCanceler->wrap(pump.attach(kj::mv(pumpSource)));
 }
 
 jsg::Promise<ReadResult> ReadableStreamInternalController::PipeLocked::read(jsg::Lock& js) {

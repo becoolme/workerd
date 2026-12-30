@@ -13,6 +13,26 @@ wasm_tools_parse(
 )
 
 wasm_tools_parse(
+    name = "compilation-hints.wasm",
+    src = "compilation-hints.wat",
+)
+
+wasm_tools_parse(
+    name = "compilation-hints-optimize.wasm",
+    src = "compilation-hints-optimize.wat",
+)
+
+wasm_tools_parse(
+    name = "compilation-hints-out-of-range.wasm",
+    src = "compilation-hints-out-of-range.wat",
+)
+
+wasm_tools_parse(
+    name = "compilation-hints-unordered.wasm",
+    src = "compilation-hints-unordered.wat",
+)
+
+wasm_tools_parse(
     name = "js-string-builtins.wasm",
     src = "js-string-builtins.wat",
 )
@@ -91,6 +111,8 @@ wd_test(
 
 wd_test(
     src = "streams-native-read-ownership-test.wd-test",
+    # Runs both C++ and TypeScript streams, which ts-web-streams would make both TypeScript.
+    all_autogates_variant_excludes = ["ts-web-streams"],
     args = ["--experimental"],
     data = ["streams-native-read-ownership-test.js"],
 )
@@ -346,14 +368,6 @@ wd_test(
     src = "socket-pending-open-gc-test.wd-test",
     args = ["--experimental"],
     data = ["socket-pending-open-gc-test.js"],
-)
-
-wd_test(
-    src = "socket-pending-open-gc-gate-off-test.wd-test",
-    args = ["--experimental"],
-    data = ["socket-pending-open-gc-test.js"],
-    # Every gate is on in that variant.
-    generate_all_autogates_variant = False,
 )
 
 wd_test(
@@ -891,6 +905,15 @@ wd_test(
 )
 
 wd_test(
+    src = "kv-put-failed-stream-test.wd-test",
+    args = [
+        "--experimental",
+        "kv-put-failed-stream-test",
+    ],
+    data = ["kv-put-failed-stream-test.js"],
+)
+
+wd_test(
     src = "kv-resizable-arraybuffer-test.wd-test",
     args = [
         "--experimental",
@@ -1301,22 +1324,38 @@ wd_test(
 
 wd_test(
     src = "js-rpc-test.wd-test",
-    args = [
-        "--experimental",
-        "js-rpc-test",
+    args = ["--experimental"],
+    data = [
+        "js-rpc-test.js",
+        "js-rpc-test-target.js",
     ],
-    data = ["js-rpc-test.js"],
 )
 
 wd_test(
-    # The RPC suite includes hang detection and stream transfers across requests.
-    size = "large",
-    src = "js-rpc-streams-ts-test.wd-test",
-    args = [
-        "--experimental",
-        "js-rpc-test",
+    src = "js-rpc-stubs-test.wd-test",
+    args = ["--experimental"],
+    data = [
+        "js-rpc-stubs-test.js",
+        "js-rpc-test-target.js",
     ],
-    data = ["js-rpc-test.js"],
+)
+
+wd_test(
+    src = "js-rpc-streams-test.wd-test",
+    args = ["--experimental"],
+    data = [
+        "js-rpc-streams-test.js",
+        "js-rpc-test-target.js",
+    ],
+)
+
+wd_test(
+    src = "js-rpc-streams-ts-test.wd-test",
+    args = ["--experimental"],
+    data = [
+        "js-rpc-streams-test.js",
+        "js-rpc-test-target.js",
+    ],
 )
 
 wd_test(
@@ -2049,9 +2088,35 @@ wd_test(
     args = [
         "--experimental",
         "--no-verbose",
-        "js-rpc-test",
     ],
-    data = ["js-rpc-test.js"],
+    data = [
+        "js-rpc-test.js",
+        "js-rpc-test-target.js",
+    ],
+)
+
+wd_test(
+    src = "js-rpc-socket-stubs-test.wd-test",
+    args = [
+        "--experimental",
+        "--no-verbose",
+    ],
+    data = [
+        "js-rpc-stubs-test.js",
+        "js-rpc-test-target.js",
+    ],
+)
+
+wd_test(
+    src = "js-rpc-socket-streams-test.wd-test",
+    args = [
+        "--experimental",
+        "--no-verbose",
+    ],
+    data = [
+        "js-rpc-streams-test.js",
+        "js-rpc-test-target.js",
+    ],
 )
 
 wd_test(
@@ -2059,9 +2124,11 @@ wd_test(
     args = [
         "--experimental",
         "--no-verbose",
-        "js-rpc-test",
     ],
-    data = ["js-rpc-test.js"],
+    data = [
+        "js-rpc-streams-test.js",
+        "js-rpc-test-target.js",
+    ],
 )
 
 wd_test(
@@ -2104,6 +2171,31 @@ wd_test(
         "wasm-compact-imports-test.js",
         ":compact-imports.wasm",
     ],
+)
+
+wd_test(
+    src = "wasm-compilation-hints-test.wd-test",
+    data = [
+        "wasm-compilation-hints-test.js",
+        ":compilation-hints.wasm",
+        ":compilation-hints-optimize.wasm",
+        ":compilation-hints-out-of-range.wasm",
+        ":compilation-hints-unordered.wasm",
+    ],
+    # The test uses V8 natives syntax, which eslint can't parse.
+    lint = False,
+)
+
+wd_test(
+    src = "wasm-compilation-hints-disabled-test.wd-test",
+    data = [
+        "wasm-compilation-hints-disabled-test.js",
+        ":compilation-hints.wasm",
+    ],
+    # The test checks behaviour with the WASM_COMPILATION_PRIORITY_HINTS autogate off.
+    generate_all_autogates_variant = False,
+    # The test uses V8 natives syntax, which eslint can't parse.
+    lint = False,
 )
 
 wd_test(
@@ -2324,8 +2416,8 @@ wd_test(
     data = ["request-signal-passthrough.js"],
 )
 
-# The 28 cases start ~35 dynamic worker isolates; under @all-autogates in debug builds,
-# per-isolate bootstrap compilation makes a single process exceed the 15s medium timeout.
+# The 28 cases start ~35 dynamic worker isolates. Two shards keep each run well within the 15s
+# medium timeout under @all-autogates in debug builds.
 wd_test(
     src = "worker-loader-test.wd-test",
     args = ["--experimental"],
@@ -2333,7 +2425,7 @@ wd_test(
         "worker-loader-test.js",
         "worker-loader-wasm-add.js",
     ],
-    shard_count = 4,
+    shard_count = 2,
     supports_sharding = True,
 )
 
@@ -2514,6 +2606,12 @@ wd_test(
     src = "headers-immutable-prototype-test.wd-test",
     args = ["--experimental"],
     data = ["headers-immutable-prototype-test.js"],
+)
+
+wd_test(
+    src = "request-headers-test.wd-test",
+    args = ["--experimental"],
+    data = ["request-headers-test.js"],
 )
 
 wd_test(

@@ -53,10 +53,16 @@ class RewritingResponse final: public kj::HttpService::Response {
       kj::StringPtr statusText,
       const kj::HttpHeaders& headers,
       kj::Maybe<uint64_t> expectedBodySize = kj::none) override {
+    if (edits.size() == 0) {
+      return inner.send(statusCode, statusText, headers, expectedBodySize);
+    }
     return inner.send(statusCode, statusText, rewrite(headers), expectedBodySize);
   }
 
   kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders& headers) override {
+    if (edits.size() == 0) {
+      return inner.acceptWebSocket(headers);
+    }
     return inner.acceptWebSocket(rewrite(headers));
   }
 
@@ -233,7 +239,8 @@ kj::Own<kj::HttpHeaders> edit_headers(const kj::HttpHeaderTable& table,
     const kj::HttpHeaders& headers,
     ::rust::Slice<const HeaderEdit> edits,
     ::rust::Slice<const HeaderEdit> injected) {
-  auto edited = kj::heap(headers.clone());
+  // Shallow-clone `headers`: the caller (EditedHeaders<'a>) keeps `headers` alive.
+  auto edited = kj::heap(headers.cloneShallow());
   for (auto slice: {edits, injected}) {
     for (auto& edit: resolveEdits(table, slice)) {
       KJ_IF_SOME(value, edit.value) {
