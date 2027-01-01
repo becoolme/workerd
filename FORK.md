@@ -38,7 +38,8 @@ optionally with a `tag` input):
    open; on days without a new release the run ends here and opens nothing;
 3. otherwise merges the tag into `sync/upstream-<tag>`:
    - **clean** — keeps `.github/workflows/**` and `.github/actions/**` exactly as `of` has
-     them (see below), pushes the branch, opens a PR into `of`, and dispatches `OF build`;
+     them (see below), pushes the branch, opens a PR into `of`, and dispatches `OF build`
+     (Linux legs only) and `OF test`;
    - **include-only conflict** — `.of/resolve-includes.py` accepts both sides' `#include`
      lines and the merge is committed, then treated as clean. This is the only conflict that
      recurs: both sides add an include at the same anchor;
@@ -48,8 +49,9 @@ optionally with a `tag` input):
 When a newer release's sync PR opens, older sync PRs (clean or `sync-conflict`) are closed as
 superseded and their branches deleted: a conflict resolution is redone against the newest release.
 
-`.gitattributes` marks `.github/workflows/**` and `.github/actions/**` as `merge=ours`, and the
-sync job restores both trees from `of` after the merge (dropping files upstream added). That
+`.github/.gitattributes` marks `.github/workflows/**` and `.github/actions/**` as `merge=ours`, and the
+sync job restores both trees from `of` during the merge (dropping files upstream added, and
+keeping ours deleted when upstream edits them), so they never cause a conflict PR. That
 keeps our `of-*` workflows and upstream's disabled files byte-identical across a sync, so the
 push never needs `workflows` permission and a sync PR never shows workflow churn. A local merge
 of upstream must configure the driver first, or git refuses to merge those paths:
@@ -68,9 +70,10 @@ requests: read/write, limited to this repository) and the PR is opened as that u
 no approval prompt, and the normal `pull_request` build runs on its own.
 
 Without the secret the job falls back to `GITHUB_TOKEN`: it opens the PR, and additionally
-dispatches `OF build` (the bot's own `pull_request` run is skipped by the build workflow).
-The PR then shows an `action_required` run that can be ignored; the dispatched run is the real
-check.
+dispatches `OF build` and `OF test` (both workflows skip the bot's own `pull_request` run).
+The PR then shows `action_required` runs that can be ignored; the dispatched runs are the real
+checks. The dispatched build covers Linux only, like every PR build, so a shortage of macOS
+runners cannot fail a sync; darwin is built for releases (an `of-*` tag, or a manual dispatch).
 
 Keep our delta small and modular so sync conflicts stay rare:
 
@@ -83,7 +86,7 @@ Keep our delta small and modular so sync conflicts stay rare:
   `io/io-context.c++`, and the lease-awaiting client wrapper in `io/worker-interface.{h,c++}`. The
   other three dimensions stay entirely in `of-limits`. Keep this surface as small as possible;
 - avoid editing upstream's `.github/workflows/*` — configure the fork through the API instead
-  (see "Disabled upstream automation"). `.gitattributes` keeps that tree ours during a sync, so
+  (see "Disabled upstream automation"). `.github/.gitattributes` keeps that tree ours during a sync, so
   the rules above only matter for local commits on `of`.
 
 After a sync merges, rebuild and re-tag; see below.

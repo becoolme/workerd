@@ -5,7 +5,7 @@ name: OF test
 # server crate) never run in CI.
 #
 # - pull_request: on changes to the files the fork patches most.
-# - workflow_dispatch: run by hand, e.g. after a sync PR lands on `of`.
+# - workflow_dispatch: started by the sync workflow for its PRs, or by hand.
 #
 # The test config differs from the release config, so a cold run is a full build of the
 # test targets (an hour or more); the disk cache keeps later runs to minutes.
@@ -40,7 +40,7 @@ jobs:
     name: test (linux-x64)
     runs-on: ubuntu-24.04
     # A PR opened by the sync bot arrives as `github-actions[bot]` and its run is parked in
-    # `action_required`; dispatch this workflow by hand instead.
+    # `action_required`; the sync workflow dispatches this workflow instead.
     if: github.event_name != 'pull_request' || github.actor != 'github-actions[bot]'
     timeout-minutes: 360
     steps:
