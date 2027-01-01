@@ -412,14 +412,16 @@ impl Sim {
             return Err(format!("{} is live but not captured", d.lane));
         }
         let spool = self.dir.join(format!("restore-{}", self.session));
-        let (end, lanes) = block(crate::log::restore(
+        let restored = block(crate::log::restore(
             &self.log,
             self.session,
             &spool,
             &crate::leader::Share::none(),
         ))
         .map_err(|e| format!("restore: {e}"))?;
-        let got: BTreeMap<_, _> = lanes
+        let end = restored.next;
+        let got: BTreeMap<_, _> = restored
+            .databases
             .iter()
             .map(|(lane, path)| (lane.clone(), std::fs::read(path).unwrap()))
             .collect();
@@ -450,7 +452,7 @@ impl Sim {
             remove(&db.path);
         }
         self.dbs.clear();
-        for (lane, from) in lanes {
+        for (lane, from) in restored.databases {
             self.files += 1;
             let path = self.dir.join(format!("o.{}.sqlite", self.files));
             std::fs::rename(&from, &path).unwrap();
@@ -483,17 +485,16 @@ impl Sim {
             db.committed = lanes.iter().any(|l| l.as_deref() == Some(&db.lane));
         }
         self.uploaded.clear();
-        if let Some(snapshot) = snapshot {
-            block(self.log.put(&snapshot, &self.dir.join(snapshot.name()))).unwrap();
-            self.uploaded.push(snapshot);
-        }
+        let start = snapshot.frame;
+        block(self.log.put(&snapshot, &self.dir.join(snapshot.name()))).unwrap();
+        self.uploaded.push(snapshot);
         let cursor = Cursor {
             session: self.session,
+            sequence: start,
             lanes,
-            ..Cursor::default()
         };
         self.capture = Capture::resume(cursor, &databases);
-        (self.tiered, self.starts, self.ends) = (0, vec![0], Vec::new());
+        (self.tiered, self.starts, self.ends) = (start, vec![start], Vec::new());
         self.states.clear();
         self.record();
         self.trace

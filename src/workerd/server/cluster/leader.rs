@@ -35,6 +35,7 @@ use crate::log::Cursor;
 use crate::log::DB;
 use crate::log::File;
 use crate::log::Log;
+use crate::log::START_FRAME;
 use crate::log::plan;
 
 /// Objects tiering at once across the process, per-`Leaders` concurrent tier
@@ -123,12 +124,24 @@ struct Object {
     /// Where the capture was at eviction, and its databases.
     cursor: Cursor,
     databases: Vec<(String, PathBuf)>,
-    /// The files of this epoch's session. Only this leader writes it, so
-    /// compaction deletes from here rather than listing it.
+    /// The files of this epoch's session and the earlier sessions' files its
+    /// link names. Only this leader writes the session, so compaction deletes
+    /// from here rather than listing it.
     files: Vec<File>,
-    /// Whether earlier sessions may remain in the bucket, which no restore
-    /// reads once this epoch opened.
+    /// Whether files of earlier sessions may remain in the bucket that are
+    /// not in `files`, which no restore reads once this epoch opened.
     prune: bool,
+}
+
+/// What a claimed epoch's session starts with.
+#[derive(Default)]
+struct Start {
+    /// The files that hold the state. The last one, a snapshot or a link to
+    /// the others, is in this node's cache and not yet in the bucket.
+    files: Vec<File>,
+    /// Where the session stands after them.
+    sequence: Sequence,
+    lanes: Vec<Option<String>>,
 }
 
 /// Process-wide concurrency limits shared across all threads' [`Leaders`] instances.
@@ -312,10 +325,11 @@ impl Leaders {
         ns: &str,
         actor: &str,
         led: &Led,
+        links: bool,
         layout: &dyn Layout,
     ) -> Result<()> {
         let hold = Hold::new(self, &object_key(ns, actor)).await;
-        self.take_over_held(leadership, ns, actor, led, layout, &hold)
+        self.take_over_held(leadership, ns, actor, led, links, layout, &hold)
             .await
     }
 
@@ -325,6 +339,7 @@ impl Leaders {
         ns: &str,
         actor: &str,
         led: &Led,
+        links: bool,
         layout: &dyn Layout,
         hold: &Hold,
     ) -> Result<()> {
@@ -362,6 +377,7 @@ impl Leaders {
         self.dormant.borrow_mut().remove(&key);
         hold.blocking(layout.clear()?).await?;
         let mut databases = vec![(DB.to_owned(), path.clone())];
+        let (mut inherited, mut inherited_lanes) = (Vec::new(), Vec::new());
         if let Some(recover) = led.recover.filter(|&from| from != 0) {
             // Nothing in the bucket: an object that committed nothing.
             let log = self.client(ns, actor);
@@ -374,10 +390,13 @@ impl Leaders {
             };
             let restored = crate::log::restore(&log, recover as u32, &spool, &hold.share()).await;
             let placed = match restored {
-                Ok((end, lanes)) => place(layout, lanes, hold).await.map(|placed| {
-                    databases = placed;
-                    end
-                }),
+                Ok(restored) => {
+                    (inherited, inherited_lanes) = (restored.files, restored.lanes);
+                    place(layout, restored.databases, hold).await.map(|placed| {
+                        databases = placed;
+                        restored.next
+                    })
+                }
                 Err(e) => Err(e),
             };
             // As `open_spool` would: the restore may have left downloads
@@ -396,30 +415,58 @@ impl Leaders {
                 databases.len()
             );
         }
-        // The state the epoch inherits is its session's snapshot at frame
-        // 0, written from the files on the blocking pool; a new object has
-        // none.
         let cache = {
             let (root, epoch) = (cache_root(path), led.epoch);
             hold.blocking(move || Ok(open_epoch_dir(&root, epoch)?))
                 .await?
         };
         let session = led.epoch as u32;
-        let (snapshot, lanes) = if self.opened.borrow().contains_key(&key) {
-            (None, Vec::new())
+        // The session starts with the recovered state: a link to the files it
+        // was restored from, or its snapshot. A new object has none. An
+        // earlier try to open this epoch may have left a snapshot, which a
+        // restore reads in place of any link, so only a snapshot follows it.
+        let start = if self.opened.borrow().contains_key(&key) {
+            Start::default()
+        } else if links
+            && !inherited.is_empty()
+            && self.client(ns, actor).inheritable(session).await?
+        {
+            let cache = cache.clone();
+            let files = hold
+                .blocking(move || crate::log::write_link(session, &inherited, &cache))
+                .await?;
+            Start {
+                files,
+                sequence: START_FRAME,
+                lanes: inherited_lanes,
+            }
         } else {
             let (databases, cache) = (databases.clone(), cache.clone());
-            hold.blocking(move || crate::log::snapshot_file(&databases, &cache, session))
-                .await?
+            let (snapshot, lanes) = hold
+                .blocking(move || crate::log::snapshot_file(&databases, &cache, session))
+                .await?;
+            Start {
+                files: vec![snapshot],
+                sequence: snapshot.frame,
+                lanes,
+            }
         };
         let cursor = Cursor {
             session,
-            lanes,
-            ..Cursor::default()
+            sequence: start.sequence,
+            lanes: start.lanes,
         };
         let capture = Capture::resume(cursor, &databases);
         let object = self
-            .open_epoch(leadership, ns, actor, led, cache, snapshot)
+            .open_epoch(
+                leadership,
+                ns,
+                actor,
+                led,
+                cache,
+                start.files,
+                start.sequence,
+            )
             .await?;
         self.dormant.borrow_mut().remove(&key);
         self.objects
@@ -450,9 +497,10 @@ impl Leaders {
         Ok(true)
     }
 
-    /// Open a claimed epoch over the recovered state. Its session starts
-    /// with the state's snapshot (none for an empty database), which the
-    /// bucket holds before the epoch opens.
+    /// Open a claimed epoch over the recovered state, `files`, up to
+    /// `tiered` (none for a new object). The bucket holds all but the last
+    /// already, and that one before the epoch opens.
+    #[allow(clippy::too_many_arguments)]
     async fn open_epoch(
         &self,
         leadership: &Leadership,
@@ -460,7 +508,8 @@ impl Leaders {
         actor: &str,
         led: &Led,
         cache: PathBuf,
-        snapshot: Option<File>,
+        files: Vec<File>,
+        tiered: Sequence,
     ) -> Result<Object> {
         let mut object = Object {
             ns: ns.to_owned(),
@@ -471,7 +520,7 @@ impl Leaders {
                 cache,
                 session: led.epoch as u32,
             },
-            tiered: 0,
+            tiered,
             cursor: Cursor::default(),
             databases: Vec::new(),
             files: Vec::new(),
@@ -486,9 +535,10 @@ impl Leaders {
             // A new object, opened at its claim.
             return Ok(object);
         }
-        if let Some(snapshot) = snapshot {
-            object.files.push(upload(&object.replica, snapshot).await?);
+        if let Some(&last) = files.last() {
+            upload(&object.replica, last).await?;
         }
+        object.files = files;
         if !leadership.open(ns, actor, led.epoch).await? {
             return Err(Error::Replica(format!(
                 "{ns}/{actor}: epoch {} was superseded before it opened",
@@ -556,7 +606,7 @@ impl Leaders {
     /// Delete the sessions before each newly opened epoch's, and snapshot
     /// every object led here whose log outgrew its database. Runs off the
     /// commit path.
-    pub async fn tier(&self) {
+    pub async fn tier(&self, leadership: &Leadership) {
         let objects: Vec<_> = self.objects.borrow().clone().into_iter().collect();
         stream::iter(objects)
             .for_each_concurrent(TIER_CONCURRENCY, |(key, object)| async move {
@@ -592,14 +642,14 @@ impl Leaders {
                     let prune = std::mem::take(&mut guard.prune);
                     (
                         snapshot_due(&guard.files),
-                        prune.then(|| guard.replica.clone()),
+                        prune.then(|| (guard.replica.clone(), guard.files.clone())),
                     )
                 };
-                if let Some(replica) = prune {
-                    prune_older(&replica).await;
+                if let Some((replica, files)) = prune {
+                    prune_older(&replica, &files).await;
                 }
                 if due && self.serves(&key, &object) {
-                    self.compact(&key, &object).await;
+                    self.compact(leadership, &key, &object).await;
                 }
             })
             .await;
@@ -649,18 +699,24 @@ impl Leaders {
     /// reads one file, not one per upload. The snapshot replays the log,
     /// never the live database, so it runs off the event loop. It stops once
     /// the object is no longer served here.
-    async fn compact(&self, key: &str, slot: &Rc<Slot>) {
-        let (replica, epoch, plan) = {
+    async fn compact(&self, leadership: &Leadership, key: &str, slot: &Rc<Slot>) {
+        let (ns, actor, replica, epoch, plan) = {
             let guard = slot.object.lock().await;
-            (guard.replica.clone(), guard.epoch, plan(&guard.files))
+            (
+                guard.ns.clone(),
+                guard.actor.clone(),
+                guard.replica.clone(),
+                guard.epoch,
+                plan(&guard.files),
+            )
         };
         let snapshot = match merged(&replica, &plan).await {
             Ok(snapshot) => snapshot,
             Err(e) => return tracing::warn!("cluster: {key} compaction failed: {e}"),
         };
-        let from = plan.first().filter(|f| f.snapshot).map_or(0, |f| f.frame);
-        if snapshot.frame <= from {
-            return tracing::warn!("cluster: {key} log has a gap after {from}");
+        let from = plan.first().filter(|f| f.snapshot).map(File::end);
+        if snapshot.session != replica.session || Some(snapshot.end()) <= from {
+            return tracing::warn!("cluster: {key} log has a gap after {from:?}");
         }
         if !self.serves(key, slot) {
             return;
@@ -669,6 +725,14 @@ impl Leaders {
             Ok(snapshot) => snapshot,
             Err(e) => return tracing::warn!("cluster: {key} snapshot upload failed: {e}"),
         };
+        // A later epoch may link to the files this snapshot replaces. Its
+        // leader lists them after its claim, so a claim not made by now will
+        // find the snapshot. One already made keeps every file.
+        match leadership.current_epoch(&ns, &actor).await {
+            Ok(Some(current)) if current == epoch => {}
+            Ok(_) => return tracing::info!("cluster: {key} epoch {epoch} was superseded"),
+            Err(e) => return tracing::warn!("cluster: {key} leadership check failed: {e}"),
+        }
         let replaced: Vec<File> = {
             let mut guard = slot.object.lock().await;
             if guard.epoch != epoch || !self.serves(key, slot) {
@@ -677,7 +741,7 @@ impl Leaders {
             slot.tiered(&mut guard, snapshot.frame, Some(snapshot));
             let (replaced, kept) = std::mem::take(&mut guard.files)
                 .into_iter()
-                .partition(|f| f.frame <= snapshot.frame && *f != snapshot);
+                .partition(|f| f.end() <= snapshot.end() && *f != snapshot);
             guard.files = kept;
             replaced
         };
@@ -931,11 +995,11 @@ fn stage(capture: &Capture, from: Sequence, to: Sequence) -> Result<Option<Vec<u
 }
 
 /// `plan`'s files replayed into this node's copy of a snapshot, on the
-/// blocking pool. A missing copy is fetched from the bucket first.
+/// blocking pool. A missing or partial copy is fetched from the bucket first.
 async fn merged(replica: &Replica, plan: &[File]) -> Result<File> {
     let paths: Vec<_> = plan.iter().map(|f| replica.cache.join(f.name())).collect();
     for (f, path) in plan.iter().zip(&paths) {
-        if !path.exists() {
+        if std::fs::metadata(path).map_or(true, |m| m.len() != f.size) {
             let tmp = tmp_path(path);
             replica.client.get(f, &tmp).await?;
             std::fs::rename(&tmp, path)?;
@@ -948,7 +1012,7 @@ async fn merged(replica: &Replica, plan: &[File]) -> Result<File> {
 
 /// Writes a copy whole and renames it into place, so a reader never sees
 /// part of one.
-fn keep(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn keep(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = tmp_path(path);
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)
@@ -1238,21 +1302,24 @@ fn snapshot_due(files: &[File]) -> bool {
     log > 0 && log >= image
 }
 
-/// Uploads this node's copy of `file`.
-/// Delete the sessions before `replica`'s. A superseded leader still
+/// Delete the files of the sessions before `replica`'s that are not among
+/// `files`, those its session needs. A superseded leader still
 /// uploading may leave files behind, which the next epoch deletes.
-async fn prune_older(replica: &Replica) {
-    let files = match replica.client.older(replica.session).await {
+async fn prune_older(replica: &Replica, files: &[File]) {
+    let needed: HashSet<_> = files.iter().map(File::name).collect();
+    let older = match replica.client.older(replica.session).await {
         Ok(files) => files,
         Err(e) => return tracing::warn!("cluster: pruning old sessions: {e}"),
     };
-    stream::iter(files)
+    let unneeded = older.into_iter().filter(|f| !needed.contains(&f.name()));
+    stream::iter(unneeded)
         .for_each_concurrent(TIER_CONCURRENCY, |f| async move {
             let _ = replica.client.delete(&f).await;
         })
         .await;
 }
 
+/// Uploads this node's copy of `file`.
 async fn upload(replica: &Replica, file: File) -> Result<File> {
     let path = replica.cache.join(file.name());
     replica.client.put(&file, &path).await?;

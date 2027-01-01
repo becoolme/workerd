@@ -213,16 +213,36 @@ fn upload_snapshot(store: &Bucket, to: Sequence) {
         .unwrap();
 }
 
+/// Uploads the link session 1 opens with, over `files` of session 0.
+fn upload_link(store: &Bucket, files: &[LogFile]) {
+    let dir = scratch("link");
+    let plan = crate::log::write_link(1, files, &dir).unwrap();
+    let link = plan.last().unwrap();
+    runtime()
+        .block_on(log(store).put(link, &dir.join(link.name())))
+        .unwrap();
+}
+
 /// Restores the log's lanes into a spool, moving the root's to `out`.
 fn restore_db(store: &Bucket, out: &Path) -> crate::Result<Sequence> {
     let spool = crate::log::with_suffix(out, ".spool");
-    let (end, lanes) = runtime().block_on(restore(&log(store), 0, &spool, &Share::none()))?;
-    for (lane, path) in lanes {
+    restore_session(store, 0, &spool, out)
+}
+
+/// Restores `session` into `spool`, moving the root's database to `out`.
+fn restore_session(
+    store: &Bucket,
+    session: u32,
+    spool: &Path,
+    out: &Path,
+) -> crate::Result<Sequence> {
+    let restored = runtime().block_on(restore(&log(store), session, spool, &Share::none()))?;
+    for (lane, path) in restored.databases {
         if lane == DB {
             std::fs::rename(path, out)?;
         }
     }
-    Ok(end)
+    Ok(restored.next)
 }
 
 fn restored_rows(store: &Bucket, out: &Path) -> (i64, i64, i64) {
@@ -600,7 +620,7 @@ fn a_superseded_leaders_commit_is_not_acknowledged() {
             rt.block_on(a_leaders.open_fresh(&a_lead, "ns", "x", &led))
                 .unwrap()
         );
-        rt.block_on(a_leaders.take_over(&a_lead, "ns", "x", &led, &Root(path.clone())))
+        rt.block_on(a_leaders.take_over(&a_lead, "ns", "x", &led, false, &Root(path.clone())))
             .unwrap();
 
         let app = Connection::open(&path);
@@ -615,7 +635,7 @@ fn a_superseded_leaders_commit_is_not_acknowledged() {
         let led = claim(&b_lead, 11_000);
         assert_eq!(led.epoch, 2);
         let b_path = Root(dir.join("b.db"));
-        rt.block_on(b_leaders.take_over(&b_lead, "ns", "x", &led, &b_path))
+        rt.block_on(b_leaders.take_over(&b_lead, "ns", "x", &led, false, &b_path))
             .unwrap();
 
         let commit = rt.block_on(a_leaders.commit(&a_lead, "ns", "x"));
@@ -630,7 +650,7 @@ fn a_superseded_leaders_commit_is_not_acknowledged() {
         let x = format!("{}{}", store.prefix(), crate::object_prefix("ns", "x"));
         let x = Log::new(store.at(&x));
         assert!(!rt.block_on(x.older(2)).unwrap().is_empty());
-        rt.block_on(b_leaders.tier());
+        rt.block_on(b_leaders.tier(&b_lead));
         assert!(rt.block_on(x.older(2)).unwrap().is_empty());
     });
 }
@@ -709,7 +729,7 @@ fn a_failed_epoch_check_keeps_capture_until_confirmed() {
             rt.block_on(leaders.open_fresh(&leadership, "ns", "x", &led))
                 .unwrap()
         );
-        rt.block_on(leaders.take_over(&leadership, "ns", "x", &led, &Root(path.clone())))
+        rt.block_on(leaders.take_over(&leadership, "ns", "x", &led, false, &Root(path.clone())))
             .unwrap();
 
         let app = Connection::open(&path);
@@ -784,7 +804,7 @@ fn a_compaction_keeps_an_object_busy_once_it_began() {
             rt.block_on(leaders.open_fresh(&leadership, "ns", "x", &led))
                 .unwrap()
         );
-        rt.block_on(leaders.take_over(&leadership, "ns", "x", &led, &Root(path.clone())))
+        rt.block_on(leaders.take_over(&leadership, "ns", "x", &led, false, &Root(path.clone())))
             .unwrap();
         let app = Connection::open(&path);
         app.execute("PRAGMA journal_mode=WAL; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
@@ -802,7 +822,7 @@ fn a_compaction_keeps_an_object_busy_once_it_began() {
             leaders.close("ns", "x");
             assert!(leaders.busy("ns", "x"));
         });
-        rt.block_on(async { futures::join!(stopped, leaders.tier()) });
+        rt.block_on(async { futures::join!(stopped, leaders.tier(&leadership)) });
         assert!(!leaders.busy("ns", "x"));
         assert_eq!(rt.block_on(x.files(1)).unwrap(), files);
     });
@@ -847,11 +867,12 @@ fn remove(path: &Path) {
 
 /// Every lane the log restores, with its rows.
 fn restored_lanes(store: &Bucket, name: &str) -> BTreeMap<String, (i64, i64, i64)> {
-    let (_, lanes) = runtime()
+    let restored = runtime()
         .block_on(restore(&log(store), 0, &scratch(name), &Share::none()))
         .unwrap();
     let open = |path: PathBuf| rows(&Connection::open(&path));
-    lanes.into_iter().map(|(l, path)| (l, open(path))).collect()
+    let lanes = restored.databases.into_iter();
+    lanes.map(|(l, path)| (l, open(path))).collect()
 }
 
 fn lanes() -> Vec<Option<String>> {
@@ -1070,4 +1091,54 @@ fn facet_paths_round_trip_through_lane_names() {
     }
     assert_eq!(facet_prefix(["a/b", "c"]) + DB, "a%2Fb/c/db");
     assert_eq!(facet_path("xdb"), None);
+}
+
+#[test]
+fn a_linked_session_restores_what_it_inherits() {
+    checked(|| {
+        let dir = scratch("linked");
+        let app = open_app(&dir.join("app.db"));
+        let store = Bucket::memory("");
+        insert(&app, 0, 10);
+        let mid = last();
+        upload(&store, 0, mid);
+        insert(&app, 10, 20);
+        upload(&store, mid, last());
+        let files = runtime().block_on(log(&store).files(0)).unwrap();
+        upload_link(&store, &crate::log::plan(&files));
+        let restored = |session| {
+            let out = dir.join(format!("out-{session}"));
+            let spool = crate::log::with_suffix(&out, ".spool");
+            restore_session(&store, session, &spool, &out).unwrap();
+            rows(&Connection::open(&out))
+        };
+        assert_eq!(restored(1), restored(0));
+        assert_eq!(restored(1), rows(&app));
+    });
+}
+
+#[test]
+fn a_link_over_a_gap_or_a_missing_file_fails_to_restore() {
+    checked(|| {
+        let dir = scratch("link-gap");
+        let app = open_app(&dir.join("app.db"));
+        let store = Bucket::memory("");
+        let mut ends = vec![0];
+        for from in (0..30).step_by(10) {
+            insert(&app, from, from + 10);
+            ends.push(last());
+            upload(&store, ends[ends.len() - 2], last());
+        }
+        let files = crate::log::plan(&runtime().block_on(log(&store).files(0)).unwrap());
+        let restored = || {
+            let out = dir.join("out");
+            restore_session(&store, 1, &crate::log::with_suffix(&out, ".spool"), &out)
+        };
+        upload_link(&store, &[files[0], files[2]]);
+        assert!(restored().is_err());
+        upload_link(&store, &files);
+        restored().unwrap();
+        runtime().block_on(log(&store).delete(&files[1])).unwrap();
+        assert!(restored().is_err());
+    });
 }

@@ -28,8 +28,8 @@ struct Frame {
   continueFromSession @10 :UInt32 = Frame.unknownContinueFromSession;
   continueFromSequence @11 :UInt32;
   # For a session's first frame: where the last non-empty session ended.
-  # Workerd leaves these unknown: leader.json names the session a session
-  # recovered.
+  # Workerd sets these on `inherit` only: leader.json names the session a
+  # session recovered.
 
   union {
     newLane @3 :LaneDescription;
@@ -76,7 +76,23 @@ struct Frame {
       commit @16 :UInt32;
       list @17 :List(Page);
     }
+
+    inherit @18 :List(LogFile);
+    # A session's first frame, alone in its batch: the session starts from
+    # the state these files of earlier sessions hold, which ends at
+    # `continueFromSession` and `continueFromSequence`, in place of a
+    # snapshot of its own. Every file the state needs is listed, in replay
+    # order, so none of these refers to another.
   }
+}
+
+struct LogFile {
+  # A file of the log, by what names it, and its size in bytes.
+
+  snapshot @0 :Bool;
+  session @1 :UInt32;
+  frame @2 :UInt32;
+  size @3 :UInt64;
 }
 
 struct Page {

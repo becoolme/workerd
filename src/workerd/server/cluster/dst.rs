@@ -95,6 +95,14 @@ impl Store {
         decided.await.unwrap_or(Verdict::FailBefore)
     }
 
+    /// Write `key` past the verdicts, as a node outside the test's would.
+    pub fn plant(&self, key: &str, body: &[u8]) {
+        let put = self
+            .inner
+            .put(key, Payload::Bytes(body.to_vec().into()), None, &[]);
+        put.now_or_never().unwrap().unwrap();
+    }
+
     /// The object at `key`, read past the verdicts.
     pub fn peek(&self, key: &str) -> Option<Vec<u8>> {
         let got = self.inner.get(key, None).now_or_never().unwrap();
