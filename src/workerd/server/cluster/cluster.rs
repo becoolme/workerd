@@ -165,7 +165,7 @@ pub struct Cluster {
     leadership: Leadership,
     leaders: Leaders,
     /// Claims won but not yet taken over, for `restore_actor`.
-    claims: RefCell<HashMap<String, Led>>,
+    claims: RefCell<HashMap<String, (Led, u64)>>,
     bucket: Bucket,
     url: String,
     options: Vec<String>,
@@ -348,7 +348,7 @@ impl Cluster {
             Claim::Led(led) => {
                 let epoch = led.epoch;
                 let key = format!("{ns}/{actor}");
-                self.claims.borrow_mut().insert(key, led);
+                self.claims.borrow_mut().insert(key, (led, now_ms));
                 Route::Led(epoch)
             }
             Claim::Route {
@@ -407,11 +407,15 @@ impl Cluster {
         layout: &dyn Layout,
     ) -> Result<()> {
         let claim = self.claims.borrow_mut().remove(&format!("{ns}/{actor}"));
-        let led = claim.filter(|led| led.epoch == epoch).ok_or_else(|| {
+        let (led, now_ms) = claim.filter(|(led, _)| led.epoch == epoch).ok_or_else(|| {
             crate::Error::Replica(format!("{ns}/{actor}: no claim at epoch {epoch}"))
         })?;
+        // Whoever takes the object over next must be able to read a link. A
+        // snapshot does for all, so an unanswered question costs an upload.
+        let links = led.recover.is_some_and(|from| from != 0)
+            && self.registry.inherits(now_ms).await.unwrap_or(false);
         self.leaders
-            .take_over(&self.leadership, ns, actor, &led, layout)
+            .take_over(&self.leadership, ns, actor, &led, links, layout)
             .await
     }
 
@@ -474,7 +478,7 @@ impl Cluster {
 
     /// Compact the logs of objects led here in the bucket.
     pub async fn tier(&self) {
-        self.leaders.tier().await;
+        self.leaders.tier(&self.leadership).await;
     }
 
     /// Keep an object workerd evicted, uploading what the bucket lacks.

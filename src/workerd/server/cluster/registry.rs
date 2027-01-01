@@ -63,6 +63,10 @@ pub struct NodeRecord {
     /// been published during startup).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespaces: Option<Vec<String>>,
+    /// The instance restores a session that starts with a link to earlier
+    /// sessions' files. Older processes cannot, and say nothing.
+    #[serde(default)]
+    pub inherits: bool,
 }
 
 /// Peer listing and cluster membership state shared between the coordinator thread and worker
@@ -303,6 +307,7 @@ impl Registry {
                 expires_ms,
                 instance: self.instance,
                 draining: self.is_draining(),
+                inherits: true,
                 write: self.next_write(),
                 namespaces: self.namespaces(),
             })?;
@@ -365,6 +370,7 @@ impl Registry {
                 expires_ms: 0,
                 instance: self.instance,
                 draining: true,
+                inherits: true,
                 write: self.next_write(),
                 namespaces: self.namespaces(),
             };
@@ -615,6 +621,21 @@ impl Registry {
             .filter(|r| r.expires_ms > now_ms)
             .map(|r| r.node.clone())
             .collect()
+    }
+
+    /// Whether every live node restores a session that starts with a link, as
+    /// of the last listing, or of one made now if none names a live node.
+    pub async fn inherits(&self, now_ms: u64) -> Result<bool> {
+        if self.listed_nodes(now_ms).is_empty() {
+            self.peers(now_ms).await?;
+        }
+        let table = self.shared.lock();
+        let mut live = table
+            .listed
+            .values()
+            .filter(|r| r.expires_ms > now_ms)
+            .peekable();
+        Ok(live.peek().is_some() && live.all(|r| r.inherits))
     }
 
     /// The live nodes that are not draining, as of the last listing: those

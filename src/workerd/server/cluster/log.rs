@@ -24,6 +24,11 @@
 //! descending, so a listing comes newest first. A session's state is its
 //! newest snapshot and the batches after it; a frame a batch before
 //! already applied is skipped by its sequence.
+//!
+//! A session's first batch may instead be a link: it ends at frame 1 and
+//! lists the files of earlier sessions whose state the session starts from,
+//! so a node that takes an object over need not upload again what the bucket
+//! already holds before it serves the object.
 
 use std::collections::BTreeMap;
 use std::io::BufReader;
@@ -203,6 +208,79 @@ fn frame_at(
     let _ = capnp::serialize::write_message(&mut *out, &message);
 }
 
+/// Writes into `dir` the batch that starts `session` from the state that
+/// `files`, a plan over earlier sessions, hold: the session's log up to
+/// frame 1, where its own first write goes. Returns the session's plan.
+pub fn write_link(session: u32, files: &[File], dir: &Path) -> Result<Vec<File>> {
+    let files = without_last_link(files);
+    let Some(last) = files.last() else {
+        return Err(Error::Replica("nothing to inherit".into()));
+    };
+    let mut message = capnp::message::Builder::new_default();
+    let mut f = message.init_root::<frame::Builder>();
+    f.set_session(session);
+    f.set_continue_from_session(last.session);
+    f.set_continue_from_sequence(last.frame);
+    let mut list = f.init_inherit(files.len() as u32);
+    for (i, file) in files.iter().enumerate() {
+        let mut entry = list.reborrow().get(i as u32);
+        entry.set_snapshot(file.snapshot);
+        entry.set_session(file.session);
+        entry.set_frame(file.frame);
+        entry.set_size(file.size);
+    }
+    let mut frames = Vec::new();
+    capnp::serialize::write_message(&mut frames, &message)?;
+    let data = compress(&frames)?;
+    let link = File {
+        snapshot: false,
+        session,
+        frame: START_FRAME,
+        size: data.len() as u64,
+    };
+    crate::leader::keep(&dir.join(link.name()), &data)?;
+    Ok(files.iter().copied().chain([link]).collect())
+}
+
+/// Where what a session inherits ends, be it a snapshot or a batch that only
+/// names the files. An attempt to open the epoch that failed may have left
+/// either, and the next attempt may restore more than it did: a snapshot
+/// supersedes a link at the same frame, and a link replaces a link, but a
+/// link does not supersede a snapshot, so none is written over one
+/// (`Log::inheritable`).
+pub const START_FRAME: Sequence = 1;
+
+/// `files`, a plan, less a link at its end: a session that wrote nothing
+/// adds nothing to inherit.
+fn without_last_link(files: &[File]) -> &[File] {
+    match files {
+        [rest @ .., prior, last]
+            if !last.snapshot && last.frame == START_FRAME && last.session != prior.session =>
+        {
+            &files[..=rest.len()]
+        }
+        _ => files,
+    }
+}
+
+/// The files the batch at `path` inherits, if it is a link.
+pub fn read_link(path: &Path) -> Result<Option<Vec<File>>> {
+    let mut r = BufReader::new(flate2::read::GzDecoder::new(std::fs::File::open(path)?));
+    let Some(message) = capnp::serialize::try_read_message(&mut r, options())? else {
+        return Ok(None);
+    };
+    let frame::Inherit(list) = message.get_root::<frame::Reader>()?.which()? else {
+        return Ok(None);
+    };
+    let file = |f: frames_capnp::log_file::Reader| File {
+        snapshot: f.get_snapshot(),
+        session: f.get_session(),
+        frame: f.get_frame(),
+        size: f.get_size(),
+    };
+    Ok(Some(list?.iter().map(file).collect()))
+}
+
 /// A run of page frames, merged: its session and sequences, and each
 /// lane's size and newest pages, by first write.
 struct Run<'a> {
@@ -360,6 +438,20 @@ impl Replay {
         while let Some(message) = capnp::serialize::try_read_message(&mut r, options())? {
             let f = message.get_root::<frame::Reader>()?;
             let (session, last) = (f.get_session(), f.get_sequence());
+            if let frame::Inherit(_) = f.which()? {
+                let from = (
+                    f.get_continue_from_session(),
+                    f.get_continue_from_sequence(),
+                );
+                if self.next != Some(from) {
+                    return Err(Error::Replica(format!(
+                        "session {session} continues from {from:?}, not {:?}",
+                        self.next
+                    )));
+                }
+                self.next = Some((session, last + 1));
+                continue;
+            }
             let first = match f.which()? {
                 frame::Pages(group) => group.get_first(),
                 _ => last,
@@ -480,6 +572,17 @@ impl Replay {
         }
     }
 
+    /// Each lane's name, by number. As in `Cursor::lanes`, the last is live.
+    pub fn lanes(&self) -> Vec<Option<String>> {
+        let name = |l: &Option<Lane>| l.as_ref().map(|l| l.name.clone());
+        let end = self
+            .lanes
+            .iter()
+            .rposition(Option::is_some)
+            .map_or(0, |n| n + 1);
+        self.lanes[..end].iter().map(name).collect()
+    }
+
     /// The frame the log continues from, and each live lane's name and
     /// database, whole.
     pub fn finish(self) -> Result<(Sequence, Vec<(String, PathBuf)>)> {
@@ -571,14 +674,14 @@ fn write_snapshot(
 
 /// Writes `databases`, lane names and files no connection has open, as the
 /// snapshot `session` starts from into `dir`, numbering the lanes from 0.
-/// Returns it, `None` if every database is empty or missing, and the lanes
-/// it holds. Closing the last connection checkpointed each WAL into its
-/// file.
+/// Returns it and the lanes it holds: none if every database is empty or
+/// missing, which still supersedes a link (`START_FRAME`). Closing the last
+/// connection checkpointed each WAL into its file.
 pub fn snapshot_file(
     databases: &[(String, PathBuf)],
     dir: &Path,
     session: u32,
-) -> Result<(Option<File>, Vec<Option<String>>)> {
+) -> Result<(File, Vec<Option<String>>)> {
     let mut opened = Vec::new();
     for (name, path) in databases {
         let db = match std::fs::File::open(path) {
@@ -589,12 +692,9 @@ pub fn snapshot_file(
             opened.push((name.clone(), db));
         }
     }
-    if opened.is_empty() {
-        return Ok((None, Vec::new()));
-    }
     let header = Header {
         session,
-        frame: 0,
+        frame: START_FRAME,
         justification: SnapshotJustification::ColdStartMitigation,
         log_bytes: 0,
     };
@@ -603,10 +703,7 @@ pub fn snapshot_file(
         .map(|(n, db)| Some((n.clone(), db)))
         .collect();
     let file = write_snapshot(dir, &header, &mut lanes)?;
-    Ok((
-        Some(file),
-        opened.into_iter().map(|(n, _)| Some(n)).collect(),
-    ))
+    Ok((file, opened.into_iter().map(|(n, _)| Some(n)).collect()))
 }
 
 /// Replays `files`, a plan with local copies, into a snapshot in `dir`.
@@ -632,6 +729,11 @@ pub struct File {
 }
 
 impl File {
+    /// Where in the object's log the file ends, or the snapshot stands.
+    pub fn end(&self) -> (u32, Sequence) {
+        (self.session, self.frame)
+    }
+
     /// This node's copy's name.
     pub fn name(&self) -> String {
         let kind = if self.snapshot { "snapshot" } else { "log" };
@@ -690,17 +792,17 @@ pub fn parse(name: &str, ascending: bool) -> Option<u64> {
     u64::from_str_radix(&digits, 16).ok()
 }
 
-/// What a restore of `files`, a session's, reads, in order: the newest
-/// snapshot, then each batch past it.
+/// What a restore of `files`, a session's and those it inherits, reads, in
+/// order: the newest snapshot, then each batch past it.
 pub fn plan(files: &[File]) -> Vec<File> {
-    let snapshot = files.iter().filter(|f| f.snapshot).max_by_key(|f| f.frame);
-    let from = snapshot.map_or(0, |f| f.frame);
+    let snapshot = files.iter().filter(|f| f.snapshot).max_by_key(|f| f.end());
+    let from = snapshot.map(File::end);
     let mut batches: Vec<_> = files
         .iter()
-        .filter(|f| !f.snapshot && f.frame > from)
+        .filter(|f| !f.snapshot && f.frame > 0 && Some(f.end()) > from)
         .copied()
         .collect();
-    batches.sort_by_key(|f| f.frame);
+    batches.sort_by_key(File::end);
     snapshot.into_iter().copied().chain(batches).collect()
 }
 
@@ -719,6 +821,11 @@ impl Log {
     pub async fn files(&self, session: u32) -> Result<Vec<File>> {
         self.list(&format!("/{}/", descending(session.into())))
             .await
+    }
+
+    /// Whether `session` may start with a link: see `START_FRAME`.
+    pub async fn inheritable(&self, session: u32) -> Result<bool> {
+        Ok(!self.files(session).await?.iter().any(|f| f.snapshot))
     }
 
     /// The files of every session before `session`.
@@ -745,7 +852,7 @@ impl Log {
                         snapshot,
                         session,
                         frame,
-                        size: 0,
+                        size: entry.size,
                     });
                 }
             }
@@ -770,24 +877,39 @@ impl Log {
     }
 }
 
+/// What `restore` read of a log.
+#[derive(Default)]
+pub struct Restored {
+    /// The frame the log continues from, 0 for an empty log.
+    pub next: Sequence,
+    /// Each live lane's name and database, under the spool.
+    pub databases: Vec<(String, PathBuf)>,
+    /// The files that hold this, a plan over the session and those it
+    /// inherits.
+    pub files: Vec<File>,
+    /// Each lane's name, by number.
+    pub lanes: Vec<Option<String>>,
+}
+
 /// Restores `session` of the log into `spool`, created empty: the plan's
-/// files downloaded, then replayed on the blocking pool. The frame the log
-/// continues from, 0 for an empty log, and each live lane's name and
-/// database, under `spool`. Each task it starts on the blocking pool keeps
-/// a clone of `share` until it ends, but for the downloads' writers.
-pub async fn restore(
-    log: &Log,
-    session: u32,
-    spool: &Path,
-    share: &Share,
-) -> Result<(Sequence, Vec<(String, PathBuf)>)> {
-    let plan = plan(&log.files(session).await?);
-    if plan.is_empty() {
-        return Ok((0, Vec::new()));
-    }
+/// files, and those a link at its start names, downloaded, then replayed on
+/// the blocking pool. Each task it starts on the blocking pool keeps a clone
+/// of `share` until it ends, but for the downloads' writers.
+pub async fn restore(log: &Log, session: u32, spool: &Path, share: &Share) -> Result<Restored> {
+    let mut plan = plan(&log.files(session).await?);
+    let Some(&first) = plan.first() else {
+        return Ok(Restored::default());
+    };
     let downloads = spool.join(RESTORE_FILES_DIR);
     let created = downloads.clone();
     blocking_sharing(share, move || Ok(std::fs::create_dir_all(&created)?)).await?;
+    if may_link(&first) {
+        let path = downloads.join("link");
+        log.get(&first, &path).await?;
+        if let Some(inherited) = blocking_sharing(share, move || read_link(&path)).await? {
+            plan.splice(0..0, inherited);
+        }
+    }
     let files: Vec<_> = (0..plan.len())
         .map(|i| (plan[i], downloads.join(i.to_string())))
         .collect();
@@ -802,11 +924,24 @@ pub async fn restore(
         for (f, path) in &files {
             replay.apply(f, path)?;
         }
-        replay.finish()
+        let lanes = replay.lanes();
+        let (next, databases) = replay.finish()?;
+        Ok(Restored {
+            next,
+            databases,
+            files: plan,
+            lanes,
+        })
     })
     .await;
     let _ = blocking_sharing(share, move || Ok(std::fs::remove_dir_all(&downloads)?)).await;
     restored
+}
+
+/// Whether `first`, the first file of a session's plan, may be a link: so
+/// may an ordinary batch of one frame, and only its content tells.
+pub fn may_link(first: &File) -> bool {
+    !first.snapshot && first.frame == START_FRAME
 }
 
 pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -818,6 +953,57 @@ pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spanned(snapshot: bool, session: u32, frame: Sequence) -> File {
+        File {
+            snapshot,
+            session,
+            frame,
+            size: 7,
+        }
+    }
+
+    #[test]
+    fn a_link_names_every_file_and_no_empty_session() {
+        let root = std::env::var_os("TEST_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        let dir = root.join(format!("log-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = [spanned(true, 1, 40), spanned(false, 1, 52)];
+        let second = write_link(2, &first, &dir).unwrap();
+        assert_eq!(second[..2], first);
+        assert_eq!(second[2].end(), (2, START_FRAME));
+        let read = |files: &[File]| read_link(&dir.join(files.last().unwrap().name())).unwrap();
+        assert_eq!(read(&second).unwrap(), first);
+        // Session 2 wrote nothing, so session 3 inherits what it did.
+        let third = write_link(3, &second, &dir).unwrap();
+        assert_eq!(read(&third).unwrap(), first);
+        // Session 3 wrote, so its link is part of what session 4 inherits.
+        let wrote: Vec<_> = third
+            .iter()
+            .copied()
+            .chain([spanned(false, 3, 9)])
+            .collect();
+        let fourth = write_link(4, &wrote, &dir).unwrap();
+        assert_eq!(read(&fourth).unwrap(), wrote);
+        assert!(write_link(5, &[], &dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_plan_spans_sessions_in_order() {
+        let files = [
+            spanned(false, 2, 5),
+            spanned(false, 1, 90),
+            spanned(true, 1, 40),
+            spanned(false, 1, 30),
+            spanned(false, 2, 1),
+        ];
+        let ends: Vec<_> = plan(&files).iter().map(File::end).collect();
+        assert_eq!(ends, [(1, 40), (1, 90), (2, 1), (2, 5)]);
+        // A later session's snapshot replaces all of an earlier one's.
+        let ends = plan(&[files[1], files[2], spanned(true, 2, 3), files[0]]);
+        assert_eq!(ends, [spanned(true, 2, 3), files[0]]);
+    }
 
     #[test]
     fn names_sort_as_their_numbers() {

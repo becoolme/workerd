@@ -80,10 +80,15 @@ Cap'n Proto frames of SQLite pages. It compacts the log into snapshots under
 `snapshot/<epoch>/`. The epoch in the key is the fence. An instance that
 is no longer the leader can continue to write, but only into an old prefix.
 
-A takeover restores the last opened epoch and starts the next epoch from a
-snapshot of it. A late write from the old leader goes where nothing reads
-it. When the new epoch is open, no restore reads the older prefixes, and
-the leader deletes them.
+A takeover restores the last opened epoch and starts the next epoch from it.
+The first file of the new epoch names each older file that the restore read,
+so the object opens without a new upload of its whole database. A late write
+from the old leader goes where nothing reads it, because the first file does
+not name it. The next snapshot of the new epoch replaces the older files,
+and then the leader deletes them.
+
+The new epoch starts from a full snapshot instead when a live instance runs
+a version that cannot read such a first file.
 
 ### The acknowledgement rule
 

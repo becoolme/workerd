@@ -29,6 +29,7 @@ fn a_renewal_whose_answer_was_lost_is_not_a_fence() {
             draining: false,
             write: 0,
             namespaces: None,
+            inherits: true,
         };
         let body = serde_json::to_vec(&landed).unwrap();
         bucket.put(&node_key("a"), body, &[]).await.unwrap();
@@ -150,6 +151,7 @@ fn two_late_renewals_of_ours_are_not_a_fence() {
                 draining: false,
                 write: 0,
                 namespaces: None,
+                inherits: true,
             };
             serde_json::to_vec(&record).unwrap()
         };
@@ -196,6 +198,7 @@ fn a_deregistration_outlasts_a_renewal_of_ours_that_landed_first() {
             draining: false,
             write: 0,
             namespaces: None,
+            inherits: true,
         };
         let body = serde_json::to_vec(&landed).unwrap();
         bucket.put(&node_key("a"), body, &[]).await.unwrap();
@@ -279,6 +282,7 @@ fn a_stale_listing_or_fetch_does_not_overwrite_newer_peer_state() {
             draining: false,
             write: 0,
             namespaces: None,
+            inherits: true,
         };
         bucket
             .put(
@@ -787,6 +791,7 @@ fn node_record_namespaces_serde_distinguishes_absent_empty_and_populated() {
         draining: false,
         write: 1,
         namespaces: None,
+        inherits: true,
     };
 
     let absent_json = serde_json::to_string(&base).unwrap();
@@ -910,5 +915,28 @@ fn served_namespaces_listed_serving_and_membership_notifications() {
         obs.peers(5_000).await.unwrap();
         assert!(rx.has_changed().unwrap());
         assert_eq!(obs.served_namespaces(5_000), ServedNamespaces::All);
+    });
+}
+
+/// A link is written only once every live node can read one.
+#[test]
+fn inheriting_waits_for_every_live_node_to_declare_it() {
+    block_on(async {
+        let bucket = Bucket::memory("");
+        let a = Registry::new(bucket.clone(), "a", "a:1", 10_000);
+        // Nothing listed: unknown, so no.
+        assert!(!a.inherits(0).await.unwrap());
+        a.renew(0).await.unwrap();
+        assert!(a.inherits(1).await.unwrap());
+        // What a version before links writes.
+        let old = br#"{"node":"b","address":"b:1","expires_ms":5000}"#;
+        bucket.put(&node_key("b"), old.to_vec(), &[]).await.unwrap();
+        a.peers(2).await.unwrap();
+        assert!(!a.inherits(2).await.unwrap());
+        // Its lease ran out, and ours has not.
+        assert!(a.inherits(6_000).await.unwrap());
+        // The listing holds no live node any more: it is read again.
+        a.renew(20_000).await.unwrap();
+        assert!(a.inherits(20_001).await.unwrap());
     });
 }

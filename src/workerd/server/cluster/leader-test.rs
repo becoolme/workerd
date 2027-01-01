@@ -622,8 +622,18 @@ impl Sim {
                 self.start();
             }
             84..85 => self.lapse(),
+            85..87 => self.visit(),
             _ => self.world.borrow_mut().now += 1,
         }
+    }
+
+    /// A node of a version that cannot read links is live for a while, so
+    /// takeovers alternate between links and snapshots.
+    fn visit(&mut self) {
+        self.trace("an older node is live");
+        let expires_ms = self.world.borrow().now + LEASE;
+        let record = format!(r#"{{"node":"old","address":"old:1","expires_ms":{expires_ms}}}"#);
+        self.dst.store.plant("nodes/old.json", record.as_bytes());
     }
 
     /// Stop faults, restart every node, and run until the object is taken
@@ -949,7 +959,7 @@ async fn open_actor_on_leader(
         actor: actor.to_owned(),
     };
     leaders
-        .take_over(&leadership, NS, actor, &led, &layout)
+        .take_over(&leadership, NS, actor, &led, false, &layout)
         .await
         .unwrap();
     (leadership, layout, led.epoch)
@@ -988,20 +998,21 @@ fn shared_leader_limits_cap_tier_concurrency_across_leaders() {
             let db_path = layout.place(DB).unwrap();
             write_single_wal_commit(&leader, &actor, &db_path);
             leader.commit(&leadership, NS, &actor).await.unwrap();
-            leaders.push(leader);
+            leaders.push((leader, Rc::new(leadership)));
         }
 
         let idle_dir = root.0.join("idle");
         std::fs::create_dir_all(&idle_dir).unwrap();
         let idle_leader = super::Leaders::with_limits(bucket.clone(), limits.clone());
-        open_actor_on_leader(&bucket, &registry, &idle_leader, "idle", &idle_dir).await;
+        let (idle_leadership, ..) =
+            open_actor_on_leader(&bucket, &registry, &idle_leader, "idle", &idle_dir).await;
 
         gate.enabled.store(true, Ordering::Release);
         let tasks: Vec<_> = leaders
             .iter()
-            .map(|leader| {
-                let leader = Rc::clone(leader);
-                tokio::task::spawn_local(async move { leader.tier().await })
+            .map(|(leader, leadership)| {
+                let (leader, leadership) = (Rc::clone(leader), Rc::clone(leadership));
+                tokio::task::spawn_local(async move { leader.tier(&leadership).await })
             })
             .collect();
 
@@ -1022,7 +1033,8 @@ fn shared_leader_limits_cap_tier_concurrency_across_leaders() {
         assert_eq!(limits.tier_semaphore().available_permits(), 0);
 
         // An object with nothing to prune or compact must not wait on the shared tier permit.
-        tokio::time::timeout(std::time::Duration::from_secs(5), idle_leader.tier())
+        let idle = idle_leader.tier(&idle_leadership);
+        tokio::time::timeout(std::time::Duration::from_secs(5), idle)
             .await
             .expect("idle object should not wait for a tier permit");
 
@@ -1292,7 +1304,7 @@ fn dormant_epoch_advance_restores_from_bucket_instead_of_local_file() {
         assert_eq!(next.epoch, 2);
         assert_eq!(next.recover, Some(1));
         leader
-            .take_over(&leadership, NS, "a", &next, &layout)
+            .take_over(&leadership, NS, "a", &next, false, &layout)
             .await
             .unwrap();
 
@@ -1307,9 +1319,10 @@ fn dormant_epoch_advance_restores_from_bucket_instead_of_local_file() {
             crate::object_prefix(NS, "a")
         )));
         let spool = root.0.join("verify-epoch2");
-        let (_, lanes) = crate::log::restore(&log, 2, &spool, &super::Share::none())
+        let lanes = crate::log::restore(&log, 2, &spool, &super::Share::none())
             .await
-            .unwrap();
+            .unwrap()
+            .databases;
         assert_eq!(lanes.len(), 1);
         let bucket_bytes = std::fs::read(&lanes[0].1).unwrap();
         assert_eq!(bucket_bytes, expected);
@@ -1516,9 +1529,10 @@ fn is_cluster_directory_accepts_real_restore_and_compact_output() {
         // Run a real restore into a numbered spool under `<id>.sqlite.restore`.
         let restore_dir = super::restore_root(&db_path);
         let spool = super::open_spool(&restore_dir, 0).unwrap();
-        let (_end, lanes) = crate::log::restore(&log, 1, &spool, &super::Share::none())
+        let lanes = crate::log::restore(&log, 1, &spool, &super::Share::none())
             .await
-            .unwrap();
+            .unwrap()
+            .databases;
         assert_eq!(lanes.len(), 1);
         assert!(super::is_cluster_directory(&restore_dir).unwrap());
     });
@@ -1605,9 +1619,10 @@ fn has_pending_tracks_unflushed_capture_entries() {
             crate::object_prefix(NS, "a")
         )));
         let spool = root.0.join("verify-reset");
-        let (_, lanes) = crate::log::restore(&log, epoch as u32, &spool, &super::Share::none())
+        let lanes = crate::log::restore(&log, epoch as u32, &spool, &super::Share::none())
             .await
-            .unwrap();
+            .unwrap()
+            .databases;
         assert!(
             lanes.is_empty(),
             "expected reset lanes to be empty: {lanes:?}"
@@ -1617,5 +1632,371 @@ fn has_pending_tracks_unflushed_capture_entries() {
         let (_, _, _) = open_actor_on_leader(&bucket, &registry, &leader, "lost", &root.0).await;
         leader.wal_write(NS, "lost", "uncaptured.sqlite", 0, &[0u8; 32]);
         assert!(!leader.has_pending(NS, "lost"));
+    });
+}
+
+/// A node that took object "a" over from the node before it, whose lease
+/// lapsed.
+struct Heir {
+    leaders: super::Leaders,
+    leadership: crate::Leadership,
+    layout: ActorLayout,
+    led: crate::leadership::Led,
+}
+
+impl Heir {
+    /// Node `n` claims the object, and does not open it yet.
+    async fn claim(bucket: &crate::Bucket, root: &TempDir, n: u64) -> Self {
+        let now = n * 100 * LEASE;
+        let (node, address) = (format!("node-{n}"), format!("n{n}:1"));
+        let registry = crate::Registry::new(bucket.clone(), &node, &address, LEASE);
+        let registry = Rc::new(registry);
+        registry.renew(now).await.unwrap();
+        let leadership = crate::Leadership::new(bucket.clone(), registry);
+        let claim = leadership.acquire_or_route(NS, "a", now).await.unwrap();
+        let crate::Claim::Led(led) = claim else {
+            panic!("expected node {n} to claim the object");
+        };
+        let dir = root.0.join(node);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self {
+            leaders: super::Leaders::new(bucket.clone()),
+            leadership,
+            layout: ActorLayout {
+                dir,
+                actor: "a".to_owned(),
+            },
+            led,
+        }
+    }
+
+    async fn open(&self, links: bool) -> crate::Result<()> {
+        self.leaders
+            .take_over(&self.leadership, NS, "a", &self.led, links, &self.layout)
+            .await
+    }
+
+    async fn take_over(bucket: &crate::Bucket, root: &TempDir, n: u64, links: bool) -> Self {
+        let heir = Self::claim(bucket, root, n).await;
+        heir.open(links).await.unwrap();
+        heir
+    }
+
+    fn session(&self) -> u32 {
+        self.led.epoch as u32
+    }
+
+    fn database(&self) -> Vec<u8> {
+        std::fs::read(self.layout.place(DB).unwrap()).unwrap()
+    }
+
+    /// Commits `count` pages from page `first` (1-based) in one transaction,
+    /// and waits for the bucket to hold it.
+    async fn write(&self, first: usize, count: usize, rng: &mut Rng) -> crate::Result<()> {
+        let path = self.layout.place(DB).unwrap();
+        let mut file = std::fs::read(&path).unwrap_or_default();
+        file.resize(file.len().max((first + count - 1) * PAGE), 0);
+        if !path.exists() {
+            std::fs::write(&path, &file[..PAGE]).unwrap();
+        }
+        let mut header = vec![0u8; 32];
+        header[8..12].copy_from_slice(&(PAGE as u32).to_be_bytes());
+        self.leaders.wal_write(NS, "a", "a.sqlite", 0, &header);
+        let pages = (file.len() / PAGE) as u32;
+        let mut offset = 32;
+        for number in first..first + count {
+            let data = page(rng);
+            file[(number - 1) * PAGE..number * PAGE].copy_from_slice(&data);
+            let committed = if number == first + count - 1 {
+                pages
+            } else {
+                0
+            };
+            let mut frame = vec![0u8; 24];
+            frame[0..4].copy_from_slice(&(number as u32).to_be_bytes());
+            frame[4..8].copy_from_slice(&committed.to_be_bytes());
+            frame.extend_from_slice(&data);
+            self.leaders.wal_write(NS, "a", "a.sqlite", offset, &frame);
+            offset += frame.len() as u64;
+        }
+        std::fs::write(&path, &file).unwrap();
+        self.leaders.commit(&self.leadership, NS, "a").await
+    }
+
+    async fn tier(&self) {
+        self.leaders.tier(&self.leadership).await;
+    }
+}
+
+fn object_log(bucket: &crate::Bucket) -> crate::log::Log {
+    let prefix = crate::object_prefix(NS, "a");
+    crate::log::Log::new(bucket.at(&format!("{}{prefix}", bucket.prefix())))
+}
+
+/// The root's database as `session` restores it.
+async fn restored(bucket: &crate::Bucket, session: u32) -> crate::Result<Vec<u8>> {
+    let spool = TempDir::new("restored");
+    let share = super::Share::none();
+    let restored =
+        crate::log::restore(&object_log(bucket), session, &spool.0.join("s"), &share).await?;
+    assert_eq!(restored.databases.len(), 1);
+    Ok(std::fs::read(&restored.databases[0].1).unwrap())
+}
+
+/// Every file of the object's log, of sessions up to `session`.
+async fn stored(bucket: &crate::Bucket, session: u32) -> Vec<super::File> {
+    object_log(bucket).older(session + 1).await.unwrap()
+}
+
+fn memory() -> crate::Bucket {
+    crate::Bucket::new(crate::bucket::memory::Memory::default(), "")
+}
+
+#[test]
+fn a_takeover_opens_on_a_link_and_leaves_the_snapshot_where_it_is() {
+    run_local(async {
+        let (bucket, root, mut rng) = (memory(), TempDir::new("link"), Rng::new(1));
+        let first = Heir::take_over(&bucket, &root, 1, true).await;
+        first.write(1, 64, &mut rng).await.unwrap();
+        // A snapshot larger than the log after it: no compaction is due.
+        first.tier().await;
+        first.write(3, 1, &mut rng).await.unwrap();
+        let before = stored(&bucket, 1).await;
+
+        let second = Heir::take_over(&bucket, &root, 2, true).await;
+        assert_eq!(second.database(), first.database());
+        let opened = object_log(&bucket).files(2).await.unwrap();
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        assert!(!opened[0].snapshot, "{opened:?}");
+        assert!(opened[0].size < 1024, "{opened:?}");
+
+        // Pruning leaves what the link names, and a write goes on from it.
+        second.tier().await;
+        assert_eq!(stored(&bucket, 1).await, before);
+        second.write(5, 2, &mut rng).await.unwrap();
+        assert_eq!(restored(&bucket, 2).await.unwrap(), second.database());
+    });
+}
+
+#[test]
+fn takeovers_in_a_row_inherit_without_piling_up_files() {
+    run_local(async {
+        let (bucket, root, mut rng) = (memory(), TempDir::new("chain"), Rng::new(2));
+        let mut last = Heir::take_over(&bucket, &root, 1, true).await;
+        last.write(1, 64, &mut rng).await.unwrap();
+        let mut writes = 0;
+        for n in 2..12 {
+            let next = Heir::take_over(&bucket, &root, n, true).await;
+            assert_eq!(next.database(), last.database(), "node {n}");
+            next.tier().await;
+            if n % 3 == 0 {
+                next.write(n as usize, 1, &mut rng).await.unwrap();
+                writes += 1;
+            }
+            let session = next.session();
+            assert_eq!(restored(&bucket, session).await.unwrap(), next.database());
+            // The snapshot, a link and a batch for each session since that
+            // wrote, and the session's own link.
+            let files = stored(&bucket, session).await;
+            assert!(files.len() <= 2 + 2 * writes, "node {n}: {files:?}");
+            last = next;
+        }
+    });
+}
+
+#[test]
+fn a_linked_session_compacts_and_deletes_what_it_inherited() {
+    run_local(async {
+        let (bucket, root, mut rng) = (memory(), TempDir::new("compact"), Rng::new(3));
+        let first = Heir::take_over(&bucket, &root, 1, true).await;
+        first.write(1, 16, &mut rng).await.unwrap();
+        let second = Heir::take_over(&bucket, &root, 2, true).await;
+        second.write(1, 16, &mut rng).await.unwrap();
+        second.write(4, 16, &mut rng).await.unwrap();
+        second.tier().await;
+        let files = stored(&bucket, 2).await;
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files[0].snapshot && files[0].session == 2, "{files:?}");
+        assert_eq!(restored(&bucket, 2).await.unwrap(), second.database());
+
+        second.write(2, 1, &mut rng).await.unwrap();
+        let third = Heir::take_over(&bucket, &root, 3, true).await;
+        assert_eq!(third.database(), second.database());
+    });
+}
+
+#[test]
+fn a_takeover_beside_a_node_that_cannot_read_links_uploads_a_snapshot() {
+    run_local(async {
+        let (bucket, root, mut rng) = (memory(), TempDir::new("no-link"), Rng::new(4));
+        let first = Heir::take_over(&bucket, &root, 1, true).await;
+        first.write(1, 8, &mut rng).await.unwrap();
+        let second = Heir::take_over(&bucket, &root, 2, true).await;
+        second.write(2, 1, &mut rng).await.unwrap();
+        let third = Heir::take_over(&bucket, &root, 3, false).await;
+        third.tier().await;
+        let files = stored(&bucket, 3).await;
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files[0].snapshot && files[0].session == 3, "{files:?}");
+        assert_eq!(restored(&bucket, 3).await.unwrap(), second.database());
+    });
+}
+
+#[test]
+fn an_object_never_written_is_taken_over() {
+    run_local(async {
+        let (bucket, root, mut rng) = (memory(), TempDir::new("empty"), Rng::new(5));
+        for n in 1..4 {
+            Heir::take_over(&bucket, &root, n, true).await.tier().await;
+        }
+        let last = Heir::take_over(&bucket, &root, 4, true).await;
+        last.write(1, 2, &mut rng).await.unwrap();
+        let next = Heir::take_over(&bucket, &root, 5, true).await;
+        assert_eq!(next.database(), last.database());
+    });
+}
+
+/// Refuses the writes whose key contains `failing`.
+struct FailingStore {
+    inner: crate::bucket::memory::Memory,
+    failing: Rc<RefCell<Option<&'static str>>>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl crate::Store for FailingStore {
+    async fn get(
+        &self,
+        key: &str,
+        to: Option<&std::path::Path>,
+    ) -> crate::Result<Option<(Vec<u8>, crate::Version)>> {
+        self.inner.get(key, to).await
+    }
+
+    async fn put(
+        &self,
+        key: &str,
+        body: crate::Payload,
+        guard: Option<crate::Guard>,
+        metadata: &[(&str, String)],
+    ) -> crate::Result<Option<crate::Version>> {
+        if self.failing.borrow().is_some_and(|s| key.contains(s)) {
+            return Err(crate::Error::Http(format!("refused {key}")));
+        }
+        self.inner.put(key, body, guard, metadata).await
+    }
+
+    async fn list(&self, prefix: &str) -> crate::Result<Vec<crate::Entry>> {
+        self.inner.list(prefix).await
+    }
+
+    async fn delete(&self, key: &str) -> crate::Result<()> {
+        self.inner.delete(key).await
+    }
+}
+
+/// An epoch whose open failed past its first upload is opened again, `links`
+/// saying what each attempt may write. What the superseded leader uploaded
+/// between the two is not lost either way.
+fn retries_open(links: [bool; 2]) {
+    run_local(async move {
+        let failing = Rc::new(RefCell::new(None));
+        let store = FailingStore {
+            inner: crate::bucket::memory::Memory::default(),
+            failing: Rc::clone(&failing),
+        };
+        let bucket = crate::Bucket::new(store, "");
+        let (root, mut rng) = (TempDir::new("retry"), Rng::new(6));
+        let first = Heir::take_over(&bucket, &root, 1, true).await;
+        first.write(1, 8, &mut rng).await.unwrap();
+
+        let second = Heir::claim(&bucket, &root, 2).await;
+        failing.replace(Some("leader.json"));
+        assert!(second.open(links[0]).await.is_err());
+        assert_eq!(object_log(&bucket).files(2).await.unwrap().len(), 1);
+        failing.replace(None);
+        // Uploaded, and refused an acknowledgement.
+        assert!(first.write(2, 1, &mut rng).await.is_err());
+
+        second.open(links[1]).await.unwrap();
+        assert_eq!(second.database(), first.database());
+        assert_eq!(restored(&bucket, 2).await.unwrap(), second.database());
+        second.tier().await;
+        second.write(3, 1, &mut rng).await.unwrap();
+        let third = Heir::take_over(&bucket, &root, 3, true).await;
+        assert_eq!(third.database(), second.database());
+    });
+}
+
+#[test]
+fn an_open_retried_on_a_link_after_a_link() {
+    retries_open([true, true]);
+}
+
+#[test]
+fn an_open_retried_on_a_snapshot_after_a_link() {
+    retries_open([true, false]);
+}
+
+#[test]
+fn an_open_retried_on_a_link_after_a_snapshot() {
+    retries_open([false, true]);
+}
+
+#[test]
+fn a_superseded_leader_deletes_nothing_its_heir_links_to() {
+    use std::sync::atomic::Ordering;
+    run_local(async {
+        let gate = GateState::new("/snapshot/");
+        let store = GateStore {
+            inner: crate::bucket::memory::Memory::default(),
+            gate: std::sync::Arc::clone(&gate),
+        };
+        let bucket = crate::Bucket::new(store, "");
+        let (root, mut rng) = (TempDir::new("superseded"), Rng::new(7));
+        let first = Rc::new(Heir::take_over(&bucket, &root, 1, true).await);
+        first.write(1, 16, &mut rng).await.unwrap();
+        first.write(4, 16, &mut rng).await.unwrap();
+
+        // The heir opens while the compaction's snapshot is on its way.
+        gate.enabled.store(true, Ordering::Release);
+        let mut entered = gate.entered.subscribe();
+        let compacting = tokio::task::spawn_local({
+            let first = Rc::clone(&first);
+            async move { first.tier().await }
+        });
+        entered.wait_for(|&n| n == 1).await.unwrap();
+        // A snapshot would wait for the gate that this opens.
+        let heir = Heir::take_over(&bucket, &root, 2, true);
+        let wait = std::time::Duration::from_secs(10);
+        let second = tokio::time::timeout(wait, heir).await.unwrap();
+        gate.release.send_replace(true);
+        compacting.await.unwrap();
+        assert_eq!(restored(&bucket, 2).await.unwrap(), second.database());
+
+        // Nor does a compaction that starts after it.
+        first.tier().await;
+        assert_eq!(restored(&bucket, 2).await.unwrap(), second.database());
+        second.tier().await;
+        let third = Heir::take_over(&bucket, &root, 3, true).await;
+        assert_eq!(third.database(), first.database());
+    });
+}
+
+#[test]
+fn a_takeover_fails_when_an_inherited_file_is_missing() {
+    run_local(async {
+        let (bucket, root, mut rng) = (memory(), TempDir::new("missing"), Rng::new(8));
+        let first = Heir::take_over(&bucket, &root, 1, true).await;
+        first.write(1, 8, &mut rng).await.unwrap();
+        Heir::take_over(&bucket, &root, 2, true).await;
+        let inherited = object_log(&bucket).files(1).await.unwrap();
+        for file in &inherited {
+            object_log(&bucket).delete(file).await.unwrap();
+        }
+        let third = Heir::claim(&bucket, &root, 3).await;
+        assert!(third.open(true).await.is_err());
+        assert!(third.open(false).await.is_err());
+        // Nothing opened in the lost session's place.
+        assert!(object_log(&bucket).files(3).await.unwrap().is_empty());
     });
 }
