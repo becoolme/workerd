@@ -1,0 +1,5 @@
+# OF fork: our workflows and composite actions never come from upstream, so an upstream edit to one
+# is not a conflict. Needs `git config merge.ours.driver true`; see FORK.md. The rules live here
+# and not in the root .gitattributes, which upstream edits.
+workflows/** merge=ours
+actions/** merge=ours

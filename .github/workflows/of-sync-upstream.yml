@@ -16,9 +16,10 @@ name: OF sync upstream
 #      stops;
 #   3. otherwise merges the tag into `sync/upstream-<tag>`:
 #        - `.github/workflows/**` and `.github/actions/**` stay exactly as they are on `of`
-#          (`.gitattributes` merges them `ours`, and the merge restores the trees afterwards),
+#          (`.github/.gitattributes` merges them `ours`, and the merge restores the trees afterwards),
 #          so the push never needs `workflows` permission;
-#        - clean merge -> push the branch, open a PR into `of`, dispatch the build;
+#        - clean merge -> push the branch, open a PR into `of`, dispatch the Linux build and
+#                         the fork's tests;
 #        - conflict    -> an include-only conflict is auto-resolved and the merge retried; any
 #                         other conflict pushes a branch holding upstream's tree so GitHub shows
 #                         the conflicting PR, comments the conflicted files, and labels it for a
@@ -66,7 +67,7 @@ jobs:
         run: |
           git config user.name "of-sync-bot"
           git config user.email "of-sync-bot@users.noreply.github.com"
-          # `.gitattributes` keeps `.github/workflows/**` and `.github/actions/**` ours; the
+          # `.github/.gitattributes` keeps `.github/workflows/**` and `.github/actions/**` ours; the
           # driver has to be configured or git refuses to merge those paths.
           git config merge.ours.driver true
 
@@ -145,6 +146,11 @@ jobs:
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
           git checkout -B "$branch" origin/of
           if ! git merge --no-edit --no-ff -m "Merge cloudflare/workerd ${{ steps.upstream.outputs.tag }} into of" upstream/release; then
+            # `merge=ours` does not cover a file we deleted and upstream edited, so settle
+            # conflicts in our workflows and actions first: take of's version, or its deletion.
+            git checkout origin/of -- .github/workflows .github/actions
+            git diff --name-only --diff-filter=U -- .github/workflows .github/actions \
+              | sort -u | xargs -r git rm -f -q --
             # Both sides regularly add an #include at the same anchor; accept both and retry.
             # Anything else is a real conflict: fall through to the conflict PR, never push
             # conflict markers.
@@ -152,7 +158,7 @@ jobs:
                 | xargs -r python3 .of/resolve-includes.py \
                 && git add -u \
                 && git commit --no-edit; then
-              echo "resolved include-only conflicts"
+              echo "resolved workflow and include-only conflicts"
             else
               git merge --abort
               echo "clean=false" >> "$GITHUB_OUTPUT"
@@ -203,7 +209,7 @@ jobs:
           - Merge commit: $(git rev-parse HEAD)
 
           Opened by the \`of-sync-upstream\` workflow when upstream published this release. Merge only after the \`OF build\`
-          check for this PR is green; merging publishes nothing on its own (releases are tagged
+          and \`OF test\` checks for this PR are green; merging publishes nothing on its own (releases are tagged
           builds, see FORK.md).
           EOF
           )
@@ -213,7 +219,7 @@ jobs:
           elif url=$(gh pr create --repo "$GH_REPO" --base of --head "$BRANCH" \
               --title "chore: sync workerd upstream ${UPSTREAM_TAG}" \
               --body "$body" --label sync 2>/tmp/pr-error.txt); then
-            gh pr comment --repo "$GH_REPO" "$url" --body "Kicking off \`OF build\` for the merge commit."
+            gh pr comment --repo "$GH_REPO" "$url" --body "Kicking off \`OF build\` (Linux) and \`OF test\` for the merge commit."
             echo "number=${url##*/}" >> "$GITHUB_OUTPUT"
           else
             # GITHUB_TOKEN can only open PRs when the organization allows it. The branch is
@@ -234,17 +240,22 @@ jobs:
           fi
 
       # A PR opened with GITHUB_TOKEN does not trigger pull_request workflows (GitHub's
-      # recursion guard), so start the build explicitly. Its checks attach to the branch head.
-      - name: Dispatch build
+      # recursion guard), so start the build and the fork's tests explicitly. Their checks attach
+      # to the branch head.
+      - name: Dispatch build and tests
         if: steps.pr.outputs.number != '' && steps.auth.outputs.pat != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ steps.merge.outputs.branch }}
         run: |
           # workflow_dispatch is exempt from GitHub's push/PR recursion guard, so the bot can
-          # start the build even though its PR did not fire a pull_request event.
-          gh workflow run of-build.yml --repo "$GH_REPO" --ref "$BRANCH" || {
+          # start them even though its PR did not fire a pull_request event. Linux only, like any
+          # other PR: a macOS runner shortage must not fail a sync. Releases still build darwin.
+          gh workflow run of-build.yml --repo "$GH_REPO" --ref "$BRANCH" -f platforms=linux || {
             echo "::warning::Could not dispatch OF build; run it from the Actions tab."
+          }
+          gh workflow run of-test.yml --repo "$GH_REPO" --ref "$BRANCH" || {
+            echo "::warning::Could not dispatch OF test; run it from the Actions tab."
           }
 
       - name: Prepare conflict branch
@@ -268,9 +279,11 @@ jobs:
         run: |
           set -euo pipefail
           # --name-only prints "CONFLICT (content): Merge conflict in <path>" style lines plus a
-          # machine-readable section; keep only the paths for the PR comment.
+          # machine-readable section; keep only the paths for the PR comment. The branch already
+          # holds of's workflows and actions, so those paths need no resolution.
           git merge-tree --write-tree --name-only origin/of upstream/release \
-            | sed -n '/^CONFLICT/p' | sed 's/.*Merge conflict in //' | sort -u > /tmp/conflicts.txt || true
+            | sed -n '/^CONFLICT/p' | sed 's/.*Merge conflict in //' \
+            | { grep -vE '^\.github/(workflows|actions)/' || true; } | sort -u > /tmp/conflicts.txt || true
           if [ ! -s /tmp/conflicts.txt ]; then
             echo "(git did not report paths; run the merge locally for details)" > /tmp/conflicts.txt
           fi
