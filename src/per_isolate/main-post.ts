@@ -29,7 +29,8 @@ const {
   TypeError,
 } = primordials;
 
-const { defineLazyDataProperty } = nativeOps('bootstrap');
+const { defineLazyDataProperty, defineNativeDataProperty } =
+  nativeOps('bootstrap');
 
 const compatFlags = nativeOps('bootstrap').getCompatFlags();
 
@@ -208,7 +209,9 @@ if (
     maybeInstallDrainingReader,
   } = require('webstreams/installer');
   installWebStreams();
-  require('webstreams/streams').removeToStringTagsUnlessFlagged();
+  const streams = require('webstreams/streams');
+  streams.removeToStringTagsUnlessFlagged();
+  streams.matchCppClassShapesUnlessSpecCompliant();
   maybeInstallWebFileSystemStreams();
   maybeInstallDrainingReader();
 } else {
@@ -228,7 +231,9 @@ if (
     'FixedLengthStream',
     'IdentityTransformStream',
   ]);
-  // The TypeScript streams have their controllers whatever this flag says.
+  // The TypeScript streams under spec_compliant_streams have their
+  // controllers whatever this flag says; installWebStreams() follows it
+  // otherwise.
   if (compatFlags['streams_enable_constructors']) {
     installGlobalNestedTypes([
       'ReadableStreamBYOBRequest',
@@ -548,6 +553,11 @@ if (compatFlags['expose_serialization_test_class']) {
 }
 
 if (compatFlags['nodejs_compat_v2']) {
+  // `Buffer` and `process` are writable, enumerable, configurable native data
+  // properties of the global. node-globals.ts loads on first read and replaces
+  // the property with the resolved value if it was not already modified.
+  defineNativeDataProperty(globalThis, 'Buffer', 'node-globals', true);
+  defineNativeDataProperty(globalThis, 'process', 'node-globals', true);
   ObjectDefineProperties(globalThis, {
     __proto__: null,
     global: {

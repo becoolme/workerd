@@ -222,7 +222,7 @@ jsg::Optional<jsg::Ref<AccessContext>> ExecutionContext::getAccess(jsg::Lock& js
 
 kj::String ExecutionContext::mapVirtualHost(jsg::Lock& js, ServiceStub fetcher, uint16_t port) {
   // Set up override, or return existing magic hostname if override already exists.
-  return fetcher.mapVirtualHost(js, port);
+  return fetcher.mapVirtualHost(js, port, IgnoreSocketOptions::NO);
 }
 
 void ExecutionContext::abort(jsg::Lock& js, jsg::Optional<jsg::Value> reason) {
@@ -891,6 +891,7 @@ kj::Promise<WorkerInterface::AlarmResult> ServiceWorkerGlobalScope::runAlarm(kj:
   KJ_SWITCH_ONEOF(persistent.armAlarmHandler(
                       scheduledTime, context.getCurrentTraceSpan(), currentTime, false, actorId)) {
     KJ_CASE_ONEOF(armResult, ActorCacheInterface::RunAlarmHandler) {
+      auto handlerScheduledTime = armResult.scheduledTime.orDefault(scheduledTime);
       auto& handler = KJ_REQUIRE_NONNULL(exportedHandler);
       if (handler.alarm == kj::none) {
 
@@ -901,7 +902,7 @@ kj::Promise<WorkerInterface::AlarmResult> ServiceWorkerGlobalScope::runAlarm(kj:
       }
 
       return context
-          .run([exportedHandler, timeout, retryCount, scheduledTime,
+          .run([exportedHandler, timeout, retryCount, scheduledTime = handlerScheduledTime,
                    weakRequest = incomingRequest.addWeak(),
                    maybeAsyncContext = jsg::AsyncContextFrame::currentRef(lock)](Worker::Lock& lock,
                    IoContext& context) mutable -> kj::Promise<WorkerInterface::AlarmResult> {
@@ -1542,113 +1543,6 @@ void ServiceWorkerGlobalScope::reportError(jsg::Lock& js, jsg::JsValue error) {
           .dispatch(js, JsEvent::createErrorEvent(js, kj::mv(init)), policy)
           .result) {
     logError(error);
-  }
-}
-
-jsg::JsValue ServiceWorkerGlobalScope::getBuffer(jsg::Lock& js) {
-  KJ_IF_SOME(p, bufferValue) {
-    return p.getHandle(js);
-  }
-  constexpr auto kSpecifier = "node:buffer"_kj;
-  // This loads the module on first access. With the new module registry, a require() at
-  // evaluation depth 0 drains the microtask queue, so a first access during a request would run
-  // the Worker's pending microtasks inside this getter. node:buffer is a synchronous built-in
-  // that settles without a drain, so it is resolved as if nested in a module evaluation.
-  kj::Maybe<jsg::Lock::ModuleEvaluationScope> scope;
-  if (isNewModuleRegistryEnabled(FeatureFlags::get(js))) {
-    scope.emplace(js);
-  }
-  KJ_IF_SOME(module, js.resolveModule(kSpecifier)) {
-    KJ_IF_SOME(p, bufferValue) {
-      // There's a chance that resolving the module caused side-effects
-      // that set the bufferValue, we let's check again.
-      return p.getHandle(js);
-    }
-    // When requireReturnsDefaultExport flag is enabled, resolveModule returns the
-    // default export directly. Otherwise it returns the module namespace.
-    auto obj = module.has(js, "default"_kj)
-        ? KJ_ASSERT_NONNULL(module.get(js, "default"_kj).tryCast<jsg::JsObject>())
-        : module;
-    auto buffer = obj.get(js, "Buffer"_kj);
-    JSG_REQUIRE(buffer.isFunction(), TypeError, "Invalid node:buffer implementation");
-    bufferValue = jsg::JsRef(js, buffer);
-    return buffer;
-  } else {
-    // If we are unable to resolve the node:buffer module here, it likely
-    // means that we don't actually have a module registry installed. Just
-    // return undefined in this case.
-    bufferValue = jsg::JsRef(js, js.undefined());
-    return js.undefined();
-  }
-}
-
-kj::Maybe<jsg::JsObject> ServiceWorkerGlobalScope::getSnapshotState(jsg::Lock& js) {
-  if (processValue == kj::none && bufferValue == kj::none) return kj::none;
-  auto state = js.objNoProto();
-  KJ_IF_SOME(p, processValue) {
-    state.set(js, "process"_kj, p.getHandle(js));
-  }
-  KJ_IF_SOME(b, bufferValue) {
-    state.set(js, "Buffer"_kj, b.getHandle(js));
-  }
-  return state;
-}
-
-void ServiceWorkerGlobalScope::restoreSnapshotState(jsg::Lock& js, jsg::JsObject state) {
-  if (state.has(js, "process"_kj)) {
-    processValue = jsg::JsRef(js, state.get(js, "process"_kj));
-  }
-  if (state.has(js, "Buffer"_kj)) {
-    bufferValue = jsg::JsRef(js, state.get(js, "Buffer"_kj));
-  }
-}
-
-void ServiceWorkerGlobalScope::setProcess(jsg::Lock& js, jsg::JsValue newProcess) {
-  processValue = jsg::JsRef(js, newProcess);
-}
-
-void ServiceWorkerGlobalScope::setBuffer(jsg::Lock& js, jsg::JsValue newBuffer) {
-  bufferValue = jsg::JsRef(js, newBuffer);
-}
-
-jsg::JsValue ServiceWorkerGlobalScope::getProcess(jsg::Lock& js) {
-  KJ_IF_SOME(p, processValue) {
-    return p.getHandle(js);
-  }
-  // Handle process module redirection based on enable_nodejs_process_v2 flag. This reads
-  // the process object's own module rather than node:process, whose named exports include
-  // the stdio streams and so force them to be built.
-  auto specifier = ([&]() -> kj::StringPtr {
-    if (FeatureFlags::get(js).getEnableNodeJsProcessV2()) {
-      return "node-internal:public_process"_kj;
-    } else {
-      return "node-internal:legacy_process"_kj;
-    }
-  })();
-
-  // Resolved as if nested in a module evaluation, for the reason given in getBuffer().
-  kj::Maybe<jsg::Lock::ModuleEvaluationScope> scope;
-  if (isNewModuleRegistryEnabled(FeatureFlags::get(js))) {
-    scope.emplace(js);
-  }
-  KJ_IF_SOME(module, js.resolveInternalModule(specifier)) {
-    KJ_IF_SOME(p, processValue) {
-      // There's a chance that resolving the module caused side-effects
-      // that set the processValue, we let's check again.
-      return p.getHandle(js);
-    }
-    // When requireReturnsDefaultExport flag is enabled, resolveInternalModule returns the
-    // default export directly. Otherwise it returns the module namespace.
-    auto def = module.has(js, "default"_kj) ? module.get(js, "default"_kj) : jsg::JsValue(module);
-    JSG_REQUIRE(def.isObject(), TypeError, "Invalid node:process implementation");
-    processValue = jsg::JsRef(js, def);
-    return def;
-  } else {
-    // If we are unable to resolve the internal module here, it likely
-    // means that we don't actually have a module registry installed. Just
-    // return undefined in this case.
-    processValue = jsg::JsRef(js, js.undefined());
-    return js.undefined();
   }
 }
 

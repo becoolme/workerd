@@ -388,6 +388,16 @@ wd_test(
 )
 
 wd_test(
+    size = "large",
+    src = "node-globals-reentrant-test.wd-test",
+    data = [
+        "node-globals-async-override.js",
+        "node-globals-reentrant-test.js",
+        "node-globals-sync-reentrant-test.js",
+    ],
+)
+
+wd_test(
     src = "process-nodejs-test.wd-test",
     data = ["process-nodejs-test.js"],
 )
@@ -534,14 +544,12 @@ wd_test(
 )
 
 wd_test(
-    # Runs ~25 sequential live DNS-over-HTTPS queries against cloudflare-dns.com; combined with
-    # arm64 debug @all-autogates startup overhead this can exceed the 15s medium timeout.
-    size = "large",
     src = "dns-nodejs-test.wd-test",
     args = ["--experimental"],
-    data = ["dns-nodejs-test.js"],
-    # Resolves names on the internet.
-    tags = ["requires-network"],
+    data = [
+        "dns-nodejs-doh-mock.js",
+        "dns-nodejs-test.js",
+    ],
 )
 
 js_binary(

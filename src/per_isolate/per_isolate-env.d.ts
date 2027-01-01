@@ -118,6 +118,10 @@ interface NativeOpsByName {
     // `aborted` property; undefined if `signal` is not an AbortSignal.
     getAborted(signal: unknown): boolean | undefined;
 
+    // The DOM's "signal abort" with `reason` as given, undefined included,
+    // where AbortController.abort() replaces undefined with an AbortError.
+    signalAbort(signal: AbortSignal, reason: unknown): void;
+
     // The rest are the TypeScript AbortSignal's (abort/abort-signal.ts), under
     // TS_ABORT_SIGNAL.
 
@@ -160,6 +164,14 @@ interface NativeOpsByName {
     // bootstrap module specifier, required when the property is first read
     // (V8's lazy data property). A read that throws leaves it lazy.
     defineLazyDataProperty(
+      target: object,
+      key: string | symbol,
+      specifier: string,
+      enumerable: boolean
+    ): void;
+    // Like defineLazyDataProperty, but V8 does not automatically replace the
+    // property after a read; use when reading the export can change the property.
+    defineNativeDataProperty(
       target: object,
       key: string | symbol,
       specifier: string,
@@ -372,6 +384,10 @@ interface NativeOpsByName {
     readableStreamState(
       value: unknown
     ): 'locked' | 'disturbed' | 'readable' | undefined;
+    // `reason` re-created as the C++ implementation delivers a reason it
+    // passes through a KJ exception; for a cancel, undefined becomes an Error
+    // "Stream was cancelled.".
+    tunnelStreamReason(reason: unknown, isCancel: boolean): unknown;
   };
 
   // The timer globals of timers.ts, which checks and converts the arguments
@@ -511,6 +527,12 @@ interface NativeOpsByName {
     getPerformance(): object;
     getCloudflare(): object;
     getNavigator(): object;
+    // The values of the `Buffer` and `process` globals under
+    // nodejs_compat_v2 (node-globals.ts): node:buffer's Buffer and the process
+    // object, or undefined without a module registry. Each call resolves the
+    // module.
+    getBuffer(): unknown;
+    getProcess(): unknown;
     // A new instance of the C++ GlobalNestedTypes (api/global-scope.h), whose
     // prototype has each class of the global scope that is still C++, by
     // name, whatever the flags. main-post.ts installs them, and

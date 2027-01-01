@@ -59,8 +59,7 @@ class JsReadableStream final {
 
     // Reports `owned` to the isolate as external memory. V8 sees only a small wrapper for each
     // Request or Response, so without this, bodies held by objects awaiting collection don't
-    // prompt a GC and aren't counted against the isolate's memory limit. Reports nothing unless
-    // the BODY_BUFFER_EXTERNAL_MEMORY autogate is enabled.
+    // prompt a GC and aren't counted against the isolate's memory limit.
     jsg::ExternalMemoryAdjustment externalMemoryAdjustment;
 
     Buffer(jsg::Lock& js, kj::Array<const kj::byte> data);
@@ -398,6 +397,10 @@ class ReadableStreamNativeSource final: public jsg::Object {
   // that read produces are discarded.
   void cancel(jsg::Lock& js, jsg::Optional<jsg::JsValue> reason);
 
+  // Drops the underlying source without cancelling it, as the legacy streams drop the source of a
+  // failed pipe. A read in flight has to end first, so then this is cancel(), which ends it.
+  void release(jsg::Lock& js, jsg::Optional<jsg::JsValue> reason);
+
   // Splits the source into two fully independent branch sources, each of which will
   // produce the same bytes this source would have produced, leaving this source consumed.
   // Uses the underlying source's optimized tryTee() when available, and otherwise falls
@@ -448,6 +451,7 @@ class ReadableStreamNativeSource final: public jsg::Object {
     JSG_PRIVATE_SYMBOL(kNativeSource);
     JSG_METHOD(pull);
     JSG_METHOD(cancel);
+    JSG_METHOD(release);
     JSG_METHOD(tee);
     JSG_READONLY_PROTOTYPE_PROPERTY(expectedLength, getExpectedLength);
 

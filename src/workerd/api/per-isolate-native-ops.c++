@@ -24,6 +24,7 @@
 #include <workerd/api/scheduler.h>
 #include <workerd/api/url-bootstrap.h>
 #include <workerd/api/urlpattern-bootstrap.h>
+#include <workerd/io/features.h>
 #include <workerd/io/io-context.h>
 #include <workerd/jsg/jsg.h>
 #include <workerd/jsg/jsvalue.h>
@@ -166,6 +167,16 @@ static void GetAborted(const v8::FunctionCallbackInfo<v8::Value>& args) {
   jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
     auto& js = jsg::Lock::from(args.GetIsolate());
     return v8::Local<v8::Value>(api::getAbortedForBootstrap(js, jsg::JsValue(args[0])));
+  });
+}
+
+// Aborts an AbortSignal with the reason as given (see abort-bootstrap.h). Plain method: it runs
+// JavaScript and can throw.
+static void SignalAbort(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  jsg::liftKj(args.GetIsolate(), [&] {
+    auto& js = jsg::Lock::from(args.GetIsolate());
+    js.withinHandleScope(
+        [&] { api::signalAbortForBootstrap(js, jsg::JsValue(args[0]), jsg::JsValue(args[1])); });
   });
 }
 
@@ -481,6 +492,27 @@ static void ReadableStreamState(const v8::FunctionCallbackInfo<v8::Value>& args)
     auto& js = jsg::Lock::from(args.GetIsolate());
     return v8::Local<v8::Value>(
         api::BootstrapUtils::readableStreamState(js, jsg::JsValue(args[0])));
+  });
+}
+
+// Returns the first argument as the C++ streams implementation delivers a reason that it passes
+// through a KJ exception, such as an abort or cancel reason that crosses to the other half of an
+// internal stream: re-created by jsg's conversions, which make any value an Error and honor
+// enhanced_error_serialization. With the second argument true, it is a cancel reason, which
+// defaults as reasonToException() in streams/internal.c++ does: undefined becomes an Error "Stream
+// was cancelled.". The TypeScript streams implementation calls it without spec_compliant_streams.
+static void TunnelStreamReason(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
+    auto& js = jsg::Lock::from(args.GetIsolate());
+    auto reason = jsg::JsValue(args[0]);
+    if (args[1]->IsTrue() && reason.isUndefined()) {
+      // Not KJ_EXCEPTION, which would add the description's source location to the message.
+      return js
+          .exceptionToJs(kj::Exception(kj::Exception::Type::FAILED, __FILE__, __LINE__,
+              kj::str(JSG_EXCEPTION(Error) ": Stream was cancelled.")))
+          .getHandle(js);
+    }
+    return js.exceptionToJs(js.exceptionToKj(reason)).getHandle(js);
   });
 }
 
@@ -828,6 +860,62 @@ static void GlobalGetPerformance(const v8::FunctionCallbackInfo<v8::Value>& args
   });
 }
 
+// nativeOps('globals').getBuffer(): the value of the `Buffer` global under nodejs_compat_v2, which
+// is node:buffer's Buffer, or undefined without a module registry. Each call resolves the module,
+// which loads it on the first. The global is a native data property (`defineNativeDataProperty()`),
+// and `src/per_isolate/node-globals.ts` stores the resolved value if the original property survived
+// evaluation.
+static void GlobalGetBuffer(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
+    auto& js = jsg::Lock::from(args.GetIsolate());
+    // A property read must not run the Worker's pending microtasks. Resolve as a nested evaluation
+    // in both registries so microtasks wait for the normal checkpoint.
+    jsg::Lock::ModuleEvaluationScope scope(js);
+    KJ_IF_SOME(module, js.resolveModule("node:buffer"_kj)) {
+      // When requireReturnsDefaultExport is enabled, resolveModule() returns the default export.
+      // Otherwise it returns the module namespace.
+      jsg::JsObject obj = module;
+      if (module.has(js, "default"_kj)) {
+        obj = JSG_REQUIRE_NONNULL(module.get(js, "default"_kj).tryCast<jsg::JsObject>(), TypeError,
+            "Invalid node:buffer implementation");
+      }
+      auto buffer = obj.get(js, "Buffer"_kj);
+      JSG_REQUIRE(buffer.isFunction(), TypeError, "Invalid node:buffer implementation");
+      return buffer;
+    }
+    // No module registry is installed, so there is no node:buffer.
+    return js.v8Undefined();
+  });
+}
+
+// nativeOps('globals').getProcess(): the value of the `process` global under nodejs_compat_v2,
+// which is the process object, or undefined without a module registry. Each call resolves the
+// module, which loads it on the first. The global is a native data property
+// (`defineNativeDataProperty()`), and `src/per_isolate/node-globals.ts` stores the resolved value
+// if the original property survived evaluation.
+static void GlobalGetProcess(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  jsg::liftKj(args, [&]() -> v8::Local<v8::Value> {
+    auto& js = jsg::Lock::from(args.GetIsolate());
+    // The process object's own module rather than node:process, whose named exports include the
+    // stdio streams and so force them to be built. enable_nodejs_process_v2 selects which.
+    kj::StringPtr specifier = FeatureFlags::get(js).getEnableNodeJsProcessV2()
+        ? "node-internal:public_process"_kj
+        : "node-internal:legacy_process"_kj;
+    // As in GlobalGetBuffer(), a property read must not run the Worker's pending microtasks.
+    jsg::Lock::ModuleEvaluationScope scope(js);
+    KJ_IF_SOME(module, js.resolveInternalModule(specifier)) {
+      // When requireReturnsDefaultExport is enabled, resolveInternalModule() returns the default
+      // export. Otherwise it returns the module namespace.
+      auto process =
+          module.has(js, "default"_kj) ? module.get(js, "default"_kj) : jsg::JsValue(module);
+      JSG_REQUIRE(process.isObject(), TypeError, "Invalid node:process implementation");
+      return process;
+    }
+    // No module registry is installed, so there is no process module.
+    return js.v8Undefined();
+  });
+}
+
 static double PerformanceNowFastApi(
     v8::Local<v8::Object> receiver, v8::FastApiCallbackOptions& options) {
   auto isolate = options.isolate;
@@ -911,6 +999,7 @@ void setOp(jsg::Lock& js, jsg::JsObject ops, kj::StringPtr name, v8::Local<v8::V
 void initializeAbort(jsg::Lock& js, jsg::JsObject ops) {
   setNativeOp(js, ops, "addAbortAlgorithm"_kj, AddAbortAlgorithm);
   setNativeOp(js, ops, "getAborted"_kj, GetAborted);
+  setNativeOp(js, ops, "signalAbort"_kj, SignalAbort);
   api::initializeTypeScriptAbortOps(js, ops);
 }
 
@@ -1007,6 +1096,7 @@ void initializeSerialization(jsg::Lock& js, jsg::JsObject ops) {
 // nativeOps('streams'): what the bootstrap needs to know of either streams implementation.
 void initializeStreams(jsg::Lock& js, jsg::JsObject ops) {
   setNativeOp(js, ops, "readableStreamState"_kj, ReadableStreamState);
+  setNativeOp(js, ops, "tunnelStreamReason"_kj, TunnelStreamReason);
 }
 
 // nativeOps('timers'): the timer globals, which schedule through ServiceWorkerGlobalScope.
@@ -1076,6 +1166,8 @@ void initializeGlobals(jsg::Lock& js, jsg::JsObject ops) {
   setNativeOp(js, ops, "getCloudflare"_kj, GlobalGetInstance<api::Cloudflare>);
   setNativeOp(js, ops, "getNavigator"_kj, GlobalGetInstance<api::Navigator>);
   setNativeOp(js, ops, "getPerformance"_kj, GlobalGetPerformance);
+  setNativeOp(js, ops, "getBuffer"_kj, GlobalGetBuffer);
+  setNativeOp(js, ops, "getProcess"_kj, GlobalGetProcess);
   setNativeOp(js, ops, "getGlobalNestedTypes"_kj, GlobalGetGlobalNestedTypes);
 }
 

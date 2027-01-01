@@ -98,6 +98,12 @@ that adds workerd-specific static checks:
   implementation's own internals and tests of the legacy implementation
   suppress it with `NOLINT(workerd-legacy-stream-alloc)` plus a comment
   explaining why the allocation has to be legacy.
+- `workerd-promise-borrow`: flags escaping `kj::Promise` (and
+  `kj::Maybe<kj::Promise>`) calls that borrow from a `StateMachine` member, a
+  temporary owning pointer, an unattached owner derived from a `StateMachine`
+  borrow, or a local stack/heap output buffer without attaching an owner or
+  canceling inside the active state. Test:
+  `//tools/clang-tidy:promise-borrow-test`.
 - `workerd-promise-ignore-result` - warns on superfluous `ignoreResult()` calls:
   on promises that are immediately `co_await`ed, and on `capnp::Request::send()`
   results, which should use `sendIgnoringResult()` instead
@@ -181,6 +187,12 @@ the comment in `check_splits.bzl` says how to measure that. Test:
 `//tools/clang-tidy:split-checks-test`.
 
 ## DEPENDENCY MANAGEMENT
+
+Whenever possible, code should be built via bazel. Using a different tool such as cmake through
+rules_foreign_cc can seriously impair hermeticity, reproducibility, build parallelism and caching,
+which are important to us. Always try to use an existing module on Bazel Central Repository first or
+create a custom bazel build, agents generally do well at replacing a cmake build with bazel build
+files.
 
 Lives in `deps/`. Uses jsonc manifests + codegen:
 

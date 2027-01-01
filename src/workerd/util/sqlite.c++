@@ -259,6 +259,29 @@ class SqliteCallScope {
   kj::Maybe<kj::Exception> error;
 };
 
+// On these errors SQLite undoes everything the statement wrote, even under ON CONFLICT FAIL, but
+// keeps its count of rows written. Without a statement journal, it rolls back the whole transaction
+// instead. Older versions of SQLite keep the rows after SQLITE_TOOBIG inside a transaction.
+void clearRowsWrittenIfUndone(sqlite3_stmt* statement, int extendedCode) {
+  if (!util::Autogate::isEnabled(util::AutogateKey::SQLITE_UNDONE_ROWS_NOT_COUNTED)) return;
+  switch (extendedCode & 0xff) {
+    case SQLITE_NOMEM:
+    case SQLITE_INTERRUPT:
+    case SQLITE_FULL:
+    case SQLITE_IOERR:
+    case SQLITE_TOOBIG:
+      sqlite3_stmt_status(statement, LIBSQL_STMTSTATUS_ROWS_WRITTEN, 1);
+      break;
+  }
+}
+
+uint64_t getRowCount(sqlite3_stmt* statement, int op) {
+  if (util::Autogate::isEnabled(util::AutogateKey::SQLITE_64BIT_ROW_COUNTS)) {
+    return libsql_stmt_status64(statement, op);
+  }
+  // Keeps only the low 32 bits, and sign-extends counts of 2^31 and up to nearly 2^64.
+  return sqlite3_stmt_status(statement, op, 0);
+}
 }  // namespace
 
 // Like KJ_REQUIRE() but give the Regulator a chance to report the error. `errorMessage` is either
@@ -637,8 +660,6 @@ SqliteDatabase::StatementAndEffect SqliteDatabase::prepareSql(StaticRegulator re
     Multi multi,
     kj::Maybe<kj::Vector<Statement>&> prelude,
     kj::Maybe<SqliteQueryId> queryId) {
-  sqlite3* db = *this;
-
   ParseContext parseContext;
   KJ_ASSERT(currentParseContext == kj::none, "recursive prepareSql()?");
   KJ_DEFER(currentParseContext = kj::none);
@@ -668,6 +689,9 @@ SqliteDatabase::StatementAndEffect SqliteDatabase::prepareSql(StaticRegulator re
   auto memoryScope = enterMemoryScope();
 
   for (;;) {
+    requireNotBroken();
+
+    sqlite3* db = *this;
     sqlite3_stmt* result;
     const char* tail;
 
@@ -732,6 +756,8 @@ SqliteDatabase::StatementAndEffect SqliteDatabase::prepareSql(StaticRegulator re
               currentParseContext = kj::none;
               KJ_DEFER(currentParseContext = parseContext);
               cb(false);  // prepareSql doesn't have access to allowUnconfirmed, use safe default
+              // The callback can call setBroken().
+              requireNotBroken();
             }
           }
 
@@ -742,11 +768,12 @@ SqliteDatabase::StatementAndEffect SqliteDatabase::prepareSql(StaticRegulator re
 
             int err = sqlite3_step(result);
             int extendedCode = sqlite3_extended_errcode(db);
+            clearRowsWrittenIfUndone(result, extendedCode);
 
             kj::Duration queryLatency = sqliteObserver.now() - start;
             auto dbWalBytesWritten = sqliteObserver.getDbWalSize() - dbWalSizeBefore;
-            auto rowsRead = sqlite3_stmt_status(result, LIBSQL_STMTSTATUS_ROWS_READ, 0);
-            auto rowsWritten = sqlite3_stmt_status(result, LIBSQL_STMTSTATUS_ROWS_WRITTEN, 0);
+            auto rowsRead = getRowCount(result, LIBSQL_STMTSTATUS_ROWS_READ);
+            auto rowsWritten = getRowCount(result, LIBSQL_STMTSTATUS_ROWS_WRITTEN);
 
             kj::Maybe<kj::String> queryStatement;
             kj::Maybe<kj::String> queryErrorDescription;
@@ -869,11 +896,31 @@ void SqliteDatabase::reset() {
     vfs.directory.remove(path);
   }
 
-  KJ_ON_SCOPE_FAILURE(maybeDb = kj::none);
+  KJ_ON_SCOPE_FAILURE(abortReset());
   init(kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
 
   KJ_IF_SOME(resetCb, afterResetCallback) {
     resetCb(*this);
+  }
+}
+
+void SqliteDatabase::abortReset() {
+  sqlite3* db = &KJ_UNWRAP_OR(maybeDb, return);
+
+  for (auto& listener: resetListeners) {
+    listener.beforeSqliteClose(CloseReason::RESET);
+  }
+  sqlite3_close_v2(db);
+  maybeDb = kj::none;
+}
+
+void SqliteDatabase::setBroken(kj::Exception reason) {
+  brokenReason = kj::mv(reason);
+}
+
+void SqliteDatabase::requireNotBroken() {
+  KJ_IF_SOME(reason, brokenReason) {
+    kj::throwException(reason.clone());
   }
 }
 
@@ -1509,12 +1556,12 @@ void SqliteDatabase::Query::bind(uint i, ValuePtr value) {
 uint64_t SqliteDatabase::Query::getRowsRead() {
   sqlite3_stmt* statement = getStatement();
   KJ_REQUIRE(statement != nullptr);
-  return sqlite3_stmt_status(statement, LIBSQL_STMTSTATUS_ROWS_READ, 0);
+  return getRowCount(statement, LIBSQL_STMTSTATUS_ROWS_READ);
 }
 
 uint64_t SqliteDatabase::Query::getRowsWritten() {
   sqlite3_stmt* statement = getStatement();
-  return sqlite3_stmt_status(statement, LIBSQL_STMTSTATUS_ROWS_WRITTEN, 0);
+  return getRowCount(statement, LIBSQL_STMTSTATUS_ROWS_WRITTEN);
 }
 
 void SqliteDatabase::Query::bind(uint i, kj::ArrayPtr<const byte> value) {
@@ -1548,6 +1595,8 @@ void SqliteDatabase::Query::bind(uint i, decltype(nullptr)) {
 }
 
 void SqliteDatabase::Query::nextRow(bool first) {
+  db.requireNotBroken();
+
   auto& statementAndEffect = getStatementAndEffect();
   sqlite3_stmt* statement = statementAndEffect.statement;
 
@@ -1570,6 +1619,7 @@ void SqliteDatabase::Query::nextRow(bool first) {
 
     int extendedCode = sqlite3_extended_errcode(db);
     queryEvent.setQueryExtendedCode(extendedCode);
+    clearRowsWrittenIfUndone(statement, extendedCode);
 
     // TODO(perf): This is slightly inefficient to call for every row read, but not bad enough to
     // fix it immediately. The alternate way would be to getRowsRead/Written once when we emit it

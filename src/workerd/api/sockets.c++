@@ -1312,11 +1312,11 @@ jsg::Ref<Socket> connectImpl(jsg::Lock& js,
     auto& globalScope = ioContext.getCurrentLock().getGlobalScope();
     if (!udp) {
       KJ_IF_SOME(fn, globalScope.getConnectOverride(addressStr)) {
-        return fn(js);
+        return fn(js, kj::mv(options));
       }
       KJ_IF_SOME(key, mappedOverrideKey) {
         KJ_IF_SOME(fn, globalScope.getConnectOverride(key)) {
-          return fn(js);
+          return fn(js, kj::mv(options));
         }
       }
     }
@@ -1767,8 +1767,15 @@ void Socket::proxyTo(jsg::Lock& js, jsg::Ref<Socket> other, jsg::Optional<ProxyT
 jsg::Ref<Socket> Socket::startTls(jsg::Lock& js, jsg::Optional<TlsOptions> tlsOptions) {
   JSG_REQUIRE(
       secureTransport != SecureTransportKind::ON, TypeError, "Cannot startTls on a TLS socket.");
-  JSG_REQUIRE(connectionData != kj::none, TypeError,
-      "The connection was closed before startTls could be started.");
+  auto& connData = JSG_REQUIRE_NONNULL(
+      connectionData, TypeError, "The connection was closed before startTls could be started.");
+  // Dereference connectionData before writable.flush() so calling startTls() from a different
+  // IoContext throws immediately rather than registering a flush continuation that later runs in
+  // the owning request.
+  kj::Maybe<kj::Rc<ConnectSettlement>> connectSettlement;
+  KJ_IF_SOME(settlement, connData->connectSettlement) {
+    connectSettlement = settlement.addRef();
+  }
   // TODO(cleanup): Error message is misleading when startTls() is used in the connect handler as
   // its socket is passed in and no starttls option can be set there - provide more descriptive
   // error message.
@@ -1798,102 +1805,107 @@ jsg::Ref<Socket> Socket::startTls(jsg::Lock& js, jsg::Optional<TlsOptions> tlsOp
   // means we need to flush the WritableStream.
   //
   // Detach the AsyncIoStream from the Writable/Readable streams and make them unusable.
+  //
+  // We pass the upgrade continuation directly to 3-argument `awaitJs()` so the upgraded stream
+  // promise is handed straight to KJ in one microtask without parking an `IoOwn` on the V8 heap.
+  // Because the continuation is a `JSG_VISITABLE_LAMBDA`, `awaitJs()` stores it in the JS handler
+  // so V8 GC can trace `self` and `openedResolver` and collect reference cycles if `flush()` never
+  // settles. If the returned upgraded socket and its streams are all garbage-collected before
+  // `flush()` completes, `awaitJs()` skips the continuation, leaving the original socket intact
+  // and usable as plaintext.
   auto& context = IoContext::current();
   auto openedPrPair = js.newPromiseAndResolver<SocketInfo>();
-  auto secureStreamPromise = context.awaitJs(js,
-      writable.flush(js).then(js,
-          // The openedResolver is a jsg::Promise::Resolver. It should be gc visited here in
-          // case the opened promise it resolves captures a circular references to itself in
-          // JavaScript (which is most likely). This prevents a possible memory leak.
-          // We also capture a strong reference to the original Socket instance that is being
-          // upgraded in order to prevent it from being GC'd while we are waiting for the
-          // flush to complete. While it is unlikely to be GC'd while we are waiting because
-          // the user code *likely* is holding a active reference to it at this point, we
-          // don't want to take any chances. This prevents a possible UAF.
-          // `kj::TlsStarterCallback` currently reports only handshake completion and not
-          // negotiated TLS metadata (e.g. SNI/ALPN), so we clone any pre-upgrade `tls` metadata
-          // here and forward it into `openedResolver` (for a plaintext-to-TLS upgrade this is
-          // `kj::none`). Once the starter returns handshake metadata, populate `SocketInfo.tls`
-          // from that result instead.
-          JSG_VISITABLE_LAMBDA((self = JSG_THIS, domain = kj::heapString(KJ_ASSERT_NONNULL(domain)),
-                                   tlsOptions = kj::mv(tlsOptions),
-                                   openedResolver = openedPrPair.resolver.addRef(js),
-                                   remoteAddress = remoteAddress.clone(),
-                                   localAddress = localAddress.clone(), tls = tls.clone()),
-              (self, openedResolver), (jsg::Lock & js) mutable {
-                auto& context = IoContext::current();
+  auto secureStreamPromise = context.awaitJs(js, writable.flush(js),
+      // The openedResolver is a jsg::Promise::Resolver. It should be gc visited here in
+      // case the opened promise it resolves captures a circular references to itself in
+      // JavaScript (which is most likely). This prevents a possible memory leak.
+      // We also capture a strong reference to the original Socket instance that is being
+      // upgraded in order to prevent it from being GC'd while we are waiting for the
+      // flush to complete. While it is unlikely to be GC'd while we are waiting because
+      // the user code *likely* is holding a active reference to it at this point, we
+      // don't want to take any chances. This prevents a possible UAF.
+      // `kj::TlsStarterCallback` currently reports only handshake completion and not
+      // negotiated TLS metadata (e.g. SNI/ALPN), so we clone any pre-upgrade `tls` metadata
+      // here and forward it into `openedResolver` (for a plaintext-to-TLS upgrade this is
+      // `kj::none`). Once the starter returns handshake metadata, populate `SocketInfo.tls`
+      // from that result instead.
+      JSG_VISITABLE_LAMBDA(
+          (self = JSG_THIS, domain = kj::heapString(KJ_ASSERT_NONNULL(domain)),
+              tlsOptions = kj::mv(tlsOptions), openedResolver = openedPrPair.resolver.addRef(js),
+              remoteAddress = remoteAddress.clone(), localAddress = localAddress.clone(),
+              tls = tls.clone()),
+          (self, openedResolver),
+          (jsg::Lock & js) mutable->kj::Promise<kj::Own<kj::AsyncIoStream>> {
+            auto& context = IoContext::current();
 
-                self->detachStreams(js);
+            self->detachStreams(js);
 
-                // We should set this before closedResolver.resolve() in order to give the user
-                // the option to check if the closed promise is resolved due to upgrade or not.
-                self->upgraded = true;
-                self->closedResolver.resolve(js);
+            // We should set this before closedResolver.resolve() in order to give the user
+            // the option to check if the closed promise is resolved due to upgrade or not.
+            self->upgraded = true;
+            self->closedResolver.resolve(js);
 
-                auto acceptedHostname = domain.asPtr();
-                KJ_IF_SOME(s, tlsOptions) {
-                KJ_IF_SOME(expectedHost, s.expectedServerHostname) {
-                acceptedHostname = expectedHost;
-                } else {
-                }  // Needed to avoid compiler error/warning
-                } else {
-                }  // Needed to avoid compiler error/warning
+            auto acceptedHostname = domain.asPtr();
+            KJ_IF_SOME(s, tlsOptions) {
+            KJ_IF_SOME(expectedHost, s.expectedServerHostname) {
+            acceptedHostname = expectedHost;
+            } else {
+            }  // Needed to avoid compiler error/warning
+            } else {
+            }  // Needed to avoid compiler error/warning
 
-                // All non-secure sockets should have `connectionData`, which will have a
-                // `tlsStarter` if startTls is supported.
-                // Though since it's inside an IoOwn, if the request's IoContext has ended
-                // then `connectionData` will be null. This can happen if the flush operation is taking
-                // a particularly long time (EW-8538), so we throw a JSG error if that's the case.
-                auto& connData = JSG_REQUIRE_NONNULL(self->connectionData, TypeError,
-                    "The connection was closed before startTls completed.");
+            // All non-secure sockets should have `connectionData`, which will have a
+            // `tlsStarter` if startTls is supported.
+            // Though since it's inside an IoOwn, if the request's IoContext has ended
+            // then `connectionData` will be null. This can happen if the flush operation is taking
+            // a particularly long time (EW-8538), so we throw a JSG error if that's the case.
+            auto& connData = JSG_REQUIRE_NONNULL(self->connectionData, TypeError,
+                "The connection was closed before startTls completed.");
 
-                auto& tlsStarter = connData->tlsStarter;
+            auto& tlsStarter = connData->tlsStarter;
 
-                // The tlsStarter is an output parameter, filled in by whichever layer actually
-                // handled the CONNECT request. That layer leaves it empty when it has no way to
-                // perform a TLS handshake on the connection. There is nothing we can do about it at
-                // this point, so surface it to the application instead of failing an internal
-                // assert.
-                if (*tlsStarter == kj::none) {
-                openedResolver.reject(
-                    js, js.error("startTls() is not supported on this connection."));
-                JSG_FAIL_REQUIRE(Error, "startTls() is not supported on this connection.");
-                }
+            // The tlsStarter is an output parameter, filled in by whichever layer actually
+            // handled the CONNECT request. That layer leaves it empty when it has no way to
+            // perform a TLS handshake on the connection. There is nothing we can do about it at
+            // this point, so surface it to the application instead of failing an internal
+            // assert.
+            if (*tlsStarter == kj::none) {
+            openedResolver.reject(js, js.error("startTls() is not supported on this connection."));
+            JSG_FAIL_REQUIRE(Error, "startTls() is not supported on this connection.");
+            }
 
-                // Fork the starter promise because we need to create two separate things waiting
-                // on it below. The first is resolving the openedResolver with a JS promise that
-                // wraps one branch, the second is the kj::Promise that we use to resolve the
-                // secureStream for the promised stream. This keeps us from having to bounce in and
-                // out of the JS isolate lock.
-                auto forkedPromise = KJ_ASSERT_NONNULL(*tlsStarter)(acceptedHostname).fork();
-                IoContext::AwaitIoOperation traceOperation(context, "socket_start_tls"_kj);
+            // Fork the starter promise because we need to create two separate things waiting
+            // on it below. The first is resolving the openedResolver with a JS promise that
+            // wraps one branch, the second is the kj::Promise that we use to resolve the
+            // secureStream for the promised stream. This keeps us from having to bounce in and
+            // out of the JS isolate lock.
+            auto forkedPromise = KJ_ASSERT_NONNULL(*tlsStarter)(acceptedHostname).fork();
+            IoContext::AwaitIoOperation traceOperation(context, "socket_start_tls"_kj);
 
-                openedResolver.resolve(js,
-                    context.awaitIo(js, forkedPromise.addBranch(),
-                        [remoteAddress = kj::mv(remoteAddress), localAddress = kj::mv(localAddress),
-                            tls = kj::mv(tls)](jsg::Lock& js) mutable -> SocketInfo {
-                  return SocketInfo{
-                    .remoteAddress = kj::mv(remoteAddress),
-                    .localAddress = kj::mv(localAddress),
-                    .tls = kj::mv(tls),
-                  };
-                }));
+            openedResolver.resolve(js,
+                context.awaitIo(js, forkedPromise.addBranch(),
+                    [remoteAddress = kj::mv(remoteAddress), localAddress = kj::mv(localAddress),
+                        tls = kj::mv(tls)](jsg::Lock& js) mutable -> SocketInfo {
+              return SocketInfo{
+                .remoteAddress = kj::mv(remoteAddress),
+                .localAddress = kj::mv(localAddress),
+                .tls = kj::mv(tls),
+              };
+            }));
 
-                // Move the stream out of the plain text socket, to ensure the stream is properly
-                // destroyed when the socket is closed. startTls() is only reachable for TCP
-                // sockets (UDP sockets always have secureTransport == OFF), so the connection is
-                // guaranteed to be a stream here.
-                kj::Own<kj::AsyncIoStream> stream = KJ_ASSERT_NONNULL(
-                    connData->connectionStream.tryGet<kj::Rc<kj::AsyncIoStream>>())
-                                                        .addRef()
-                                                        .toOwn();
-                self->connectionData = kj::none;
+            // Move the stream out of the plain text socket, to ensure the stream is properly
+            // destroyed when the socket is closed. startTls() is only reachable for TCP
+            // sockets (UDP sockets always have secureTransport == OFF), so the connection is
+            // guaranteed to be a stream here.
+            kj::Own<kj::AsyncIoStream> stream =
+                KJ_ASSERT_NONNULL(connData->connectionStream.tryGet<kj::Rc<kj::AsyncIoStream>>())
+                    .addRef()
+                    .toOwn();
+            self->connectionData = kj::none;
 
-                auto secureStream = forkedPromise.addBranch().then(
-                    [stream = kj::mv(stream)]() mutable { return kj::mv(stream); });
-
-                return kj::newPromisedStream(kj::mv(secureStream));
-              })));
+            return forkedPromise.addBranch().then(
+                [stream = kj::mv(stream)]() mutable { return kj::mv(stream); });
+          }));
 
   // The existing tlsStarter gets consumed and we won't need it again. Pass in an empty tlsStarter
   // to `setupSocket`. The starter currently reports completion but no negotiated metadata, so the
@@ -1904,10 +1916,8 @@ jsg::Ref<Socket> Socket::startTls(jsg::Lock& js, jsg::Optional<TlsOptions> tlsOp
       remoteAddress.clone(), localAddress.clone(), tls.clone(), kj::mv(options),
       kj::mv(newTlsStarter), SecureTransportKind::ON, protocol, kj::mv(domain), isDefaultFetchPort,
       kj::mv(openedPrPair));
-  KJ_IF_SOME(data, connectionData) {
-    KJ_IF_SOME(settlement, data->connectSettlement) {
-      newSocket->setConnectSettlement(settlement.addRef());
-    }
+  KJ_IF_SOME(settlement, connectSettlement) {
+    newSocket->setConnectSettlement(kj::mv(settlement));
   }
   return newSocket;
 }
@@ -2191,17 +2201,6 @@ void Socket::trackOpenedState(jsg::Lock& js) {
   // the only reader of `openedState` is serialize(), which is invoked synchronously from user code
   // (after the user awaits `socket.opened`), never from a continuation of this promise. So there is
   // no re-entrant reader that could observe a stale PENDING value.
-  if (!util::Autogate::isEnabled(util::AutogateKey::SOCKET_OPENED_STATE_WEAK)) {
-    openedPromiseCopy.whenResolved(js).then(js, [self = JSG_THIS](jsg::Lock&) mutable {
-      self->openedState = OpenedState::OPENED;
-    }, [self = JSG_THIS](jsg::Lock&, jsg::Value&&) mutable {
-      // Drop the error: it is already reported on `socket.opened`, and rethrowing it here would
-      // report the same failure a second time.
-      self->openedState = OpenedState::FAILED;
-    });
-    return;
-  }
-
   // The continuations hold the Socket weakly. If its request ends before `opened` settles,
   // `opened` never settles, and a strong hold would keep the Socket and its streams alive until
   // the isolate is torn down. A Socket that has been collected has no reader left for

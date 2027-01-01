@@ -26,6 +26,7 @@
 #include <workerd/rust/worker/ffi.rs.h>
 #include <workerd/server/channel-token.h>
 #include <workerd/util/sqlite.h>
+#include <workerd/util/strong-bool.h>
 
 #include <capnp/compat/byte-stream.h>
 #include <kj/async-io.h>
@@ -67,7 +68,7 @@ struct PeerSession;
 struct KeepAlive;
 struct WorkerInterfaceList;
 struct WorkerStub;
-struct OtlpExportHandle;
+class RustOtlpSpanExporter;
 struct UdpFlow;
 struct UdpEgress;
 enum class LoopOrigin : uint8_t;
@@ -106,12 +107,12 @@ class ActorClassChannelHandle;
 class RpcClient;
 struct WorkerSpec;
 struct WorkerInfo;
+struct MultithreadObstacle;
 struct ContainerRef;
 struct FacetStartInfo;
 struct HttpAnswer;
 struct WorkerStartupTiming;
 struct ActorStorageSpec;
-struct OtlpExportSettings;
 struct HeaderEdit;
 struct UdpDatagram;
 
@@ -241,6 +242,13 @@ class WorkerFactory final: private ChannelTokenHandler::Resolver {
       Persistent persistent) override;
 };
 
+WD_STRONG_BOOL(AllowExperimental);
+
+// Compile the config Workers' compatibility flags without V8 so serve can decide whether
+// to start a worker pool before it builds the first factory.
+::rust::Vec<MultithreadObstacle> configRefusalsForMultithreaded(
+    kj::ArrayPtr<const capnp::word> message, AllowExperimental experimental);
+
 ::rust::Slice<const uint8_t> factory_config(const WorkerFactory& factory);
 const kj::HttpHeaderTable& factory_header_table(const WorkerFactory& factory);
 bool factory_experimental(const WorkerFactory& factory);
@@ -301,9 +309,6 @@ void factory_register_pyodide_bundle(
     const WorkerFactory& factory, ::rust::Str version, ::rust::Slice<const uint8_t> bytes);
 WorkerInfo worker_info(const CompiledWorker& worker);
 void worker_set_ctx_exports(const CompiledWorker& worker, ::rust::Slice<const uint64_t> globals);
-void worker_set_otlp_exporter(const CompiledWorker& worker,
-    ::rust::Box<OtlpExportHandle> exporter,
-    const OtlpExportSettings& settings);
 bool worker_is_condemned(const CompiledWorker& worker);
 bool worker_is_idle(const CompiledWorker& worker);
 void worker_watch_termination(const CompiledWorker& worker, ::rust::Box<WorkerHandle> handle);
@@ -315,7 +320,8 @@ kj::Own<WorkerInterface> worker_start_request(const CompiledWorker& worker,
     ::rust::Box<ChannelFactory> channels,
     kj::Own<RequestMetadata> metadata,
     ::rust::Box<WorkerInterfaceList> tails,
-    WorkerLimits entrypointLimits);
+    WorkerLimits entrypointLimits,
+    kj::Maybe<kj::Rc<RustOtlpSpanExporter>> otlp);
 kj::Own<IoContext_IncomingRequest> worker_new_incoming_request(
     const CompiledWorker& worker, ::rust::Box<ChannelFactory> channels);
 kj::Promise<void> worker_run_actor_on_hibernate(const CompiledWorker& worker,
@@ -323,7 +329,8 @@ kj::Promise<void> worker_run_actor_on_hibernate(const CompiledWorker& worker,
     ::rust::Str className,
     ::rust::Box<ChannelFactory> channels,
     ::rust::Box<WorkerInterfaceList> tails,
-    kj::Own<RequestMetadata> metadata);
+    kj::Own<RequestMetadata> metadata,
+    kj::Maybe<kj::Rc<RustOtlpSpanExporter>> otlp);
 kj::Own<WorkerInterface> worker_interface_attach(
     kj::Own<WorkerInterface> inner, ::rust::Box<KeepAlive> keep);
 kj::Promise<::rust::Vec<uint64_t>> worker_bench(
@@ -588,6 +595,7 @@ kj::Own<RpcClient> rpc_client_debug_actor(const RpcClient& session,
     ::rust::Str actorId,
     kj::Maybe<::rust::Slice<const uint8_t>> actorName);
 kj::Own<RpcClient> rpc_client_debug_entrypoint(const RpcClient& session, ::rust::Str service);
+kj::Own<RpcClient> rpc_client_debug_system_alarms(const RpcClient& session);
 kj::Promise<rust::worker::CustomEventResult> rpc_client_custom_event(const RpcClient& client,
     kj::Own<WorkerInterface::CustomEvent> event,
     kj::Maybe<::rust::Str> cfBlobJson);
