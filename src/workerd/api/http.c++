@@ -24,6 +24,7 @@
 #include <workerd/util/autogate.h>
 #include <workerd/util/entropy.h>
 #include <workerd/util/mimetype.h>
+#include <workerd/util/sentry.h>
 #include <workerd/util/stream-utils.h>
 #include <workerd/util/strings.h>
 #include <workerd/util/thread-scopes.h>
@@ -496,10 +497,7 @@ jsg::Ref<Request> Request::constructor(
         }
 
         KJ_IF_SOME(newCf, initDict.cf) {
-          // TODO(cleanup): When initDict.cf is updated to use jsg::JsRef instead
-          // of jsg::V8Ref, we can clean this up a bit further.
-          auto cloned = newCf.deepClone(js);
-          cf = CfProperty(js, jsg::JsObject(cloned.getHandle(js)));
+          cf = CfProperty::cloneFrom(js, jsg::JsObject(newCf.getHandle(js)));
         }
 
         KJ_IF_SOME(b, kj::mv(initDict.body).orDefault(kj::none)) {
@@ -891,8 +889,7 @@ jsg::Ref<Request> Request::deserialize(jsg::Lock& js,
   auto request = Request::constructor(js, kj::mv(url), kj::mv(init));
   KJ_IF_SOME(c, cf) {
     deserializer.afterRead([request = request.addRef(), cf = kj::mv(c)](jsg::Lock& js) mutable {
-      auto cloned = cf.deepClone(js);
-      request->cf = CfProperty(js, jsg::JsObject(cloned.getHandle(js)));
+      request->cf = CfProperty::cloneFrom(js, jsg::JsObject(cf.getHandle(js)));
     });
   }
   return request;
@@ -1111,10 +1108,7 @@ jsg::Ref<Response> Response::constructor(jsg::Lock& js,
       }
 
       KJ_IF_SOME(newCf, initDict.cf) {
-        // TODO(cleanup): When initDict.cf is updated to use jsg::JsRef instead
-        // of jsg::V8Ref, we can clean this up a bit further.
-        auto cloned = newCf.deepClone(js);
-        cf = CfProperty(js, jsg::JsObject(cloned.getHandle(js)));
+        cf = CfProperty::cloneFrom(js, jsg::JsObject(newCf.getHandle(js)));
       }
 
       KJ_IF_SOME(ws, initDict.webSocket) {
@@ -1507,8 +1501,7 @@ jsg::Ref<Response> Response::deserialize(jsg::Lock& js,
   auto response = Response::constructor(js, kj::mv(body), kj::mv(init));
   KJ_IF_SOME(c, cf) {
     deserializer.afterRead([response = response.addRef(), cf = kj::mv(c)](jsg::Lock& js) mutable {
-      auto cloned = cf.deepClone(js);
-      response->cf = CfProperty(js, jsg::JsObject(cloned.getHandle(js)));
+      response->cf = CfProperty::cloneFrom(js, jsg::JsObject(cf.getHandle(js)));
     });
   }
   return response;
@@ -2036,6 +2029,10 @@ jsg::Promise<jsg::Ref<Response>> fetchImplNoOutputLockAttempt(jsg::Lock& js,
   auto [headers, url] = prepareFetchRequest(*jsRequest, urlList.asPtr(), traceContext);
 
   if (headers.isWebSocket()) {
+    auto method = jsRequest->getMethodEnum();
+    if (method != kj::HttpMethod::GET) {
+      LOG_WARNING_PERIODICALLY("NOSENTRY fetch() WebSocket upgrade with non-GET method", method);
+    }
     if (!FeatureFlags::get(js).getWebSocketCompression()) {
       // If we haven't enabled the websocket compression compatibility flag, strip the header from the
       // subrequest.
@@ -2540,20 +2537,30 @@ kj::Maybe<jsg::Ref<Fetcher>> Fetcher::cloneForSnapshot() const {
   return kj::none;
 }
 
-void Fetcher::registerOverride(jsg::Lock& js, uint16_t overridePort) {
+void Fetcher::registerOverride(
+    jsg::Lock& js, uint16_t overridePort, IgnoreSocketOptions ignoreSocketOptions) {
   if (target.hasConnectOverride()) {
+    KJ_REQUIRE(ignoreSocketOptions == overrideIgnoresSocketOptions,
+        "virtual host already registered with different socket option handling");
     return;
   }
-  target.registerOverride(js, overridePort, [self = JSG_THIS](jsg::Lock& js) mutable {
+  overrideIgnoresSocketOptions = ignoreSocketOptions;
+  target.registerOverride(js, overridePort,
+      [self = JSG_THIS, ignoreSocketOptions](
+          jsg::Lock& js, jsg::Optional<SocketOptions> options) mutable {
+    if (ignoreSocketOptions) {
+      options = kj::none;
+    }
     return self->connect(js,
         kj::str(KJ_ASSERT_NONNULL(self->target.getHostInternal()), ":",
             KJ_ASSERT_NONNULL(self->target.getPortInternal())),
-        kj::none);
+        kj::mv(options));
   });
 }
 
-kj::String Fetcher::mapVirtualHost(jsg::Lock& js, uint16_t port) {
-  registerOverride(js, port);
+kj::String Fetcher::mapVirtualHost(
+    jsg::Lock& js, uint16_t port, IgnoreSocketOptions ignoreSocketOptions) {
+  registerOverride(js, port, ignoreSocketOptions);
   return kj::str(KJ_ASSERT_NONNULL(target.getHostInternal()), ":",
       KJ_ASSERT_NONNULL(target.getPortInternal()));
 }
@@ -2570,7 +2577,8 @@ kj::Maybe<kj::Own<ExtendedFetcher>> ExtendedFetcher::copyForSnapshot() const {
 kj::StringPtr ExtendedFetcher::getHost(jsg::Lock& js) {
   // Ensures the connect override is registered on the global scope using registerOverride(), then
   // returns the random hostname.
-  registerOverride(js, KJ_ASSERT_NONNULL(getServiceTarget().getPortInternal()));
+  registerOverride(
+      js, KJ_ASSERT_NONNULL(getServiceTarget().getPortInternal()), IgnoreSocketOptions::NO);
   return KJ_ASSERT_NONNULL(getServiceTarget().getHostInternal());
 }
 
@@ -2720,8 +2728,9 @@ jsg::Ref<Fetcher> Fetcher::deserializeImpl(jsg::Lock& js,
       kj::Rc<IoChannelFactory::SubrequestChannel> channel;
 
       if (external.isDelayedSubrequestChannelToken()) {
-        auto promise = ioctx.getExternalPusher()->unwrapDelayedChannelToken(
-            external.getDelayedSubrequestChannelToken());
+        auto pusher = ioctx.getExternalPusher();
+        auto promise = pusher->unwrapDelayedChannelToken(
+            external.getDelayedSubrequestChannelToken()).attach(kj::mv(pusher));
         channel = ioctx.getIoChannelFactory().subrequestChannelFromToken(
             IoChannelFactory::ChannelTokenUsage::RPC, kj::mv(promise));
       } else if (external.isSubrequestChannelToken()) {

@@ -40,9 +40,11 @@ at context creation, before any user code. C++ entry point:
 - Module system is bootstrap CommonJS: `require('webstreams/queue')` +
   `module.exports = {...}`. The `src/node/` ESM-only rule does NOT apply
   here. Circular requires are a FATAL startup error — keep modules
-  acyclic (e.g., `webstreams/ring-buffer` is a leaf, and
-  `webstreams/native` requires only `common`, `ring-buffer`, `queue`,
-  `view-extent` and `abort/abort-internals`).
+  acyclic (e.g., `webstreams/ring-buffer`, `webstreams/compat` and
+  `webstreams/records` are leaves, and `webstreams/view-extent` requires
+  only `records`). `webstreams/compat` reads the flags as it loads, and
+  `messages` and `common` require it, so a module loaded in the main phase
+  takes its null-prototype helpers from `records`, not `common`.
 - TypeScript `import type` / `export type` are used freely for type
   plumbing (fully erased; the loader only sees `module.exports`).
 - `main-post.ts` installs the real stream globals (ReadableStream et al.)
@@ -184,12 +186,19 @@ at context creation, before any user code. C++ entry point:
   prototype chain reaches. `nativeOps('entrypoints')` checks the `ctx`
   argument as the C++ constructors' parameter types do.
   See `src/tests/entrypoints/AGENTS.md`.
-- Under the `TS_SQL_STORAGE` autogate, `storage.sql` of a Durable Object is the
-  object `storage/sql.ts` makes, which C++ loads when a Durable Object first uses
-  it (`DurableObjectStorage::getSql()`). It is the API only: SQLite, the statement
-  cache and the conversion of values stay in C++ (`SqlStorage::Handle` in
-  `api/sql.h`), which returns rows in batches. `api/tests/sql-engine-test.js` and
-  `sql-test.js` run on both.
+- `storage.sql` of a Durable Object is the object `storage/sql.ts` makes, which C++
+  loads when a Durable Object first uses it (`DurableObjectStorage::getSql()`). It
+  is the API only: SQLite, the statement cache and the conversion of values are in
+  C++ (`SqlStorage` in `api/sql.h`), which returns rows in batches. Its published
+  types are in `types/defines/sql.d.ts`.
+- Under `nodejs_compat_v2`, `main-post.ts` defines `Buffer` and `process`
+  with `nativeOps('bootstrap').defineNativeDataProperty()`, writable,
+  enumerable and configurable. Use it instead of `defineLazyDataProperty()`
+  when reading the export can itself modify or delete the property.
+  `node-globals.ts` resolves each one's module (`nativeOps('globals')`) when
+  that global is first read; V8's default native setter replaces the property
+  in place on assignment, and the getter writes the resolved value back if
+  evaluation left the original property intact.
 - EventTarget subclasses reach the EventTarget they extend, C++ or
   TypeScript as the `TS_EVENT_TARGET` autogate says, only through
   `events/event-target-internals`; see `events/AGENTS.md`.
@@ -521,7 +530,7 @@ is made:
   which creates a dictionary-mode object with slow properties.
 - Made per chunk, per operation or per stream, and never reachable by user
   code: an instance of a class passed through `nullPrototypeRecord`
-  (`webstreams/common.ts`), whose constructor sets every member. Any
+  (`webstreams/records.ts`), whose constructor sets every member. Any
   object literal with a `__proto__` member sets its prototype with a
   runtime call each time it is evaluated, about 20 times the cost of a
   plain literal or a class instance.

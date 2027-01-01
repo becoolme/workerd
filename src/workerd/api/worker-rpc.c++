@@ -2037,8 +2037,9 @@ jsg::Ref<JsRpcStub> JsRpcStub::deserialize(
       auto& ioctx = IoContext::current();
       kj::Maybe<kj::Rc<IoChannelFactory::RpcChannel>> channel;
       if (rpcTarget.isDelayedChannelToken()) {
-        auto promise = ioctx.getExternalPusher()->unwrapDelayedChannelToken(
-            rpcTarget.getDelayedChannelToken());
+        auto pusher = ioctx.getExternalPusher();
+        auto promise = pusher->unwrapDelayedChannelToken(rpcTarget.getDelayedChannelToken())
+                           .attach(kj::mv(pusher));
         channel = ioctx.getIoChannelFactory().rpcChannelFromToken(
             IoChannelFactory::ChannelTokenUsage::RPC, kj::mv(promise));
       } else if (rpcTarget.hasChannelToken()) {
@@ -3774,7 +3775,15 @@ kj::Promise<WorkerInterface::CustomEvent::Result> JsRpcSessionCustomEvent::run(
     // destroyed, the in-flight request will be canceled with a not-very-friendly error message.
     // If the cancellation occurred because the Actor or IoContext was aborted, we'd rather
     // propagate the abort error. So check for one, and revoke with that if present.
-    KJ_IF_SOME(r, incomingRequest->getContext().getAbortReason()) {
+    kj::Maybe<kj::Exception> reason = ioctx.getAbortReason();
+    if (reason == kj::none) {
+      KJ_IF_SOME(actor, ioctx.getActor()) {
+        reason = actor.getRetireReason();
+      } else {
+        // silence bogus clang warning about dangling else
+      }
+    }
+    KJ_IF_SOME(r, reason) {
       markJsRpcExceptionAsDelivered(ioctx, r);
       revocableTarget.revoke(kj::mv(r));
     } else {

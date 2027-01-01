@@ -543,13 +543,13 @@ KJ_TEST("UDP writable stream snapshots bytes before asynchronous send") {
 
 KJ_TEST("UDP socket close drains queued writes with or without a queued writable close") {
   for (bool tsStreams: {false, true}) {
+    capnp::MallocMessageBuilder flagsMessage;
+    auto flags = flagsMessage.initRoot<CompatibilityFlags>();
+    flags.setStreamsJavaScriptControllers(true);
+    flags.setUdpEgress(true);
+    flags.setTypeScriptImplementedStreams(tsStreams);
+    TestFixture fixture(TestFixture::SetupParams{.featureFlags = flags.asReader()});
     for (bool writerClose: {false, true}) {
-      capnp::MallocMessageBuilder flagsMessage;
-      auto flags = flagsMessage.initRoot<CompatibilityFlags>();
-      flags.setStreamsJavaScriptControllers(true);
-      flags.setUdpEgress(true);
-      flags.setTypeScriptImplementedStreams(tsStreams);
-      TestFixture fixture(TestFixture::SetupParams{.featureFlags = flags.asReader()});
       kj::Pin<AsyncSendState> state;
       fixture.runInIoContext([&](const TestFixture::Environment& env) -> kj::Promise<void> {
         auto socket = setupTestDatagramSocket(
@@ -573,13 +573,13 @@ KJ_TEST("UDP socket close drains queued writes with or without a queued writable
 
 KJ_TEST("UDP closed settles after explicit close following read EOF or on read failure") {
   for (bool tsStreams: {false, true}) {
+    capnp::MallocMessageBuilder flagsMessage;
+    auto flags = flagsMessage.initRoot<CompatibilityFlags>();
+    flags.setStreamsJavaScriptControllers(true);
+    flags.setUdpEgress(true);
+    flags.setTypeScriptImplementedStreams(tsStreams);
+    TestFixture fixture(TestFixture::SetupParams{.featureFlags = flags.asReader()});
     for (bool fail: {false, true}) {
-      capnp::MallocMessageBuilder flagsMessage;
-      auto flags = flagsMessage.initRoot<CompatibilityFlags>();
-      flags.setStreamsJavaScriptControllers(true);
-      flags.setUdpEgress(true);
-      flags.setTypeScriptImplementedStreams(tsStreams);
-      TestFixture fixture(TestFixture::SetupParams{.featureFlags = flags.asReader()});
       fixture.runInIoContext([&](const TestFixture::Environment& env) -> kj::Promise<void> {
         auto socket = setupTestDatagramSocket(
             env.js, kj::heap<EndingDatagramChannel>(fail), kj::none, kj::none);
@@ -737,13 +737,22 @@ KJ_TEST("UDP read EOF preserves writes owned by a loop, relay, transform or tee"
     kj::StringPtr body;
     uint packets;
   };
-  for (auto test: kj::arr(Case{"read loop", R"js(
+  for (bool tsStreams: {false, true}) {
+    capnp::MallocMessageBuilder flagsMessage;
+    auto flags = flagsMessage.initRoot<CompatibilityFlags>();
+    flags.setUdpIngress(true);
+    flags.setStreamsJavaScriptControllers(true);
+    flags.setTransformStreamJavaScriptControllers(true);
+    flags.setPipeToBackwardPropagation(true);
+    flags.setTypeScriptImplementedStreams(tsStreams);
+    TestFixture fixture(TestFixture::SetupParams{.featureFlags = flags.asReader()});
+    for (auto test: kj::arr(Case{"read loop", R"js(
         const writer = socket.writable.getWriter();
         for await (const packet of socket.readable) await writer.write(packet);
         await writer.close();
       )js",
-                            1},
-           Case{"relay", R"js(
+                              1},
+             Case{"relay", R"js(
         let upstream;
         const source = new ReadableStream({ start(c) { upstream = c; } });
         const piping = source.pipeTo(socket.writable);
@@ -754,8 +763,8 @@ KJ_TEST("UDP read EOF preserves writes owned by a loop, relay, transform or tee"
         upstream.close();
         await piping;
       )js",
-             1},
-           Case{"transform", R"js(
+               1},
+             Case{"transform", R"js(
         let last;
         const transform = new TransformStream({
           transform(packet, c) { last = packet; c.enqueue(packet); },
@@ -763,14 +772,14 @@ KJ_TEST("UDP read EOF preserves writes owned by a loop, relay, transform or tee"
         });
         await socket.readable.pipeThrough(transform).pipeTo(socket.writable);
       )js",
-             2},
-           Case{"tee", R"js(
+               2},
+             Case{"tee", R"js(
         const [fast, slow] = socket.readable.tee();
         await fast.pipeTo(new WritableStream());
         await slow.pipeTo(socket.writable);
       )js",
-             1},
-           Case{"released writer", R"js(
+               1},
+             Case{"released writer", R"js(
         const writer = socket.writable.getWriter();
         let packet;
         for await (const value of socket.readable) packet = value;
@@ -779,17 +788,8 @@ KJ_TEST("UDP read EOF preserves writes owned by a loop, relay, transform or tee"
         await next.write(packet);
         await next.close();
       )js",
-             1})) {
-    for (bool tsStreams: {false, true}) {
-      capnp::MallocMessageBuilder flagsMessage;
-      auto flags = flagsMessage.initRoot<CompatibilityFlags>();
-      flags.setUdpIngress(true);
-      flags.setStreamsJavaScriptControllers(true);
-      flags.setTransformStreamJavaScriptControllers(true);
-      flags.setPipeToBackwardPropagation(true);
-      flags.setTypeScriptImplementedStreams(tsStreams);
+               1})) {
       uint sent = 0;
-      TestFixture fixture(TestFixture::SetupParams{.featureFlags = flags.asReader()});
       KJ_TRY {
         fixture.runInIoContext([&](const TestFixture::Environment& env) {
           auto& js = env.js;
@@ -1576,5 +1576,386 @@ KJ_TEST("EOF teardown drops connection immediately when writable forceClose() re
   });
 }
 
+// A stream whose writes succeed and whose destruction is observed by the test.
+class ObservedIdleStream final: public kj::AsyncIoStream {
+ public:
+  explicit ObservedIdleStream(bool& destroyed): destroyed(destroyed) {}
+  ~ObservedIdleStream() noexcept(false) {
+    destroyed = true;
+  }
+
+  kj::Promise<size_t> tryRead(void*, size_t, size_t) override {
+    return kj::NEVER_DONE;
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::byte>) override {
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>>) override {
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> whenWriteDisconnected() override {
+    return kj::NEVER_DONE;
+  }
+  void shutdownWrite() override {}
+  void abortRead() override {}
+
+ private:
+  bool& destroyed;
+};
+
+KJ_TEST("Socket::startTls does not strand raw KJ streams on the V8 heap across termination") {
+  TestFixture fixture;
+  auto context = fixture.newStatelessIoContext();
+  auto request = fixture.newIncomingRequest(*context);
+  auto handshake = kj::newPromiseAndFulfiller<void>();
+  bool streamDestroyed = false;
+  bool tlsStarterCalled = false;
+  TerminationTrigger termination;
+
+  fixture.enterContext(*request, [&](const TestFixture::Environment& env) {
+    auto tlsStarter = kj::heap<kj::TlsStarterCallback>(
+        kj::Function<kj::Promise<void>(kj::StringPtr)>([&](kj::StringPtr) -> kj::Promise<void> {
+      tlsStarterCalled = true;
+      // Queue a JS microtask that triggers TerminateExecution() ahead of awaitJs()'s reaction,
+      // which isn't enqueued until this continuation returns and settles the intermediate promise.
+      // Returning from C++ into JS hits V8's termination check and discards the remaining queue.
+      termination.enqueueTerminatingMicrotask(jsg::Lock::from(v8::Isolate::GetCurrent()));
+      return kj::mv(handshake.promise);
+    }));
+
+    auto socket = setupSocket(env.js, kj::heap<ObservedIdleStream>(streamDestroyed),
+        kj::str("example.com:5432"), kj::none, kj::none /* tls */, kj::none, kj::mv(tlsStarter),
+        SecureTransportKind::STARTTLS, kj::str("example.com"), false /* isDefaultFetchPort */,
+        kj::none);
+    socket->handleProxyStatus(env.js, kj::Promise<kj::Maybe<kj::Exception>>(kj::none));
+    socket->trackOpenedState(env.js);
+
+    auto upgraded = socket->startTls(env.js, kj::none);
+    (void)upgraded;
+  });
+
+  KJ_EXPECT(tlsStarterCalled);
+  KJ_EXPECT(termination.wasCalled());
+  context->abort(KJ_EXCEPTION(FAILED, "request terminated"));
+  request = nullptr;
+  context = nullptr;
+  fixture.pollEventLoop();
+
+  // The IoContext must have destroyed the upgraded stream on its event loop rather than leaving
+  // it wrapped in an unconsumed OpaqueWrappable for V8 GC to finalize later.
+  KJ_EXPECT(streamDestroyed);
+
+  fixture.expectNoKjIoOnV8Heap();
+}
+
+class GatedWriteStream final: public kj::AsyncIoStream {
+ public:
+  GatedWriteStream(bool& destroyed, bool& writeStarted, kj::Promise<void> writeGate)
+      : destroyed(destroyed),
+        writeStarted(writeStarted),
+        writeGate(kj::mv(writeGate)) {}
+  ~GatedWriteStream() noexcept(false) {
+    destroyed = true;
+  }
+
+  kj::Promise<size_t> tryRead(void*, size_t, size_t) override {
+    return kj::NEVER_DONE;
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::byte>) override {
+    writeStarted = true;
+    KJ_IF_SOME(gate, writeGate) {
+      auto promise = kj::mv(gate);
+      writeGate = kj::none;
+      return promise;
+    }
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const kj::byte>>) override {
+    writeStarted = true;
+    KJ_IF_SOME(gate, writeGate) {
+      auto promise = kj::mv(gate);
+      writeGate = kj::none;
+      return promise;
+    }
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> whenWriteDisconnected() override {
+    return kj::NEVER_DONE;
+  }
+  void shutdownWrite() override {}
+  void abortRead() override {}
+
+ private:
+  bool& destroyed;
+  bool& writeStarted;
+  kj::Maybe<kj::Promise<void>> writeGate;
+};
+
+KJ_TEST("Socket::startTls from another IoContext does not upgrade the owning request's socket") {
+  TestFixture fixture;
+  auto contextA = fixture.newStatelessIoContext();
+  auto requestA = fixture.newIncomingRequest(*contextA);
+  auto contextB = fixture.newStatelessIoContext();
+  auto requestB = fixture.newIncomingRequest(*contextB);
+  auto writeGate = kj::newPromiseAndFulfiller<void>();
+  bool streamDestroyed = false;
+  bool writeStarted = false;
+  bool writeResolved = false;
+  bool tlsStarterCalled = false;
+  kj::Maybe<jsg::Ref<Socket>> sharedSocket;
+
+  // Request A creates the socket and starts a pending write so writable.flush() would queue
+  // behind it without dereferencing IoOwn<Writable>.
+  fixture.enterContext(*requestA, [&](const TestFixture::Environment& env) {
+    auto tlsStarter = kj::heap<kj::TlsStarterCallback>(
+        kj::Function<kj::Promise<void>(kj::StringPtr)>([&](kj::StringPtr) -> kj::Promise<void> {
+      tlsStarterCalled = true;
+      return kj::READY_NOW;
+    }));
+    auto socket = setupSocket(env.js,
+        kj::heap<GatedWriteStream>(streamDestroyed, writeStarted, kj::mv(writeGate.promise)),
+        kj::str("example.com:5432"), kj::none, kj::none /* tls */, kj::none, kj::mv(tlsStarter),
+        SecureTransportKind::STARTTLS, kj::str("example.com"), false /* isDefaultFetchPort */,
+        kj::none);
+    socket->handleProxyStatus(env.js, kj::Promise<kj::Maybe<kj::Exception>>(kj::none));
+    socket->trackOpenedState(env.js);
+
+    auto bytes = jsg::JsUint8Array::create(env.js, "x"_kjb);
+    socket->getWritable(env.js)
+        .writeForTest(env.js, bytes)
+        .then(env.js, [&writeResolved](jsg::Lock&) {
+      writeResolved = true;
+    }).markAsHandled(env.js);
+    sharedSocket = kj::mv(socket);
+  });
+  fixture.pollEventLoop();
+  KJ_EXPECT(writeStarted);
+  KJ_EXPECT(!writeResolved);
+
+  // Request B attempts startTls() on request A's socket. It must fail immediately without
+  // registering a flush continuation that would later upgrade request A's socket.
+  bool threwCrossContext = false;
+  fixture.enterContext(*requestB, [&](const TestFixture::Environment& env) {
+    auto& socket = *KJ_ASSERT_NONNULL(sharedSocket);
+    try {
+      (void)socket.startTls(env.js, kj::none);
+    } catch (jsg::JsExceptionThrown&) {
+      threwCrossContext = true;
+    } catch (kj::Exception&) {
+      threwCrossContext = true;
+    }
+  });
+  KJ_EXPECT(threwCrossContext);
+
+  // Request B must have failed before calling writable.flush(), so no flush is queued behind
+  // request A's pending write (a queued flush makes isClosedOrClosing() return true).
+  fixture.enterContext(*requestA, [&](const TestFixture::Environment& env) {
+    KJ_EXPECT(!KJ_ASSERT_NONNULL(sharedSocket)->getWritable(env.js).isClosedOrClosing(env.js));
+  });
+
+  // Completing request A's pending write must resolve the write without running any startTls
+  // continuation on request A's socket.
+  writeGate.fulfiller->fulfill();
+  fixture.pollEventLoop();
+
+  KJ_EXPECT(writeResolved);
+  KJ_EXPECT(!tlsStarterCalled);
+  fixture.enterContext(*requestA, [&](const TestFixture::Environment& env) {
+    KJ_EXPECT(!KJ_ASSERT_NONNULL(sharedSocket)->getUpgraded());
+    sharedSocket = kj::none;
+  });
+
+  requestB = nullptr;
+  contextB = nullptr;
+  requestA = nullptr;
+  contextA = nullptr;
+  fixture.pollEventLoop();
+  KJ_EXPECT(streamDestroyed);
+}
+
+KJ_TEST("Socket::startTls rejects opened and stream when tlsStarter is empty") {
+  TestFixture fixture;
+  bool streamDestroyed = false;
+
+  fixture.runInIoContext(kj::Function<kj::Promise<void>(const TestFixture::Environment&)>(
+      [&](const TestFixture::Environment& env) -> kj::Promise<void> {
+    auto socket = setupSocket(env.js, kj::heap<ObservedIdleStream>(streamDestroyed),
+        kj::str("example.com:5432"), kj::none, kj::none /* tls */, kj::none,
+        kj::heap<kj::TlsStarterCallback>(), SecureTransportKind::STARTTLS, kj::str("example.com"),
+        false /* isDefaultFetchPort */, kj::none);
+    socket->handleProxyStatus(env.js, kj::Promise<kj::Maybe<kj::Exception>>(kj::none));
+    socket->trackOpenedState(env.js);
+
+    auto upgraded = socket->startTls(env.js, kj::none);
+    auto& handler = KJ_ASSERT_NONNULL(env.js.tryGetTypeHandler<jsg::Ref<Socket>>());
+    auto upgradedObj = KJ_ASSERT_NONNULL(
+        jsg::JsValue(handler.wrap(env.js, kj::mv(upgraded))).tryCast<jsg::JsObject>());
+    auto jsOpened =
+        KJ_ASSERT_NONNULL(upgradedObj.get(env.js, "opened"_kj).tryCast<jsg::JsPromise>());
+    auto openedPromise = env.context.awaitJs(env.js, env.js.toVoidPromise(jsOpened));
+    auto readable =
+        KJ_ASSERT_NONNULL(upgradedObj.get(env.js, "readable"_kj).tryCast<jsg::JsObject>());
+    auto getReader =
+        KJ_ASSERT_NONNULL(readable.get(env.js, "getReader"_kj).tryCast<jsg::JsFunction>());
+    auto reader = KJ_ASSERT_NONNULL(getReader.call(env.js, readable).tryCast<jsg::JsObject>());
+    auto read = KJ_ASSERT_NONNULL(reader.get(env.js, "read"_kj).tryCast<jsg::JsFunction>());
+    auto jsReadPromise = KJ_ASSERT_NONNULL(read.call(env.js, reader).tryCast<jsg::JsPromise>());
+    auto readPromise = env.context.awaitJs(env.js, env.js.toVoidPromise(jsReadPromise));
+    env.js.runMicrotasks();
+
+    bool openedRejected = false;
+    try {
+      co_await openedPromise;
+    } catch (kj::Exception& e) {
+      openedRejected = true;
+      KJ_EXPECT(e.getDescription().contains("startTls() is not supported on this connection."), e);
+    }
+    KJ_EXPECT(openedRejected);
+
+    bool readRejected = false;
+    try {
+      co_await readPromise;
+    } catch (kj::Exception& e) {
+      readRejected = true;
+      KJ_EXPECT(e.getDescription().contains("startTls() is not supported on this connection."), e);
+    }
+    KJ_EXPECT(readRejected);
+  }));
+  KJ_EXPECT(streamDestroyed);
+}
+
+KJ_TEST("Socket::startTls skips upgrade when upgraded socket is GC'd before flush completes") {
+  TestFixture fixture;
+  auto context = fixture.newStatelessIoContext();
+  auto request = fixture.newIncomingRequest(*context);
+  auto writeGate = kj::newPromiseAndFulfiller<void>();
+  bool streamDestroyed = false;
+  bool writeStarted = false;
+  bool writeResolved = false;
+  bool secondWriteResolved = false;
+  bool tlsStarterCalled = false;
+  kj::Maybe<jsg::Ref<Socket>> keptSocket;
+
+  fixture.enterContext(*request, [&](const TestFixture::Environment& env) {
+    auto tlsStarter = kj::heap<kj::TlsStarterCallback>(
+        kj::Function<kj::Promise<void>(kj::StringPtr)>([&](kj::StringPtr) -> kj::Promise<void> {
+      tlsStarterCalled = true;
+      return kj::READY_NOW;
+    }));
+    auto socket = setupSocket(env.js,
+        kj::heap<GatedWriteStream>(streamDestroyed, writeStarted, kj::mv(writeGate.promise)),
+        kj::str("example.com:5432"), kj::none, kj::none /* tls */, kj::none, kj::mv(tlsStarter),
+        SecureTransportKind::STARTTLS, kj::str("example.com"), false /* isDefaultFetchPort */,
+        kj::none);
+    socket->handleProxyStatus(env.js, kj::Promise<kj::Maybe<kj::Exception>>(kj::none));
+    socket->trackOpenedState(env.js);
+
+    // Queue a pending write so writable.flush() waits for writeGate.
+    auto bytes = jsg::JsUint8Array::create(env.js, "x"_kjb);
+    socket->getWritable(env.js)
+        .writeForTest(env.js, bytes)
+        .then(env.js, [&writeResolved](jsg::Lock&) {
+      writeResolved = true;
+    }).markAsHandled(env.js);
+
+    // Start TLS upgrade and immediately discard the returned upgraded socket.
+    (void)socket->startTls(env.js, kj::none);
+    keptSocket = kj::mv(socket);
+  });
+  fixture.pollEventLoop();
+  KJ_EXPECT(writeStarted);
+  KJ_EXPECT(!writeResolved);
+
+  // Collect the discarded upgraded socket before the flush completes, dropping the KJ wait.
+  fixture.enterWorkerLockSynchronously([](Worker::Lock& lock) {
+    lock.getIsolate()->LowMemoryNotification();
+    lock.getIsolate()->LowMemoryNotification();
+  });
+  fixture.pollEventLoop();
+
+  // Complete the write so writable.flush() resolves; awaitJs() should skip the upgrade lambda.
+  writeGate.fulfiller->fulfill();
+  fixture.pollEventLoop();
+
+  KJ_EXPECT(writeResolved);
+  KJ_EXPECT(!tlsStarterCalled);
+  KJ_EXPECT(!streamDestroyed);
+
+  // Original plaintext socket was not detached and remains usable for reading and writing.
+  fixture.enterContext(*request, [&](const TestFixture::Environment& env) {
+    auto socket = kj::mv(KJ_ASSERT_NONNULL(keptSocket));
+    keptSocket = kj::none;
+    KJ_EXPECT(!socket->getUpgraded());
+    auto bytes = jsg::JsUint8Array::create(env.js, "y"_kjb);
+    socket->getWritable(env.js)
+        .writeForTest(env.js, bytes)
+        .then(env.js, [&secondWriteResolved](jsg::Lock&) {
+      secondWriteResolved = true;
+    }).markAsHandled(env.js);
+    auto& handler = KJ_ASSERT_NONNULL(env.js.tryGetTypeHandler<jsg::Ref<Socket>>());
+    auto socketObj = KJ_ASSERT_NONNULL(
+        jsg::JsValue(handler.wrap(env.js, kj::mv(socket))).tryCast<jsg::JsObject>());
+    auto readable =
+        KJ_ASSERT_NONNULL(socketObj.get(env.js, "readable"_kj).tryCast<jsg::JsObject>());
+    auto getReader =
+        KJ_ASSERT_NONNULL(readable.get(env.js, "getReader"_kj).tryCast<jsg::JsFunction>());
+    auto reader = KJ_ASSERT_NONNULL(getReader.call(env.js, readable).tryCast<jsg::JsObject>());
+    auto releaseLock =
+        KJ_ASSERT_NONNULL(reader.get(env.js, "releaseLock"_kj).tryCast<jsg::JsFunction>());
+    releaseLock.call(env.js, reader);
+  });
+  fixture.pollEventLoop();
+  KJ_EXPECT(secondWriteResolved);
+
+  request = nullptr;
+  context = nullptr;
+  fixture.pollEventLoop();
+  KJ_EXPECT(streamDestroyed);
+}
+
+KJ_TEST("IoContext::awaitJs traces JSG_VISITABLE_LAMBDA captures to break GC cycles") {
+  TestFixture fixture;
+  auto context = fixture.newStatelessIoContext();
+  auto request = fixture.newIncomingRequest(*context);
+  bool lambdaDestroyed = false;
+  kj::Maybe<kj::Promise<void>> kjPromise;
+
+  fixture.enterContext(*request, [&](const TestFixture::Environment& env) {
+    // Build a reference cycle: the unresolved JS promise's `.then()` handler captures its own
+    // resolver inside a JSG_VISITABLE_LAMBDA. If awaitJs() stored `func` behind an untraced IoOwn,
+    // the resolver would act as a strong C++ root and the cycle would leak until IoContext
+    // teardown. Keeping visitable `func` in the JS handler lets V8 GC collect the cycle and reject
+    // the KJ promise immediately.
+    auto paf = env.js.newPromiseAndResolver<void>();
+    auto sentinel = kj::defer([&lambdaDestroyed]() { lambdaDestroyed = true; });
+    kjPromise = env.context.awaitJs(env.js, kj::mv(paf.promise),
+        JSG_VISITABLE_LAMBDA((resolver = kj::mv(paf.resolver), sentinel = kj::mv(sentinel)),
+            (resolver), (jsg::Lock&)mutable {}));
+  });
+
+  fixture.enterWorkerLockSynchronously([](Worker::Lock& lock) {
+    lock.getIsolate()->LowMemoryNotification();
+    lock.getIsolate()->LowMemoryNotification();
+  });
+  fixture.pollEventLoop();
+
+  KJ_ASSERT(lambdaDestroyed,
+      "JSG_VISITABLE_LAMBDA cycle leaked until IoContext teardown; awaitJs() must keep visitable "
+      "func GC-traced");
+
+  bool rejectedNeverSettled = false;
+  try {
+    KJ_ASSERT_NONNULL(kjPromise).wait(fixture.getWaitScope());
+  } catch (kj::Exception& e) {
+    rejectedNeverSettled = true;
+    KJ_EXPECT(e.getDescription().contains("never"), e);
+  }
+  KJ_EXPECT(rejectedNeverSettled);
+
+  kjPromise = kj::none;
+  request = nullptr;
+  context = nullptr;
+  fixture.pollEventLoop();
+}
 }  // namespace
 }  // namespace workerd::api

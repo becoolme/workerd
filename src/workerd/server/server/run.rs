@@ -147,9 +147,6 @@ pub struct RunOptions {
     /// deployment, and retain lazy isolate compilation and memory-scaled LRU eviction on the
     /// single serving loop.
     pub lazy_single_thread: bool,
-    /// `--python-save-snapshot` or `--python-save-baseline-snapshot`, when set (refused under
-    /// `--multithreaded`).
-    pub python_save_snapshot_flag: Option<&'static str>,
 }
 
 /// The control channel (`--control-fd`), written line by line; a failed write is logged. The
@@ -226,7 +223,7 @@ fn report_unmatched_socket_overrides(options: &RunOptions, report: &Reporter) {
     }
 }
 
-/// Validates `--multithreaded` prerequisites before binding sockets or building services.
+/// Validates `--multithreaded` service obstacles before binding sockets or building services.
 /// Returns `true` when the server should refuse to start.
 fn check_multithread(
     factory: &Factory,
@@ -236,14 +233,6 @@ fn check_multithread(
 ) -> Result<bool> {
     if options.multithread_host.is_none() && !options.lazy_single_thread {
         return Ok(false);
-    }
-    if options.inspector.is_some() {
-        report.error("--multithreaded cannot be used with --inspector-addr.");
-        return Ok(true);
-    }
-    if let Some(flag) = options.python_save_snapshot_flag {
-        report.error(format!("--multithreaded cannot be used with {flag}."));
-        return Ok(true);
     }
     refuse_obstacles(factory, config, report)?;
     Ok(report.refuses())
@@ -465,8 +454,8 @@ async fn activate(
 }
 
 /// Runs this instance's part in the cluster: schedules publication of its configured namespaces
-/// on the lease thread, then starts the peer port, peer listing, compaction, and alarm adoption.
-/// They run for the life of the process, as does the lease, which the lease thread keeps from
+/// on the lease thread, then starts the peer port, peer listing, compaction, and System DO alarm
+/// loop. They run for the life of the process, as does the lease, which the lease thread keeps from
 /// `join` on; a lease the instance cannot keep ends it (`ClusterNode::new`).
 fn start_cluster(
     factory: &Rc<Factory>,
@@ -618,7 +607,7 @@ fn single_thread_worker_configs(
     if options.lazy_single_thread {
         debug_assert!(
             options.inspector.is_none(),
-            "check_multithread rejects --inspector-addr when lazy_single_thread is set"
+            "entry::serve and CLI reject --inspector-addr when lazy_single_thread is set"
         );
         factory.set_isolate_limits(isolate_limits_with_test_overrides(
             has_control_fd,
@@ -1188,7 +1177,7 @@ where
     // last (`ClusterNode::stop_peer_sessions`).
     let deadlines = node.start_draining();
     let handoff = std::pin::pin!(async {
-        if let Some(multithread) = multithread {
+        let stopped = if let Some(multithread) = multithread {
             multithread
                 .pool
                 .hand_off_all(deadlines, node.handoff_slots())
@@ -1203,7 +1192,13 @@ where
                 .filter(|ns| ns.cluster().is_some())
                 .collect();
             actor::hand_off_all(&namespaces, deadlines, node.handoff_slots()).await
-        }
+        };
+        // Hand off the System DO alarm index after user Durable Objects have
+        // drained so any final alarm writes from draining user DOs still commit
+        // locally, and surviving nodes can claim the System DO immediately on
+        // release without waiting for our cluster lease to expire.
+        let sys_stopped = node.hand_off_system_alarms(deadlines).await;
+        stopped && sys_stopped
     });
     let stopped = match futures::future::select(serving.as_mut(), handoff).await {
         Either::Left((result, handoff)) => {

@@ -460,13 +460,13 @@ class ActorHooksImpl final: public Worker::Actor::Loopback,
   void abortFacet(kj::StringPtr name, kj::Exception reason) override {
     hooks->abort_facet(toRust(name), reason);
   }
-  void deleteFacet(kj::StringPtr name) override {
+  kj::Promise<void> deleteFacet(kj::StringPtr name) override {
     hooks->delete_facet(toRust(name));
-    lockOutputWhileCommitting();
+    return commitFacetChange();
   }
-  void cloneFacet(kj::StringPtr src, kj::StringPtr dst) override {
+  kj::Promise<void> cloneFacet(kj::StringPtr src, kj::StringPtr dst) override {
     hooks->clone_facet(toRust(src), toRust(dst));
-    lockOutputWhileCommitting();
+    return commitFacetChange();
   }
 
   void active() override {
@@ -480,13 +480,9 @@ class ActorHooksImpl final: public Worker::Actor::Loopback,
   ::rust::Box<ActorHooks> hooks;
 
   // In a cluster a change to the facet tree is acknowledged once it is durable, as a commit is.
-  void lockOutputWhileCommitting() {
-    if (!hooks->replicated()) return;
-    auto& context = IoContext::current();
-    auto commit = result_task_run(hooks->committer()->commit());
-    context.addTask(context.lockOutputWhile(kj::mv(commit)).catch_([](kj::Exception&&) {
-      // A failed commit broke the output gate, which breaks the actor.
-    }));
+  kj::Promise<void> commitFacetChange() {
+    if (!hooks->replicated()) return kj::READY_NOW;
+    return result_task_run(hooks->committer()->commit());
   }
 };
 
@@ -499,10 +495,12 @@ class ActorSqliteHooks final: public ActorSqlite::Hooks, private kj::TaskSet::Er
   ActorSqliteHooks(kj::Own<ActorStorage::Impl> storage,
       ::rust::Box<ActorAlarms> alarms,
       kj::String actorId,
+      uint64_t epoch,
       kj::Maybe<kj::String> name)
       : storage(kj::mv(storage)),
         alarms(kj::mv(alarms)),
         actorId(kj::mv(actorId)),
+        epoch(epoch),
         name(kj::mv(name)),
         tasks(*this) {}
 
@@ -510,25 +508,30 @@ class ActorSqliteHooks final: public ActorSqlite::Hooks, private kj::TaskSet::Er
       kj::Maybe<kj::Date> newAlarmTime, kj::Promise<void> priorTask) override {
     auto scheduled = schedule(newAlarmTime);
     if (!storage->actors->replicated()) return kj::mv(scheduled);
-    uint64_t atMs = 0;
-    KJ_IF_SOME(scheduledTime, newAlarmTime) {
-      atMs = (scheduledTime - kj::UNIX_EPOCH) / kj::MILLISECONDS;
-    }
+    kj::Maybe<uint64_t> atMs = newAlarmTime.map([](kj::Date scheduledTime) {
+      auto ms = (scheduledTime - kj::UNIX_EPOCH) / kj::MILLISECONDS;
+      return ms > 0 ? static_cast<uint64_t>(ms) : static_cast<uint64_t>(0);
+    });
     // A new or earlier alarm is in the cluster's index before the commit setting it starts, so
     // that a peer wakes the object if this instance dies once it is durable, acknowledged or not.
+    // Sequence numbers are assigned synchronously here so callers with different `priorTask`
+    // chains cannot invert mutation ordering in the System DO index.
+    uint64_t seq = next_alarm_seq();
+    auto ownedName = name.map([](const kj::String& n) { return kj::str(n); });
     auto indexed = priorTask.then([storage = kj::addRef(*storage), id = kj::str(actorId),
-                                      name = kj::str(namePtr().orDefault(""_kj)), atMs]() {
-      return result_task_run(storage->actors->alarm_set(toRust(id), bytes(name), atMs));
+                                      epoch = epoch, seq = seq, name = kj::mv(ownedName), atMs]() {
+      auto nameSlice = name.map([](const kj::String& n) { return bytes(n); });
+      return result_task_run(storage->actors->alarm_set(toRust(id), epoch, seq, nameSlice, atMs));
     });
     return kj::joinPromisesFailFast(kj::arr(kj::mv(scheduled), kj::mv(indexed)));
   }
 
   // The object opened with an alarm at `time` in its SQLite database; ensure the namespace's
   // scheduler has an alarm at `time` or earlier (for cluster handoffs, prior coordinator write
-  // errors, or crash recovery), and in a cluster also record it in the cluster's alarm index.
-  // Synchronous scheduling failures propagate to fail actor open; in `--multithreaded` mode, async
-  // failures break `outputGate` so the request fails and retries instead of leaving an unscheduled
-  // alarm. A failed cluster index write is written again by the index's next tidy.
+  // errors, or crash recovery), and in a cluster also reconcile it in the cluster's alarm index.
+  // Synchronous scheduling failures propagate to fail actor open; async local scheduler failures
+  // break `outputGate`. Cluster alarm index reconciliation runs in the background without locking
+  // `outputGate` so a transient System DO crash cannot stall or break unrelated DO opens.
   void opened(kj::Date time, OutputGate& outputGate) {
     auto timeNs = (time - kj::UNIX_EPOCH) / kj::NANOSECONDS;
     auto task = alarms->ensure(toRust(actorId), namePtr().map(bytes), timeNs);
@@ -536,12 +539,10 @@ class ActorSqliteHooks final: public ActorSqlite::Hooks, private kj::TaskSet::Er
       tasks.add(outputGate.lockWhile(result_task_run(kj::mv(task)), nullptr));
     }
     if (storage->actors->replicated()) {
-      auto atMs = (time - kj::UNIX_EPOCH) / kj::MILLISECONDS;
-      result_task_run(
-          storage->actors->alarm_opened(toRust(actorId), bytes(namePtr().orDefault(""_kj)), atMs))
-          .detach([](kj::Exception&& e) {
-        KJ_LOG(WARNING, "indexing an alarm that came with its object failed", e);
-      });
+      auto ms = (time - kj::UNIX_EPOCH) / kj::MILLISECONDS;
+      uint64_t atMs = ms > 0 ? static_cast<uint64_t>(ms) : 0;
+      tasks.add(result_task_run(
+          storage->actors->alarm_opened(toRust(actorId), epoch, namePtr().map(bytes), atMs)));
     }
   }
 
@@ -550,6 +551,8 @@ class ActorSqliteHooks final: public ActorSqlite::Hooks, private kj::TaskSet::Er
   // Holds the namespace's alarm store, which keeps an alarm set once the namespace is gone.
   ::rust::Box<ActorAlarms> alarms;
   kj::String actorId;
+  // The actor's cluster leadership epoch (0 when not replicated).
+  uint64_t epoch;
   // The name the actor was created with by `idFromName()`, if any.
   kj::Maybe<kj::String> name;
   // Declared last so pending open-time reconciliation tasks cancel before member state tears down.
@@ -612,9 +615,15 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
     kj::Own<ActorSqlite::Hooks> sqliteHooks;
     kj::Maybe<ActorSqliteHooks&> rootHooks;
     uint selfId = facetId.orDefault(0);
+    uint64_t epoch = 0;
+    KJ_IF_SOME(c, committer) {
+      epoch = c->epoch();
+    } else {
+      KJ_ASSERT(!storage->actors->replicated(), "replicated actor missing committer");
+    }
     if (facetId == kj::none) {
       auto root = kj::heap<ActorSqliteHooks>(kj::addRef(*storage), storage->actors->alarms(),
-          kj::str(rootKey), actorName.map([](kj::String& n) { return kj::str(n); }));
+          kj::str(rootKey), epoch, actorName.map([](kj::String& n) { return kj::str(n); }));
       rootHooks = *root;
       sqliteHooks = kj::mv(root);
     } else {
